@@ -11,3 +11,4 @@
 *.exe  binary
 *.zip  binary
 *.dmg  binary
+*.icns binary

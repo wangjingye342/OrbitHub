@@ -1,18 +1,14 @@
 // swiftc macos/Sources/Update.swift tests/mac-update.swift -o update-test
-// No installation or extraction. Only --live uses the network.
+// No installation or extraction. --online checks the normal route, --live forces the fallback.
 import Foundation
 import CryptoKit
 
 @main
 struct UpdateTests {
-    static let info = Update.Info(tag: "v2.10.0")!
-    static let path = "/wangjingye342/MonitorInput/releases/tag/"
-    static let tagURL = "https://github.com" + path + info.tag
-    static let metadata = Data("""
-        {"tag_name":"v2.10.0","draft":false,"prerelease":false,"assets":[
-         {"name":"MonitorInput-2.10.0.zip","browser_download_url":"https://example.org/ignored"},
-         {"name":"SHA256SUMS.txt"}]}
-        """.utf8)
+    static let info = Update.Info(tag: "v3.0.0-beta.10")!
+    static let metadata = Data((info.tag + "\n").utf8)
+    static let cdnRoot = "https://release-assets.githubusercontent.com/github-production-release-asset/"
+    static let cdnPath = "1510269644/ab17805a-85a2-4c8f-abfb-223cb7494bdb"
 
     static func reply(_ request: URLRequest, _ status: Int, _ data: Data = Data(),
                       _ headers: [String: String] = [:]) -> Update.Reply {
@@ -27,41 +23,91 @@ struct UpdateTests {
         } catch {}
     }
 
+    static func testVersions() throws {
+        let stable = Update.Info(tag: "v3.0.0")!
+        precondition(stable.newer(than: info.version))
+        precondition(!info.newer(than: stable.version))
+        precondition(info.newer(than: "3.0.0-beta.2"))
+        precondition(!info.newer(than: "3.0.0-beta.100"))
+        precondition(!info.newer(than: "3.0.0-beta.10"))
+        precondition(!info.newer(than: "3.0.1-beta.1"))
+        precondition(info.newer(than: "2.99.99"))
+        precondition(!info.newer(than: "3.0"))
+        for suffix in ["","\n","\r\n"] {
+            precondition(Update.Info(channel: Data((info.tag + suffix).utf8))?.version == info.version)
+        }
+        for bad in ["", "3.0.0", "v3.0", "v3.0.1.2", "v3.00.1", "v03.0.0", "v3.０.0",
+                    "v3.0.0-beta.0", "v3.0.0-beta.01", "v3.0.0-beta.-1", "v3.0.0-beta.",
+                    "v3.0.0-beta.1000000000", "v3.0.0-rc.1", "v3.0.0-beta.1-beta.2", "v3.0.0+build",
+                    "v3.0.0/", "v3.0.0?x", "v3.0.0#y", "v3.0.0\0", "v3.0.0\nv3.0.1",
+                    "v3.0.0\n\n", " v3.0.0", "v3.0.0 ", "https://example.org/v3.0.0"] {
+            precondition(Update.Info(channel: Data(bad.utf8)) == nil)
+        }
+        var fields = ["CFBundleIdentifier":"cn.monitorinput.switcher", "CFBundleExecutable":"MonitorInput",
+                      "CFBundleShortVersionString":"3.0.0", "CFBundleVersion":"3.0.0b10",
+                      "OrbitHubReleaseVersion":info.version]
+        precondition(info.matches(bundle:fields) && !stable.matches(bundle:fields))
+        for key in fields.keys {
+            var altered = fields
+            altered[key] = "unknown"
+            precondition(!info.matches(bundle:altered))
+        }
+        fields["CFBundleVersion"] = "3.0.0"
+        fields["OrbitHubReleaseVersion"] = "3.0.0"
+        precondition(stable.matches(bundle:fields))
+        // Run from the repository root in CI. The standalone test also
+        // remains usable after distributing the executable on its own.
+        let source = URL(fileURLWithPath:"macos/Info.plist")
+        if FileManager.default.fileExists(atPath:source.path) {
+            let data = try Data(contentsOf:source)
+            let plist = try PropertyListSerialization.propertyList(from:data, options:[], format:nil) as! [String:Any]
+            let version = plist["OrbitHubReleaseVersion"] as! String
+            precondition(Update.Info(tag:"v" + version)?.matches(bundle:plist) == true)
+        }
+    }
+
     static func testDiscovery(_ defaults: UserDefaults) async throws {
-        let primary = Update.Client(defaults: defaults, transport: { request, _ in
-            precondition(request.url == Update.api)
+        precondition(Update.channel.absoluteString ==
+            "https://raw.githubusercontent.com/wangjingye342/OrbitHub/main/channels/beta.txt")
+        precondition(Update.api.absoluteString ==
+            "https://api.github.com/repos/wangjingye342/OrbitHub/contents/channels/beta.txt?ref=main")
+        let primary = Update.Client(defaults: defaults, transport: { request, limit in
+            precondition(request.url == Update.channel && limit == 64)
+            precondition(request.value(forHTTPHeaderField:"Cache-Control") == "no-cache")
             return reply(request, 200, metadata)
         })
-        let newer = try await primary.check(current: "2.9.9")
+        let newer = try await primary.check(current: "3.0.0-beta.9")
         precondition(newer?.zip.absoluteString ==
-                     "https://github.com/wangjingye342/MonitorInput/releases/download/v2.10.0/MonitorInput-2.10.0.zip")
+            "https://github.com/wangjingye342/OrbitHub/releases/download/v3.0.0-beta.10/OrbitHub-3.0.0-beta.10.zip")
+        precondition(newer?.checksums.absoluteString ==
+            "https://github.com/wangjingye342/OrbitHub/releases/download/v3.0.0-beta.10/SHA256SUMS.txt")
         let same = try await primary.check(current: info.version)
         let older = try await primary.check(current: "3.0.0")
         precondition(same == nil && older == nil)
+        await mustFail { _ = try await primary.check(current: "broken") }
         await mustFail { _ = try await primary.verifiedArchive(info, current: info.version) }
+        await mustFail { _ = try await primary.verifiedArchive(info, current: "3.0.0") }
 
-        for status in [0, 200, 502] {
+        for status in [0, 200, 302, 403, 429, 502] {
             var calls = [URL]()
-            let client = Update.Client(defaults: defaults, transport: { request, _ in
+            let client = Update.Client(defaults: defaults, transport: { request, limit in
                 calls.append(request.url!)
-                if request.url == Update.api {
+                if request.url == Update.channel {
                     if status == 0 { throw URLError(.timedOut) }
-                    return reply(request, status, Data("<html>unavailable</html>".utf8))
+                    return reply(request, status, Data("<html>offline</html>".utf8),
+                                 ["Location":"https://example.org/tag"])
                 }
-                return reply(request, 302, Data(), ["Location": path + info.tag])
+                precondition(request.url == Update.api && limit == 64)
+                precondition(request.value(forHTTPHeaderField:"Accept") == "application/vnd.github.raw+json")
+                return reply(request, 200, Data("v3.0.0\r\n".utf8))
             })
-            let latest = try await client.check(current: "2.4.0")
-            precondition(latest?.version == info.version && calls == [Update.api, Update.latest])
+            let latest = try await client.check(current: info.version)
+            precondition(latest?.version == "3.0.0" && calls == [Update.channel, Update.api])
         }
-
-        for location in ["", "http://github.com" + path + info.tag, "https://example.org" + path + info.tag,
-                         "//github.com" + path + info.tag, "/other/MonitorInput/releases/tag/v2.10.0",
-                         path + "v2.4", path + "2.4.1", path + "v2.4.1.0", path + "v2.04.1",
-                         path + "v2.４.1", tagURL + "-rc1", tagURL + "/", tagURL + "?x=1", tagURL + "#x"] {
+        for status in [200, 301, 404] {
             let client = Update.Client(defaults: defaults, transport: { request, _ in
-                if request.url == Update.api { return reply(request, 404) }
-                precondition(request.url == Update.latest)
-                return reply(request, 302, Data(), ["Location": location])
+                precondition(request.url == Update.channel || request.url == Update.api)
+                return reply(request, status, Data("v3.1.1\nv3.1.2".utf8), ["Location":"https://example.org"])
             })
             await mustFail { _ = try await client.check(current: "0.0.0") }
         }
@@ -77,20 +123,27 @@ struct UpdateTests {
             var calls = [URL]()
             let transport: Update.Fetch = { request, _ in
                 calls.append(request.url!)
-                if request.url == Update.api {
-                    if calls.count == 1 { return reply(request, status, Data(), headers) }
-                    return reply(request, 200, metadata)
-                }
-                return reply(request, 302, Data(), ["Location": tagURL])
+                if request.url == Update.channel { return reply(request, 503) }
+                precondition(request.url == Update.api)
+                if calls.count == 2 { return reply(request, status, Data(), headers) }
+                return reply(request, 200, metadata)
             }
-            // A fresh client on each check simulates an application restart.
-            for seconds in [0, 119, 1] {
+            for seconds in [0, 119] {
                 clock.addTimeInterval(TimeInterval(seconds))
                 let client = Update.Client(defaults: defaults, now: { clock }, transport: transport)
-                let newer = try await client.check(current: "2.9.9")
-                precondition(newer?.version == info.version)
+                await mustFail { _ = try await client.check(current:"2.9.9") }
             }
-            precondition(calls == [Update.api, Update.latest, Update.latest, Update.api])
+            let raw = Update.Client(defaults: defaults, now: { clock }, transport: { request, _ in
+                precondition(request.url == Update.channel)
+                return reply(request, 200, metadata)
+            })
+            let stillAvailable = try await raw.check(current:"2.9.9")
+            precondition(stillAvailable?.version == info.version)
+            clock.addTimeInterval(1)
+            let client = Update.Client(defaults: defaults, now: { clock }, transport: transport)
+            let afterPause = try await client.check(current:"2.9.9")
+            precondition(afterPause?.version == info.version)
+            precondition(calls == [Update.channel, Update.api, Update.channel, Update.channel, Update.api])
         }
     }
 
@@ -100,7 +153,7 @@ struct UpdateTests {
         let digest = SHA256.hash(data: zip).map { String(format: "%02x", $0) }.joined()
         let line = "\(digest)  \(info.filename)\n"
         let sums = Data(line.utf8)
-        let cdn = URL(string: "https://release-assets.githubusercontent.com/asset/example?token=x%2By")!
+        let cdn = URL(string: cdnRoot + cdnPath + "?token=x%2By")!
         var calls = [URL]()
         let valid = Update.Client(defaults: defaults, transport: { request, _ in
             calls.append(request.url!)
@@ -121,7 +174,12 @@ struct UpdateTests {
         }
         for location in ["https://example.org/file", "http://release-assets.githubusercontent.com/file",
                          "https://release-assets.githubusercontent.com@evil.invalid/file",
-                         "https://release-assets.githubusercontent.com.evil.invalid/file"] {
+                         "https://release-assets.githubusercontent.com.evil.invalid/file",
+                         cdnRoot + "other/asset", cdnRoot + cdnPath + "/extra", cdnRoot + cdnPath + "#fragment",
+                         cdnRoot + cdnPath.replacingOccurrences(of:"1510269644",with:"1510269645"),
+                         cdnRoot + cdnPath.replacingOccurrences(of:"/",with:"%2F"),
+                         cdnRoot + cdnPath.replacingOccurrences(of:"ab17805a",with:"invalid0"),
+                         cdnRoot.replacingOccurrences(of:".com/",with:".com:8443/") + cdnPath] {
             let client = Update.Client(defaults: defaults, transport: { request, _ in
                 precondition(request.url == info.checksums)
                 return reply(request, 302, Data(), ["Location": location])
@@ -139,19 +197,24 @@ struct UpdateTests {
     }
 
     static func main() async throws {
-        let suite = "MonitorInput.UpdateTests." + UUID().uuidString
+        let suite = "OrbitHub.UpdateTests." + UUID().uuidString
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
-        if CommandLine.arguments.contains("--live") {
+        let fallback = CommandLine.arguments.contains("--live")
+        if fallback || CommandLine.arguments.contains("--online") {
             let client = Update.Client(defaults: defaults, transport: { request, limit in
-                if request.url == Update.api { return reply(request, 403) }
+                if fallback && request.url == Update.channel { return reply(request, 503) }
                 return try await Update.fetch(request, limit: limit)
             })
             guard let latest = try await client.check(current: "0.0.0") else { fatalError("No release") }
+            if CommandLine.arguments.count > 2 {
+                precondition(latest.tag == CommandLine.arguments[2], "Unexpected version on beta channel")
+            }
             let bytes = try await client.verifiedArchive(latest, current: "0.0.0")
-            print("Verified \(latest.filename) (\(bytes.count) bytes) via fallback. No installation.")
+            print("Verified \(latest.filename) (\(bytes.count) bytes) via \(fallback ? "fallback" : "normal route"). No installation.")
             return
         }
+        try testVersions()
         try await testDiscovery(defaults)
         try await testRateLimits(defaults)
         try await testDownload(defaults)

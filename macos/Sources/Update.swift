@@ -1,12 +1,13 @@
-// Check the GitHub release API first. A rate limit or a bad response can
-// still be resolved through the repository's public latest-release redirect.
+// GitHub's latest-release endpoint omits prereleases. Read a single
+// validated tag from the beta channel, never an arbitrary download URL.
 import Foundation
 import CryptoKit
 
 enum Update {
-    static let repo = "wangjingye342/MonitorInput"
-    static let api = URL(string: "https://api.github.com/repos/\(repo)/releases/latest")!
-    static let latest = URL(string: "https://github.com/\(repo)/releases/latest")!
+    static let repo = "wangjingye342/OrbitHub"
+    static let repositoryID = "1510269644"
+    static let channel = URL(string: "https://raw.githubusercontent.com/\(repo)/main/channels/beta.txt")!
+    static let api = URL(string: "https://api.github.com/repos/\(repo)/contents/channels/beta.txt?ref=main")!
     static let client = Client()
 
     struct Failed: LocalizedError {
@@ -16,36 +17,70 @@ enum Update {
 
     struct Info {
         let version: String
+        let core: String
+        let beta: Int?
+        private let components: [Int]
         var tag: String { "v" + version }
-        var filename: String { "MonitorInput-\(version).zip" }
+        var filename: String { "OrbitHub-\(version).zip" }
         private var base: String { "https://github.com/\(repo)/releases/download/\(tag)/" }
         var zip: URL { URL(string: base + filename)! }
         var checksums: URL { URL(string: base + "SHA256SUMS.txt")! }
 
         init?(tag: String) {
-            guard tag.first == "v" else { return nil }
-            let parts = tag.dropFirst().split(separator: ".", omittingEmptySubsequences: false)
-            guard parts.count == 3, parts.allSatisfy({ part in
-                (1...9).contains(part.utf8.count) && (part == "0" || part.first != "0")
-                    && part.utf8.allSatisfy { (48...57).contains($0) }
-            }) else { return nil }
-            version = String(tag.dropFirst())
+            guard tag.first == "v", tag.utf8.count <= 48 else { return nil }
+            let value = String(tag.dropFirst())
+            let parts = value.components(separatedBy: "-beta.")
+            guard parts.count == 1 || parts.count == 2 else { return nil }
+            let digits = parts[0].components(separatedBy: ".")
+            guard digits.count == 3 else { return nil }
+            func number(_ field: String) -> Int? {
+                guard (1...9).contains(field.utf8.count),
+                      field == "0" || field.first != "0",
+                      field.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
+                return Int(field)
+            }
+            let xyz = digits.compactMap(number)
+            guard xyz.count == 3 else { return nil }
+            if parts.count == 2 {
+                guard let n = number(parts[1]), n > 0 else { return nil }
+                beta = n
+            } else { beta = nil }
+            components = xyz
+            core = parts[0]
+            version = value
+        }
+
+        init?(channel data: Data) {
+            var bytes = data
+            if bytes.last == 10 {
+                bytes.removeLast()
+                if bytes.last == 13 { bytes.removeLast() }
+            }
+            guard let text = String(data: bytes, encoding: .ascii) else { return nil }
+            self.init(tag: text)
+        }
+
+        func newer(than current: String) -> Bool {
+            guard let old = Info(tag: "v" + current) else { return false }
+            if components != old.components { return old.components.lexicographicallyPrecedes(components) }
+            // A stable release supersedes every beta of its core version.
+            return (beta ?? Int.max) > (old.beta ?? Int.max)
+        }
+
+        func matches(bundle metadata: [String: Any]) -> Bool {
+            let build = core + (beta.map { "b\($0)" } ?? "")
+            return metadata["CFBundleIdentifier"] as? String == "cn.monitorinput.switcher"
+                && metadata["CFBundleExecutable"] as? String == "MonitorInput"
+                && metadata["CFBundleShortVersionString"] as? String == core
+                && metadata["CFBundleVersion"] as? String == build
+                && metadata["OrbitHubReleaseVersion"] as? String == version
         }
     }
 
     static var currentVersion: String {
-        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0"
-    }
-
-    static func compare(_ a: String, _ b: String) -> Int {
-        let pa = a.split(separator: ".").map { Int($0) ?? 0 }
-        let pb = b.split(separator: ".").map { Int($0) ?? 0 }
-        for i in 0..<max(pa.count, pb.count) {
-            let x = i < pa.count ? pa[i] : 0
-            let y = i < pb.count ? pb[i] : 0
-            if x != y { return x > y ? 1 : -1 }
-        }
-        return 0
+        let bundle = Bundle.main
+        return (bundle.object(forInfoDictionaryKey: "OrbitHubReleaseVersion") as? String)
+            ?? (bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0.0.0"
     }
 
     // Inspect each Location ourselves, including the asset CDN handoff.
@@ -71,7 +106,7 @@ enum Update {
 
     static func fetch(_ request: URLRequest, limit: Int) async throws -> Reply {
         // Read the original status and Location even on a bodyless redirect.
-        if request.url?.host == "github.com" || request.url == api {
+        if request.url?.host == "github.com" || request.url == api || request.url == channel {
             let (stream, response) = try await session.bytes(for: request)
             defer { stream.task.cancel() }
             guard let http = response as? HTTPURLResponse else { throw invalidResponse }
@@ -100,7 +135,7 @@ enum Update {
         private let defaults: UserDefaults
         private let now: () -> Date
         private let transport: Fetch
-        private let pausedUntil = "Update.GitHubAPIRetryDate"
+        private let pausedUntil = "OrbitHub.Update.ContentsRetryDate"
         private let redirects = [301, 302, 303, 307, 308]
 
         init(defaults: UserDefaults = .standard, now: @escaping () -> Date = Date.init,
@@ -112,9 +147,10 @@ enum Update {
 
         private func get(_ url: URL, limit: Int) async throws -> Reply {
             var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData,
-                                     timeoutInterval: url == api ? 8 : 20)
-            request.setValue("MonitorInput/\(currentVersion)", forHTTPHeaderField: "User-Agent")
-            if url == api { request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept") }
+                                     timeoutInterval: (url == api || url == channel) ? 8 : 20)
+            request.setValue("OrbitHub/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+            if url == api { request.setValue("application/vnd.github.raw+json", forHTTPHeaderField: "Accept") }
+            if url == api || url == channel { request.setValue("no-cache", forHTTPHeaderField: "Cache-Control") }
             let reply = try await transport(request, limit)
             guard reply.response.url == url, reply.data.count <= limit else { throw invalidResponse }
             return reply
@@ -137,35 +173,16 @@ enum Update {
             defaults.set(until > start ? min(until, start + 86400) : start + 60, forKey: pausedUntil)
         }
 
-        private struct Release: Decodable {
-            let tag_name: String
-            let draft, prerelease: Bool
-            let assets: [Asset]
-            struct Asset: Decodable { let name: String }
-        }
-
         private func discover() async throws -> Info {
-            if defaults.double(forKey: pausedUntil) <= now().timeIntervalSince1970,
-               let result = try? await get(api, limit: 1_048_576) {
-                switch result.response.statusCode {
-                case 403, 429: pauseAPI(result.response)
-                case 200:
-                    if let release = try? JSONDecoder().decode(Release.self, from: result.data),
-                       !release.draft, !release.prerelease, let info = Info(tag: release.tag_name),
-                       release.assets.contains(where: { $0.name == info.filename }),
-                       release.assets.contains(where: { $0.name == "SHA256SUMS.txt" }) {
-                        return info
-                    }
-                default: break
-                }
-            }
+            if let result = try? await get(channel, limit: 64), result.response.statusCode == 200,
+               let info = Info(channel: result.data) { return info }
             try Task.checkCancellation()
-            let (_, response) = try await get(latest, limit: 65_536)
-            let path = "/\(repo)/releases/tag/"
-            guard redirects.contains(response.statusCode),
-                  let location = response.value(forHTTPHeaderField: "Location"),
-                  let prefix = ["https://github.com" + path, path].first(where: { location.hasPrefix($0) }),
-                  let info = Info(tag: String(location.dropFirst(prefix.count))) else {
+            guard defaults.double(forKey: pausedUntil) <= now().timeIntervalSince1970 else {
+                throw Failed(message: "更新通道暂时不可用，GitHub 备用通道已限流。请稍后重试。")
+            }
+            let result = try await get(api, limit: 64)
+            if [403, 429].contains(result.response.statusCode) { pauseAPI(result.response) }
+            guard result.response.statusCode == 200, let info = Info(channel: result.data) else {
                 throw invalidResponse
             }
             return info
@@ -173,23 +190,32 @@ enum Update {
 
         // nil is reserved for a successful check with no newer release.
         func check(current: String) async throws -> Info? {
+            guard Info(tag: "v" + current) != nil else { throw invalidResponse }
             let info = try await discover()
-            return compare(info.version, current) > 0 ? info : nil
+            return info.newer(than: current) ? info : nil
+        }
+
+        private func releaseAsset(_ raw: String) -> URL? {
+            let hosts = ["release-assets.githubusercontent.com", "objects.githubusercontent.com",
+                         "github-releases.githubusercontent.com"]
+            guard let parts = URLComponents(string: raw), parts.scheme == "https",
+                  let host = parts.host, hosts.contains(host), raw.hasPrefix("https://" + host + "/"),
+                  parts.user == nil, parts.password == nil, parts.port == nil, parts.fragment == nil,
+                  let destination = parts.url, destination.absoluteString == raw else { return nil }
+            let path = parts.percentEncodedPath.components(separatedBy: "/")
+            guard path.count == 4, path[0].isEmpty,
+                  ["github-production-release-asset", "github-production-release-asset-2e65be"].contains(path[1]),
+                  path[2] == repositoryID, path[3].utf8.count == 36,
+                  let uuid = UUID(uuidString: path[3]), uuid.uuidString.lowercased() == path[3].lowercased()
+            else { return nil }
+            return destination
         }
 
         private func asset(_ url: URL, limit: Int) async throws -> Data {
             var reply = try await get(url, limit: limit)
             if redirects.contains(reply.response.statusCode) {
-                let hosts = ["release-assets.githubusercontent.com", "objects.githubusercontent.com",
-                             "github-releases.githubusercontent.com"]
                 guard let raw = reply.response.value(forHTTPHeaderField: "Location"),
-                      hosts.contains(where: { raw.hasPrefix("https://" + $0 + "/") }),
-                      let parts = URLComponents(string: raw), parts.scheme == "https",
-                      let host = parts.host, hosts.contains(host), parts.port == nil,
-                      parts.user == nil, parts.password == nil, parts.fragment == nil,
-                      parts.path.count > 1, !parts.path.hasPrefix("//"),
-                      let destination = parts.url, destination.absoluteString == raw
-                else { throw invalidResponse }
+                      let destination = releaseAsset(raw) else { throw invalidResponse }
                 reply = try await get(destination, limit: limit)
             }
             guard reply.response.statusCode == 200, !reply.data.isEmpty,
@@ -214,7 +240,7 @@ enum Update {
         }
 
         func verifiedArchive(_ info: Info, current: String) async throws -> Data {
-            guard compare(info.version, current) > 0 else { throw Failed(message: "当前版本无需更新。") }
+            guard info.newer(than: current) else { throw Failed(message: "当前版本无需更新。") }
             let sums = try await asset(info.checksums, limit: 65_536)
             let expected = try checksum(sums, filename: info.filename)
             let bytes = try await asset(info.zip, limit: 64 * 1024 * 1024)
@@ -230,13 +256,13 @@ enum Update {
     static func install(_ info: Info) async throws {
         let dest = Bundle.main.bundlePath
         guard !dest.hasPrefix("/Volumes/") else {
-            throw Failed(message: "请先把 MonitorInput 从磁盘映像拖进「应用程序」再更新。")
+            throw Failed(message: "请先把 OrbitHub 从磁盘映像拖进「应用程序」再更新。")
         }
         let bytes = try await client.verifiedArchive(info, current: currentVersion)
-        try apply(zip: bytes, dest: dest, version: info.version)
+        try apply(zip: bytes, dest: dest, info: info)
     }
 
-    private static func apply(zip: Data, dest: String, version: String) throws {
+    private static func apply(zip: Data, dest: String, info: Info) throws {
         let fm = FileManager.default
         let work = fm.temporaryDirectory.appendingPathComponent("mi-update-\(UUID().uuidString)")
         try fm.createDirectory(at: work, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
@@ -254,11 +280,19 @@ enum Update {
         guard ditto.terminationStatus == 0 else { throw simple("解压失败") }
 
         let newApp = work.appendingPathComponent("MonitorInput.app")
-        guard let app = Bundle(url: newApp), app.bundleIdentifier == "cn.monitorinput.switcher",
-              app.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String == version,
-              let executable = app.executableURL, fm.isExecutableFile(atPath: executable.path) else {
+        guard let app = Bundle(url: newApp), let metadata = app.infoDictionary,
+              info.matches(bundle: metadata),
+              let executable = app.executableURL, fm.isExecutableFile(atPath: executable.path),
+              executable.resolvingSymlinksInPath() == work.resolvingSymlinksInPath()
+                  .appendingPathComponent("MonitorInput.app/Contents/MacOS/MonitorInput") else {
             throw simple("安装包中的应用或版本不匹配。")
         }
+        let verify = Process()
+        verify.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        verify.arguments = ["--verify", "--deep", "--strict", newApp.path]
+        try verify.run()
+        verify.waitUntilExit()
+        guard verify.terminationStatus == 0 else { throw simple("应用签名校验失败。") }
 
         // Pass paths as positional arguments, including paths with "$" or
         // quotes. Keep the original bundle until the replacement launches.

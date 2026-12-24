@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity type="win32" name="MonitorInput" version="1.5.0.0" processorArchitecture="*"/>
-  <description>MonitorInput</description>
+  <assemblyIdentity type="win32" name="MonitorInput" version="3.0.0.1" processorArchitecture="*"/>
+  <description>OrbitHub</description>
 
   <!-- 声明 DPI 感知。不声明的话 Windows 会把整个窗口按 150% 拉伸位图，
        自绘的界面在高分屏上会糊成一片，坐标也算不准。 -->

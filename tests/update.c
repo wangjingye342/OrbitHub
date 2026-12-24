@@ -1,32 +1,40 @@
-// Standalone updater tests. No package is ever installed or launched.
+// Standalone Windows update checks. Mock transport unless --online or --live
+// is explicitly passed. Downloads are verified, never launched or installed.
 #include "../windows/update.c"
 #include <assert.h>
 
-#define ROOT "https://github.com" RELEASES
-#define SETUP "MonitorInput-Setup-2.10.1.exe"
-#define GOOD_TAG ROOT "tag/v2.10.1"
+#define TAG "v3.0.0-beta.2"
+#define ROOT "https://github.com/wangjingye342/OrbitHub/releases/download/"
+#define SETUP "OrbitHub-Setup-3.0.0-beta.2.exe"
+#define URL L"" ROOT TAG "/" SETUP
 #define SUM "61f96cd93c1d4e3e7ce49c063da0862fb5504ded234721d98e7bbd89a7ba1ca0"
-#define API_JSON "{\"tag_name\":\"v2.10.1\",\"assets\":[{\"browser_download_url\":\"" ROOT "download/v2.10.1/" SETUP "\"}]}"
-static int calls[4],error=403,badFile;
-static const char *target=GOOD_TAG,*json=API_JSON,*sums=SUM "  " SETUP "\n";
+#define PREFIX L"/github-production-release-asset/1510269644/"
+#define ASSET_ID L"c326af57-0b5f-4a46-0123-456789abcdef"
+#define CDN L"https://release-assets.githubusercontent.com"
+
+static int calls[4],rawStatus=200,apiStatus=200,badFile;
+static const char *primary=TAG "\n",*secondary=TAG "\r\n",*sums=SUM "  " SETUP "\n";
 
 static void mock(enum Endpoint route,const WCHAR *path,Response *r) {
     calls[route]++;
     r->status=200;
-    if (route==API) {
-        assert(!wcscmp(path,GH_API_PATH));
-        r->status=error;
-        if (error==200) r->body=(BYTE *)_strdup(json);
+    if (route==RAW) {
+        assert(!wcscmp(GH_RAW_HOST,L"raw.githubusercontent.com"));
+        assert(!wcscmp(path,L"/wangjingye342/OrbitHub/main/channels/beta.txt"));
+        r->status=rawStatus;
+        r->body=(BYTE *)_strdup(primary);
+    } else if (route==API) {
+        assert(!wcscmp(GH_API_HOST,L"api.github.com"));
+        assert(!wcscmp(path,L"/repos/wangjingye342/OrbitHub/contents/channels/beta.txt?ref=main"));
+        r->status=apiStatus;
+        if (apiStatus==200) r->body=(BYTE *)_strdup(secondary);
         else r->retryAt=time(NULL)+83;
-    } else if (route==WEB) {
-        assert(!wcscmp(path,GH_WEB_PATH));
-        r->status=target ? 302 : 503;
-        if (target) strcpy(r->location,target);
     } else if (route==CHECKSUM) {
-        assert(!wcscmp(path,L"" RELEASES "download/v2.10.1/SHA256SUMS.txt"));
+        assert(!wcscmp(path,L"/wangjingye342/OrbitHub/releases/download/" TAG "/SHA256SUMS.txt"));
         r->body=(BYTE *)_strdup(sums);
     } else {
-        assert(!wcscmp(path,L"" RELEASES "download/v2.10.1/" SETUP));
+        assert(route==PACKAGE);
+        assert(!wcscmp(path,L"/wangjingye342/OrbitHub/releases/download/" TAG "/" SETUP));
         r->body=calloc(1,65536);
         r->body[0]='M';r->body[1]='Z';
         r->size=65536;
@@ -34,81 +42,138 @@ static void mock(enum Endpoint route,const WCHAR *path,Response *r) {
         if (badFile==2) r->size--;
         if (badFile==3) r->status=404;
         if (badFile==4) r->body[0]='<';
+        return;
     }
+    if (r->body) r->size=(DWORD)strlen((char *)r->body);
 }
 
-static void tests(void) {
+static void versions(void) {
+    const char *ordered[]={"0.0.0","2.6.2","v3.0.0-beta.1","3.0.0-beta.2","v3.0.0-beta.10",
+                           "3.0.0-beta.999999999","v3.0.0","3.0.1-beta.1","3.1.0","3.10.0","4.0.0"};
+    for (size_t i=0;i<sizeof ordered/sizeof *ordered;i++)
+        for (size_t j=0;j<sizeof ordered/sizeof *ordered;j++)
+            assert(Update_CompareVersion(ordered[i],ordered[j])==((i>j)-(i<j)));
+    assert(!Update_CompareVersion("3.0.0-beta.1","v3.0.0-beta.1"));
+    assert(!Update_CompareVersion(NULL,"3.0.0"));
+    const char *bad[]={"","3.0.0","V3.0.0","v3.0","v3","v3.0.0.1","v3..0","v03.0.0","v3.0.00",
+        "v3.0.0-BETA.1","v3.0.0-beta","v3.0.0-beta.0","v3.0.0-beta.01","v3.0.0-beta.-1",
+        "v3.0.0-beta.1000000000","v3.0.1000000000","v3.0.0-alpha.1","v3.0.0+abc",
+        "v3.0.0?x","v3.0.0/../1","v3.0.0-beta.1\nv3.0.0","v3.0.0\r","v3.0.0\n\n",
+        "v3.0.0\r\n\n","v3.0.0 "," v3.0.0","<html>Unavailable</html>",
+        "https://github.com/wangjingye342/OrbitHub/releases/tag/v3.0.0"};
+    UpdateOnlineInfo info;
+    for (size_t i=0;i<sizeof bad/sizeof *bad;i++) {
+        time_t retry=0;
+        primary=secondary=bad[i];
+        assert(!checkLatest("2.6.2",&info,mock,&retry) && !info.hasUpdate && !info.url[0]);
+    }
+    Response r={.status=200,.size=sizeof TAG+2,.body=(BYTE *)TAG "\0xx"};
+    assert(!releaseInfo(&info,"2.6.2",&r,FALSE));
+    r.size=MAX_TAG+2;
+    assert(!releaseInfo(&info,"2.6.2",&r,FALSE));
+    primary=secondary=TAG;
+}
+
+static void redirects(void) {
+    const WCHAR *host,*path;
+    assert(assetRedirect(CDN PREFIX ASSET_ID L"?sp=r&sig=opaque%2Fdata",&host,&path));
+    assert(!wcscmp(host,L"release-assets.githubusercontent.com"));
+    assert(!wcscmp(path,PREFIX ASSET_ID L"?sp=r&sig=opaque%2Fdata"));
+    assert(assetRedirect(L"https://objects.githubusercontent.com/github-production-release-asset-2e65be/1510269644/" ASSET_ID,&host,&path));
+    assert(assetRedirect(L"https://github-releases.githubusercontent.com" PREFIX ASSET_ID,&host,&path));
+    const WCHAR *bad[]={NULL,L"",L"http://release-assets.githubusercontent.com" PREFIX ASSET_ID,
+        CDN L".invalid" PREFIX ASSET_ID,CDN L"@elsewhere.com" PREFIX ASSET_ID,CDN L":8443" PREFIX ASSET_ID,
+        L"https://github.com" PREFIX ASSET_ID,CDN L"/github-production-release-asset/15102696440/" ASSET_ID,
+        CDN L"/github-production-release-asset/100/" ASSET_ID,CDN PREFIX L"../" ASSET_ID,
+        CDN PREFIX ASSET_ID L"/extra",CDN PREFIX ASSET_ID L"?sig=abc#z",CDN PREFIX ASSET_ID L"?x=\\",
+        CDN PREFIX ASSET_ID L"?sig=x\r\nfoo",CDN PREFIX L"short",CDN PREFIX L"000000000000000000000000000000000000",
+        CDN PREFIX L"c326af57-0b5f-4a46-0123-456789abcdeg",URL};
+    for (size_t i=0;i<sizeof bad/sizeof *bad;i++) assert(!assetRedirect(bad[i],&host,&path));
+}
+
+static void channels(void) {
     assert(retryTime(100,L"120",L"")>220);
     assert(retryTime(100,L"",L"430")>430);
     assert(retryTime(100,L"Thu, 01 Jan 1970 00:05:00 GMT",L"")>300);
     assert(retryTime(100,L"invalid",L"")>=160);
     UpdateOnlineInfo info;
     time_t retry=0;
-    error=200;
-    assert(checkLatest("2.9.9",&info,mock,&retry) && info.hasUpdate && info.isSetup);
-    assert(!info.viaRelease && !calls[WEB] && !strcmp(info.version,"2.10.1"));
-    assert(checkLatest("v2.10.1",&info,mock,&retry) && !info.hasUpdate && !calls[WEB]);
-    assert(checkLatest("3.0.0",&info,mock,&retry) && !info.hasUpdate && !calls[WEB]);
-    json="{\"tag_name\":\"v2.10.1\",\"assets\":[]}";
-    assert(checkLatest("2.4.0",&info,mock,&retry) && info.viaRelease && info.hasUpdate);
-    json="<html>temporarily unavailable</html>";
-    assert(checkLatest("2.4.0",&info,mock,&retry) && info.viaRelease);
-    json=API_JSON;
-    int errors[]={403,429,500,0};
-    for (int i=0;i<4;i++) {
-        int seen=calls[API];
-        error=errors[i];
-        retry=0;
-        assert(checkLatest("2.4.0",&info,mock,&retry) && info.viaRelease && info.hasUpdate);
-        assert(info.isSetup && !wcscmp(info.url,L"" ROOT "download/v2.10.1/" SETUP));
-        assert(calls[API]==seen+1);
-        if (error==403 || error==429) {
+    memset(calls,0,sizeof calls);
+    primary=TAG "\n";secondary=TAG "\r\n";
+    assert(checkLatest("3.0.0-beta.1",&info,mock,&retry) && info.hasUpdate && info.isSetup);
+    assert(!info.viaApi && !calls[API] && !strcmp(info.version,"3.0.0-beta.2") && !wcscmp(info.url,URL));
+    assert(checkLatest(TAG,&info,mock,&retry) && !info.hasUpdate && !calls[API]);
+    assert(checkLatest("3.0.0",&info,mock,&retry) && !info.hasUpdate && !calls[API]);
+    primary="v3.0.0\r\n";
+    assert(checkLatest("3.0.0-beta.99",&info,mock,&retry) && info.hasUpdate && !info.viaApi);
+    assert(!wcscmp(info.url,L"" ROOT "v3.0.0/OrbitHub-Setup-3.0.0.exe"));
+    primary="<html>temporarily unavailable</html>";
+    assert(checkLatest("2.6.2",&info,mock,&retry) && info.viaApi && info.hasUpdate);
+    primary=TAG;
+    int errors[]={403,429,500,0,302};
+    for (int i=0;i<5;i++) {
+        int seen=calls[RAW];
+        rawStatus=errors[i];apiStatus=200;retry=0;
+        assert(checkLatest("2.6.2",&info,mock,&retry) && info.viaApi && info.hasUpdate);
+        assert(info.isSetup && !wcscmp(info.url,URL) && calls[RAW]==seen+1);
+        apiStatus=errors[i];
+        assert(!checkLatest("2.6.2",&info,mock,&retry) && !info.hasUpdate);
+        if (apiStatus==403 || apiStatus==429) {
             assert(retry>time(NULL));
-            assert(checkLatest("2.10.1",&info,mock,&retry) && !info.hasUpdate && info.viaRelease);
-            assert(calls[API]==seen+1);
+            int count=calls[API];
+            assert(!checkLatest("2.6.2",&info,mock,&retry) && calls[API]==count);
+            rawStatus=200;
+            assert(checkLatest("2.6.2",&info,mock,&retry) && info.hasUpdate && !info.viaApi);
+            assert(calls[API]==count);
         } else assert(!retry);
     }
-    const char *bad[]={NULL,"","http://github.com" RELEASES "tag/v2.10.1",
-        "https://github.com.invalid" RELEASES "tag/v2.10.1",
-        "https://github.com/elsewhere/MonitorInput/releases/tag/v2.10.1",
-        ROOT "tag/2.10.1",ROOT "tag/v2.10.1.1",ROOT "tag/v2.10.1-beta",
-        ROOT "tag/v2.10.1?x",ROOT "tag/v2.10.1/../1",ROOT "tag/v2.10.0000000000001"};
-    for (size_t i=0;i<sizeof bad/sizeof *bad;i++) {
-        target=bad[i];
-        assert(!checkLatest("2.4.0",&info,mock,&retry) && !info.hasUpdate);
-    }
-    target=RELEASES "tag/v2.10.1";
-    assert(checkLatest("2.4.0",&info,mock,&retry));
+    rawStatus=apiStatus=200;
+}
+
+static void downloads(void) {
+    UpdateOnlineInfo info;
+    time_t retry=0;
+    assert(checkLatest("3.0.0-beta.1",&info,mock,&retry));
     WCHAR path[MAX_PATH]=L"";
+    UpdateOnlineInfo fake=info;
+    wcscat(fake.url,L"?other");
+    assert(!download(&fake,path,MAX_PATH,mock));
+    fake=info;strcpy(fake.tag,"v3.0.0-beta.3");
+    assert(!download(&fake,path,MAX_PATH,mock));
+    fake=info;fake.isSetup=FALSE;
+    assert(!download(&fake,path,MAX_PATH,mock));
+    fake=info;memset(fake.version,'0',sizeof fake.version);
+    assert(!download(&fake,path,MAX_PATH,mock));
+    assert(!calls[CHECKSUM] && !calls[PACKAGE]);
     sums=SUM "  wrong.exe\n";
     assert(!download(&info,path,MAX_PATH,mock) && !calls[PACKAGE]);
     sums=SUM "  " SETUP "\n" SUM "  " SETUP "\n";
     assert(!download(&info,path,MAX_PATH,mock) && !calls[PACKAGE]);
     sums="malformed manifest\n";
     assert(!download(&info,path,MAX_PATH,mock) && !calls[PACKAGE]);
-    sums=SUM "  " SETUP "\r\n";
+    sums=SUM "  example.zip\n" SUM "  " SETUP "\r\n";
     for (badFile=1;badFile<=4;badFile++)
         assert(!download(&info,path,MAX_PATH,mock) && !path[0]);
     badFile=0;
     assert(download(&info,path,MAX_PATH,mock));
-    assert(DeleteFileW(path));
-    puts("Windows updater: primary, throttling, cooldown, fallback, strict tags and verified downloads passed.");
+    assert(wcsstr(path,L"OrbitHub-Setup-3.0.0-beta.2-") && DeleteFileW(path));
+    puts("OrbitHub Windows: beta/stable, channel fallback, cooldown, pinned redirects and verified downloads passed.");
 }
 
 static void limited(enum Endpoint route,const WCHAR *path,Response *r) {
-    if (route==API) r->status=403;
+    if (route==RAW) r->status=403;
     else fetch(route,path,r);
 }
 
 int main(int argc,char **argv) {
-    if (argc==1) { tests();return 0; }
-    int web=!strcmp(argv[1],"--live");
-    if (!web && strcmp(argv[1],"--online")) return 1;
+    if (argc==1) { versions();redirects();channels();downloads();return 0; }
+    int fallback=!strcmp(argv[1],"--live");
+    if (!fallback && strcmp(argv[1],"--online")) return 1;
     UpdateOnlineInfo info;
     time_t retry=0;
-    if (!checkLatest("0.0.0",&info,web?limited:fetch,&retry) || !info.hasUpdate ||
-        !info.isSetup || (web && !info.viaRelease)) return 2;
-    printf("Latest release via %s: %s\n",info.viaRelease?"web":"API",info.tag);
+    if (!checkLatest("0.0.0",&info,fallback?limited:fetch,&retry) || !info.hasUpdate ||
+        !info.isSetup || (fallback && !info.viaApi)) return 2;
+    printf("Latest release via %s: %s\n",info.viaApi?"Contents API":"raw channel",info.tag);
     if (argc>2 && strcmp(info.tag,argv[2])) return 3;
     WCHAR dest[MAX_PATH];
     if (!Update_Download(&info,dest,MAX_PATH)) return 4;

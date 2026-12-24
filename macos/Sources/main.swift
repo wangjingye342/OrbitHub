@@ -1,4 +1,4 @@
-// MonitorInput for macOS — 菜单栏切换显示器输入源（DDC/CI / VCP 0x60）
+// OrbitHub for macOS — 菜单栏切换显示器输入源（DDC/CI / VCP 0x60）
 //
 // 适用于 Apple Silicon（M 系列）。通过 IOKit 的 IOAVService 私有接口
 // 向显示器发送 DDC/CI 指令，无需任何驱动或第三方软件。
@@ -1685,7 +1685,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
 
         Log.rotateIfNeeded()
-        Link.version = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "?"
+        Link.version = Update.currentVersion
         if mi_valid(Store.code) == 0 { Store.renewCode() }
 
         Autostart.repair()
@@ -2239,7 +2239,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func showAbout() {
-        let ver = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? ""
+        let ver = Update.currentVersion
         let alert = NSAlert()
         alert.messageText = "OrbitHub \(ver)"
         var info = "桌面工具台 · 文件暂存、显示器切换和跨设备剪贴板。\n"

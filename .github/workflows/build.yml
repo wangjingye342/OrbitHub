@@ -12,6 +12,7 @@ jobs:
   macos:
     name: macOS (Apple Silicon)
     runs-on: macos-15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
@@ -74,13 +75,67 @@ jobs:
             macos/Sources/{DisplayMemory,Permissions,ClipboardItems,ImageClipboard,ClipboardHUD,Glass,Hub,Settings,Update}.swift -lc++ -framework Carbon -framework ImageIO -framework Cocoa -framework IOKit -framework CoreGraphics -lz -o "$tmp/render"
           "$tmp/render"
       - uses: actions/upload-artifact@v4
+        if: always() && !cancelled()
         with:
           name: AppKit-preview
           path: mac-*.png
 
+      - name: Package (dmg)
+        run: |
+          cd macos
+          chmod +x make-dmg.sh
+          ./make-dmg.sh
+          ls -lh MonitorInput.dmg
+
+      - name: Verify dmg
+        run: |
+          cd macos
+          MNT=$(mktemp -d)
+          hdiutil attach MonitorInput.dmg -nobrowse -readonly -mountpoint "$MNT"
+          echo "--- 卷内容 ---"
+          ls -la "$MNT"
+          echo "--- 可执行文件架构 ---"
+          file "$MNT/MonitorInput.app/Contents/MacOS/MonitorInput"
+          # 名字必须固定为 MonitorInput.app，否则用户没法直接覆盖旧版
+          test -d "$MNT/MonitorInput.app" || { echo "::error::DMG 里没有 MonitorInput.app"; exit 1; }
+          test -L "$MNT/Applications"     || { echo "::error::缺少 Applications 软链接"; exit 1; }
+          test -f "$MNT/MonitorInput.app/Contents/Resources/AppIcon.icns" \
+            || { echo "::error::缺少应用图标 AppIcon.icns"; exit 1; }
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIconFile" \
+            "$MNT/MonitorInput.app/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleDisplayName" \
+            "$MNT/MonitorInput.app/Contents/Info.plist" | grep -qx OrbitHub \
+            || { echo "::error::CFBundleDisplayName 不是 OrbitHub"; exit 1; }
+          lipo -archs "$MNT/MonitorInput.app/Contents/MacOS/MonitorInput" | grep -q arm64 \
+            || { echo "::error::不是 arm64"; exit 1; }
+          codesign --verify --deep --strict --verbose=2 "$MNT/MonitorInput.app"
+          cmp "$MNT/MonitorInput.app/Contents/MacOS/MonitorInput" MonitorInput.app/Contents/MacOS/MonitorInput
+          hdiutil detach "$MNT" -quiet
+
+      - name: Prepare versioned Mac downloads
+        run: |
+          VER="$(/usr/libexec/PlistBuddy -c 'Print :OrbitHubReleaseVersion' macos/MonitorInput.app/Contents/Info.plist)"
+          test "$VER" = "$(python3 tests/release-version.py)"
+          cd macos
+          mv MonitorInput.dmg "OrbitHub-${VER}.dmg"
+          ditto -c -k --sequesterRsrc --keepParent MonitorInput.app "OrbitHub-${VER}.zip"
+          dst=$(mktemp -d)
+          ditto -x -k "OrbitHub-${VER}.zip" "$dst"
+          codesign --verify --deep --strict "$dst/MonitorInput.app"
+          cmp MonitorInput.app/Contents/MacOS/MonitorInput "$dst/MonitorInput.app/Contents/MacOS/MonitorInput"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OrbitHub-macos-arm64
+          if-no-files-found: error
+          path: |
+            macos/OrbitHub-*.dmg
+            macos/OrbitHub-*.zip
+
   windows:
     name: Windows (x64)
     runs-on: windows-latest
+    timeout-minutes: 20
     defaults:
       run:
         shell: msys2 {0}
@@ -96,6 +151,7 @@ jobs:
 
       - name: Test shared protocol
         run: |
+          set -euo pipefail
           echo "GCC_DIR=$(cygpath -w /ucrt64/bin)" >> "$GITHUB_ENV"
           gcc -std=c11 -O2 tests/hub-layout.c -o hub-layout.exe
           ./hub-layout.exe
@@ -108,6 +164,7 @@ jobs:
           gcc tests/wire.c shared/wire.c -lbcrypt -o wire-test.exe
       - name: Test clipboard sync
         run: |
+          set -euo pipefail
           g++ -O2 -static tests/imageclip.cpp -o imageclip-test.exe -lwindowscodecs -lole32 -luuid -luser32 -lgdi32 -lshell32
           ./imageclip-test.exe
           g++ -O2 -static tests/clipconflict.cpp -o clipconflict-test.exe
@@ -123,6 +180,7 @@ jobs:
           path: cliphud-confirm.png
       - name: Test shared shelf and three-device loopback
         run: |
+          set -euo pipefail
           gcc -O2 -c shared/monocypher/monocypher.c -o mono-test.o
           g++ -std=c++17 -O2 -static tests/shelf-store.cpp shared/shelf_store.cpp -o shelf-store-test.exe -lole32 -lshell32 -luuid
           ./shelf-store-test.exe
@@ -136,6 +194,7 @@ jobs:
           ./hub-test.exe
       - name: Test Windows update channels
         run: |
+          set -euo pipefail
           gcc -O2 -static tests/update.c -o update-test.exe -lwinhttp -lbcrypt -lshell32 -ladvapi32
           ./update-test.exe
       - name: Check Windows HMAC compatibility
@@ -152,13 +211,41 @@ jobs:
 
       - name: Build
         run: |
+          set -euo pipefail
           cd windows
           chmod +x build.sh
           ./build.sh
 
       - name: Check panel layout and hit areas
         run: |
+          set -euo pipefail
           g++ -static tests/panel.cpp -lgdi32 -lgdiplus -o panel-test.exe
           ./panel-test.exe
           g++ -static tests/settings.cpp windows/popup.cpp -lgdi32 -lgdiplus -o settings-test.exe
           ./settings-test.exe
+
+      - name: Determine version
+        shell: pwsh
+        run: |
+          $ver = python tests/release-version.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "VER=$ver" >> $env:GITHUB_ENV
+
+      - name: Package (Inno Setup Installer)
+        shell: pwsh
+        run: |
+          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1)
+          if (-not $iscc) { $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" }
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          & $iscc "/DMyAppVersion=$env:VER" windows/installer.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Item -ErrorAction Stop "windows/OrbitHub-Setup-$env:VER.exe"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OrbitHub-win64-setup
+          if-no-files-found: error
+          path: windows/OrbitHub-Setup-*.exe

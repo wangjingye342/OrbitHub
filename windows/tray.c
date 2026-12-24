@@ -25,7 +25,7 @@
 #include "hub_settings.h"
 
 #define APP_TITLE       L"OrbitHub"
-#define APP_VERSION     "2.6.2"  // 联动报文里互报，方便确认对面装的是哪版
+#define APP_VERSION     "3.0.0-beta.1"  // 联动报文里互报，方便确认对面装的是哪版
 #define APP_REG_NAME    L"MonitorInputSwitcher"
 #define WM_TRAY         (WM_APP + 1)
 #define WM_DONE         (WM_APP + 2)
@@ -150,7 +150,7 @@ static int              g_onlineState = 0;
 static BOOL             g_onlineManual = FALSE;
 static UpdateOnlineInfo g_onlineInfo;
 static WCHAR            g_onlineDlPath[MAX_PATH] = L"";
-static char             g_onlineSkipVer[32] = "";
+static char             g_onlineSkipVer[64] = "";
 
 static HWND   g_hwnd;
 static HICON  g_icon;
@@ -1127,7 +1127,7 @@ static void writeDefaultConfig(const WCHAR *path) {
     char out[4096];
     out[0] = 0;
     strcat(out,
-        "; MonitorInput —— 显示器输入源配置\r\n"
+        "; OrbitHub —— 显示器输入源配置\r\n"
         ";\r\n"
         "; [*] 是所有显示器的默认值；每台显示器还可以有自己的段，段名是\r\n"
         "; DeviceID 里 MONITOR\\XXXX 的 XXXX（本文件已按检测结果生成好）。\r\n"
@@ -1790,9 +1790,9 @@ static void promptOnlineUpdate(void) {
     LeaveCriticalSection(&g_cs);
     if (!info.hasUpdate) return;
 
-    WCHAR wver[32] = L"", wcur[32] = L"";
-    MultiByteToWideChar(CP_UTF8, 0, info.version, -1, wver, 32);
-    MultiByteToWideChar(CP_UTF8, 0, APP_VERSION, -1, wcur, 32);
+    WCHAR wver[64] = L"", wcur[64] = L"";
+    MultiByteToWideChar(CP_UTF8, 0, info.version, -1, wver, 64);
+    MultiByteToWideChar(CP_UTF8, 0, APP_VERSION, -1, wcur, 64);
 
     WCHAR msg[512];
     swprintf(msg, 512,
@@ -2217,12 +2217,12 @@ static void buildSettingsRows(SetRow *rows, int *pn) {
     } else if (g_onlineState == 3) {
         wcscpy(updVal, L"正在下载并校验…");
     } else if (g_onlineState == 2 && g_onlineInfo.version[0]) {
-        WCHAR wv[32] = L"";
-        MultiByteToWideChar(CP_UTF8, 0, g_onlineInfo.version, -1, wv, 32);
+        WCHAR wv[64] = L"";
+        MultiByteToWideChar(CP_UTF8, 0, g_onlineInfo.version, -1, wv, 64);
         swprintf(updVal, 72, L"更新到 v%s", wv);
     }
     setRow(&rows[n++], STAB_GENERAL, SR_ROW, SID_UPDATE, 0, L"检查更新", updVal);
-    setRow(&rows[n++], STAB_GENERAL, SR_ROW, SID_ABOUT, 0, L"关于 OrbitHub", L"v2.6.2");
+    setRow(&rows[n++], STAB_GENERAL, SR_ROW, SID_ABOUT, 0, L"关于 OrbitHub", L"v" APP_VERSION);
 
     setRow(&rows[n++], STAB_GENERAL, SR_GROUP, 0, 0, L"配置与诊断", NULL);
     setRow(&rows[n++], STAB_GENERAL, SR_ROW, SID_EDITCFG, 0, L"编辑配置文件", L"inputs.ini");
@@ -2863,12 +2863,12 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     MessageBoxW(g_hwnd, L"当前已是最新版本。", APP_TITLE, MB_OK | MB_ICONINFORMATION);
                 } else {
                     int r = MessageBoxW(g_hwnd,
-                        L"暂时无法从 GitHub 接口或发布页获取版本信息，请稍后重试。\n\n"
+                        L"暂时无法通过主、备用通道检查 Beta 版更新，请稍后重试。\n\n"
                         L"要在浏览器中打开 Releases 页面手动查看吗？",
                         APP_TITLE, MB_YESNO | MB_ICONWARNING);
                     if (r == IDYES) {
                         ShellExecuteW(NULL, L"open",
-                                      L"https://github.com/wangjingye342/MonitorInput/releases/latest",
+                                      L"https://github.com/wangjingye342/OrbitHub/releases",
                                       NULL, NULL, SW_SHOWNORMAL);
                     }
                 }
@@ -2900,7 +2900,7 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             APP_TITLE, MB_YESNO | MB_ICONWARNING);
         if (r == IDYES) {
             ShellExecuteW(NULL, L"open",
-                          L"https://github.com/wangjingye342/MonitorInput/releases/latest",
+                          L"https://github.com/wangjingye342/OrbitHub/releases",
                           NULL, NULL, SW_SHOWNORMAL);
         }
         return 0;
@@ -3069,7 +3069,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow) {
             if (dot) strcpy(dot, "debug.log");
             g_logOn = TRUE;
             FILE *fp = fopen(g_logPath, "w");
-            if (fp) { fprintf(fp, "=== MonitorInput debug ===\n"); fclose(fp); }
+            if (fp) { fprintf(fp, "=== OrbitHub debug ===\n"); fclose(fp); }
         }
     }
 

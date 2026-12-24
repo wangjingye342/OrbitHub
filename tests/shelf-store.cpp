@@ -185,9 +185,16 @@ int main() {
     assert(read(edited) == "edited" && fs::exists(linked) && fs::exists(temp.path / "keep"));
     auto foreign = root / id(99);
     fs::create_directory(foreign);
+#ifndef _WIN32
+    // Exercise a foreign directory even if the host has a restrictive umask.
+    assert(chmod(foreign.c_str(), 0755) == 0);
+#endif
     write(foreign / ".shelf-part", "other");
     first.cleanup();
     assert(read(foreign / ".shelf-part") == "other");
+    assert(!first.ingest(id(99), path.u8string()));
+    assert(first.ingest(id(100), path.u8string()));
+    assert(first.remove(id(100)) && read(foreign / ".shelf-part") == "other");
     std::error_code ec;
     auto link = temp.path / "symbolic.txt";
     fs::create_symlink(path, link, ec);

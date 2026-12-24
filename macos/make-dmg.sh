@@ -5,7 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 APP="MonitorInput.app"
-VOL="MonitorInput"
+VOL="OrbitHub"
 ARCH="${ARCH:-arm64}"
 DMG="MonitorInput.dmg"
 STAGE=".dmg-stage"

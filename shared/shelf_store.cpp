@@ -251,10 +251,12 @@ struct FD {
 struct Directory : FD {
     string id;
     int parent = -1;
+    static bool privateDirectory(const struct stat &s) {
+        return S_ISDIR(s.st_mode) && s.st_uid == geteuid() && !(s.st_mode & 0077);
+    }
     bool owned() const {
         struct stat s{};
-        return local() && fstat(fd, &s) == 0 && S_ISDIR(s.st_mode) &&
-               s.st_uid == geteuid() && !(s.st_mode & 0077);
+        return local() && fstat(fd, &s) == 0 && privateDirectory(s);
     }
     bool root(const string &path, bool create = true) {
         if (!absolute(path)) return false;
@@ -313,7 +315,10 @@ struct Directory : FD {
             if (ids) {
                 if (validId(name) || (groups && name == "local")) {
                     struct stat s{};
-                    if (!fstatat(fd, name.c_str(), &s, AT_SYMLINK_NOFOLLOW) && S_ISDIR(s.st_mode))
+                    // An unrelated directory can have an ID-shaped name. Never
+                    // descend into it or let it block writes to the entire shelf.
+                    // object() rechecks ownership after opening the directory.
+                    if (!fstatat(fd, name.c_str(), &s, AT_SYMLINK_NOFOLLOW) && privateDirectory(s))
                         ids->push_back(std::move(name));
                 }
             } else {

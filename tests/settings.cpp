@@ -42,10 +42,10 @@ int main() {
         {STAB_GENERAL,SR_GROUP,0,0,L"应用与更新"},
         {STAB_GENERAL,SR_SWITCH,400,0,L"开机自动启动",L"",TRUE,TRUE},
         {STAB_GENERAL,SR_ROW,404,0,L"检查更新",L"检查新版",FALSE,TRUE},
-        {STAB_GENERAL,SR_ROW,405,0,L"关于 OrbitHub",L"v2.6.2",FALSE,TRUE},
+        {STAB_GENERAL,SR_ROW,405,0,L"关于 OrbitHub",L"v3.0.0-beta.1",FALSE,TRUE},
         {STAB_GENERAL,SR_GROUP,0,0,L"配置与诊断"},
         {STAB_GENERAL,SR_ROW,403,0,L"编辑配置文件",L"inputs.ini",FALSE,TRUE},
-        {STAB_GENERAL,SR_ROW,0,0,L"对端版本",L"v2.6.2"},
+        {STAB_GENERAL,SR_ROW,0,0,L"对端版本",L"v3.0.0-beta.1"},
         {STAB_GENERAL,SR_ROW,406,0,L"调试日志",L"点击打开",FALSE,TRUE}
     };
     assert(g_set.n + sizeof other / sizeof other[0] <= MAX_ROWS);

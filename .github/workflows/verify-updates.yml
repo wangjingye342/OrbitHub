@@ -1,0 +1,45 @@
+name: Verify published updates
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  mac:
+    name: macOS download checks
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify the public ZIP via both update routes without installing
+        run: |
+          tag="v$(python3 tests/release-version.py)"
+          if [[ "$GITHUB_EVENT_NAME" == release ]]; then test "$tag" = "$GITHUB_REF_NAME"; fi
+          swiftc macos/Sources/Update.swift tests/mac-update.swift -o update-test
+          ./update-test --online "$tag"
+          ./update-test --live "$tag"
+
+  windows:
+    name: Windows download checks
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: mingw-w64-ucrt-x86_64-gcc
+      - name: Verify the public installer via both update routes without installing
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          tag="$(cat channels/beta.txt)"
+          if [[ "$GITHUB_EVENT_NAME" == release ]]; then test "$tag" = "$GITHUB_REF_NAME"; fi
+          gcc -O2 -static tests/update.c -o update-test.exe -lwinhttp -lbcrypt -lshell32 -ladvapi32
+          ./update-test.exe --online "$tag"
+          ./update-test.exe --live "$tag"

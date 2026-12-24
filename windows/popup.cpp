@@ -1,4 +1,4 @@
-// MonitorInput 2 — per-pixel glass quick switcher.
+// OrbitHub — per-pixel glass quick switcher.
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
 #include <windowsx.h>
