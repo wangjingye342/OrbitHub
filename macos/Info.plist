@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key>
+    <string>MonitorInput</string>
+    <key>CFBundleDisplayName</key>
+    <string>OrbitHub</string>
+    <key>CFBundleIdentifier</key>
+    <string>cn.monitorinput.switcher</string>
+    <key>CFBundleExecutable</key>
+    <string>MonitorInput</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleVersion</key>
+    <string>2.6.2</string>
+    <key>CFBundleShortVersionString</key>
+    <string>2.6.2</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>12.0</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>通过本地网络发现并连接另一台电脑，协同切换显示器，同步已授权的剪贴板内容与共享暂存文件。</string>
+    <key>NSDesktopFolderUsageDescription</key>
+    <string>读取你从桌面选中的文件，用于本机暂存或发送到已授权的电脑。</string>
+    <key>NSDocumentsFolderUsageDescription</key>
+    <string>读取你从“文稿”选中的文件，用于本机暂存或发送到已授权的电脑。</string>
+    <key>NSDownloadsFolderUsageDescription</key>
+    <string>读取你从“下载”选中的文件，用于本机暂存或发送到已授权的电脑。</string>
+    <key>NSRemovableVolumesUsageDescription</key>
+    <string>读取你从移动存储设备选中的文件，用于本机暂存或发送到已授权的电脑。</string>
+    <key>LSUIElement</key>
+    <true/>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSHumanReadableCopyright</key>
+    <string>MIT License</string>
+</dict>
+</plist>

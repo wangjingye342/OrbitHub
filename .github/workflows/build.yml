@@ -1,0 +1,164 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    name: macOS (Apple Silicon)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Test shared protocol
+        run: |
+          clang tests/wire.c shared/wire.c -o wire-test
+          python3 tests/check_wire.py ./wire-test
+          clang -std=c11 -O2 tests/hub-layout.c -o hub-layout
+          ./hub-layout
+          clang -O2 tests/pair.c shared/pair.c shared/wire.c shared/monocypher/monocypher.c -o pair-test
+          ./pair-test
+
+      - name: Test clipboard sync
+        run: |
+          swiftc -import-objc-header shared/clip_png.h macos/Sources/ClipboardItems.swift macos/Sources/ImageClipboard.swift tests/mac-clipboard.swift -framework Cocoa -framework ImageIO -lz -o clipboard-test
+          ./clipboard-test
+          clang -O2 -dynamiclib tests/clipboard.c shared/wire.c shared/monocypher/monocypher.c -o clipboard.dylib
+          python3 tests/clipboard.py ./clipboard.dylib
+
+      - name: Test shared shelf and three-device loopback
+        run: |
+          clang -O2 -c shared/monocypher/monocypher.c -o mono-test.o
+          clang++ -std=c++17 -O2 tests/shelf-store.cpp shared/shelf_store.cpp -o shelf-store-test
+          ./shelf-store-test
+          clang++ -std=c++17 -O2 -DMI_SHELF_TEST tests/shelf-sync.cpp shared/{shelf,shelf_store,shelf_sync}.cpp mono-test.o -o shelf-sync-test
+          ./shelf-sync-test
+
+      - name: Test Mac update channels
+        run: |
+          swiftc macos/Sources/Update.swift tests/mac-update.swift -o update-test
+          ./update-test
+      - name: Test display preferences
+        run: |
+          swiftc macos/Sources/DisplayMemory.swift tests/display-memory.swift -o memory-test
+          ./memory-test
+
+      - name: Build
+        # Compile the production target even if a unit test fails. Packaging still requires all tests.
+        if: ${{ !cancelled() }}
+        run: |
+          cd macos
+          chmod +x build.sh
+          ./build.sh
+
+      - name: Render AppKit panel with sample data
+        if: always() && !cancelled()
+        run: |
+          tmp=$(mktemp -d)
+          sed '/^let app = NSApplication.shared/,$d' macos/Sources/main.swift > "$tmp/main.swift"
+          cat tests/preview.swift tests/mac-hub.swift >> "$tmp/main.swift"
+          clang -c shared/clipboard.c -o "$tmp/clipboard.o"
+          clang -c shared/wire.c -o "$tmp/wire.o"
+          clang -fobjc-arc -c macos/Sources/HDR.m -o "$tmp/HDR.o"
+          clang -c shared/pair.c -o "$tmp/pair.o"
+          clang -c shared/monocypher/monocypher.c -o "$tmp/monocypher.o"
+          for file in shelf shelf_sync shelf_store; do
+            clang++ -std=c++17 -c "shared/$file.cpp" -o "$tmp/$file.o"
+          done
+          swiftc -import-objc-header shared/wire.h "$tmp"/*.o "$tmp/main.swift" \
+            macos/Sources/{DisplayMemory,Permissions,ClipboardItems,ImageClipboard,ClipboardHUD,Glass,Hub,Settings,Update}.swift -lc++ -framework Carbon -framework ImageIO -framework Cocoa -framework IOKit -framework CoreGraphics -lz -o "$tmp/render"
+          "$tmp/render"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AppKit-preview
+          path: mac-*.png
+
+  windows:
+    name: Windows (x64)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+
+      - name: Test shared protocol
+        run: |
+          echo "GCC_DIR=$(cygpath -w /ucrt64/bin)" >> "$GITHUB_ENV"
+          gcc -std=c11 -O2 tests/hub-layout.c -o hub-layout.exe
+          ./hub-layout.exe
+          gcc -O2 tests/pair.c shared/pair.c shared/wire.c shared/monocypher/monocypher.c -lbcrypt -o pair-test.exe
+          ./pair-test.exe
+          gcc -O2 tests/display.c -o display-test.exe -luser32
+          ./display-test.exe
+          gcc -O2 tests/hdr.c -o hdr-test.exe -luser32 -ladvapi32
+          ./hdr-test.exe
+          gcc tests/wire.c shared/wire.c -lbcrypt -o wire-test.exe
+      - name: Test clipboard sync
+        run: |
+          g++ -O2 -static tests/imageclip.cpp -o imageclip-test.exe -lwindowscodecs -lole32 -luuid -luser32 -lgdi32 -lshell32
+          ./imageclip-test.exe
+          g++ -O2 -static tests/clipconflict.cpp -o clipconflict-test.exe
+          ./clipconflict-test.exe
+          g++ -O2 -static tests/cliphud.cpp -lgdiplus -lgdi32 -luser32 -o cliphud-test.exe
+          ./cliphud-test.exe
+          g++ -O2 -static -DMI_EPHEMERAL_CI tests/native-imageclip.cpp -o native-imageclip.exe -lwindowscodecs -lole32 -luuid -luser32 -lgdi32 -lshell32
+          ./native-imageclip.exe
+          gcc -O2 -shared tests/clipboard.c shared/wire.c shared/monocypher/monocypher.c -lbcrypt -lws2_32 -o clipboard.dll
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Windows-confirmation-preview
+          path: cliphud-confirm.png
+      - name: Test shared shelf and three-device loopback
+        run: |
+          gcc -O2 -c shared/monocypher/monocypher.c -o mono-test.o
+          g++ -std=c++17 -O2 -static tests/shelf-store.cpp shared/shelf_store.cpp -o shelf-store-test.exe -lole32 -lshell32 -luuid
+          ./shelf-store-test.exe
+          g++ -std=c++17 -O2 -static -DMI_SHELF_TEST tests/shelf-sync.cpp shared/{shelf,shelf_store,shelf_sync}.cpp mono-test.o -o shelf-sync-test.exe -lws2_32 -liphlpapi -lbcrypt -lole32 -lshell32 -luuid
+          ./shelf-sync-test.exe
+          g++ -std=c++17 -O2 -static tests/hub-editor.cpp -o hub-editor.exe -lgdiplus -lgdi32 -luser32
+          ./hub-editor.exe
+          g++ -std=c++17 -O2 -static tests/hub-icons.cpp -o hub-icons.exe -lgdiplus -lgdi32 -luser32 -lshell32 -lole32 -luuid
+          ./hub-icons.exe
+          g++ -std=c++17 -O2 -static tests/hub.cpp -o hub-test.exe -lgdiplus -lgdi32 -luser32 -lshell32 -lole32 -luuid -ladvapi32 -lcomdlg32
+          ./hub-test.exe
+      - name: Test Windows update channels
+        run: |
+          gcc -O2 -static tests/update.c -o update-test.exe -lwinhttp -lbcrypt -lshell32 -ladvapi32
+          ./update-test.exe
+      - name: Check Windows HMAC compatibility
+        shell: pwsh
+        run: |
+          $env:Path = "$env:GCC_DIR;" + $env:Path
+          python tests/check_wire.py ./wire-test.exe
+          if ($LASTEXITCODE) { exit 1 }
+          python tests/clipboard.py ./clipboard.dll
+          if ($LASTEXITCODE) { exit 1 }
+          python tests/image-settings.py
+          if ($LASTEXITCODE) { exit 1 }
+          python tests/routing.py
+
+      - name: Build
+        run: |
+          cd windows
+          chmod +x build.sh
+          ./build.sh
+
+      - name: Check panel layout and hit areas
+        run: |
+          g++ -static tests/panel.cpp -lgdi32 -lgdiplus -o panel-test.exe
+          ./panel-test.exe
+          g++ -static tests/settings.cpp windows/popup.cpp -lgdi32 -lgdiplus -o settings-test.exe
+          ./settings-test.exe
