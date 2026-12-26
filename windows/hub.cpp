@@ -861,7 +861,7 @@ wstring headerHint() {
         case Storage:return L"查看暂存区";
         case ShelfReturn:return L"返回暂存容量";
         case Devices:return L"设备与同步";
-        case Settings:return ui.model.online?L"Orbit Hub 设置  ·  对端在线":L"Orbit Hub 设置  ·  对端离线";
+        case Settings:return ui.model.online?L"OrbitHub · 设置 · 对端在线":L"OrbitHub · 设置 · 对端离线";
     }
     if(!ui.selected.empty())return L"已选 "+std::to_wstring(ui.selected.size())+L" 项";
     return {};
@@ -1389,7 +1389,7 @@ constexpr int selectScreenBase=End+1,displaySettingsCommand=selectScreenBase+HUB
 HubMenu::Menu trayMenu() {
     using HubMenu::Icon;
     HubMenu::Menu menu;
-    menu.title=L"Orbit Hub";
+    menu.title=L"OrbitHub";
     menu.width=160;
     menu.add(HUB_TRAY_OPEN,Icon::Orbit,L"打开工具台");
     menu.add(HUB_TRAY_SETTINGS,Icon::Gear,L"设置");
@@ -1430,7 +1430,7 @@ HubMenu::Menu actionsFor(int id,const HubSnapshot &model) {
         menu.add(ClipLink,Icon::Gear,L"剪贴板与文件");
         menu.add(Layout,Icon::Layout,L"编辑模块布局",{},false,true);
     } else {
-        menu.title=L"Orbit Hub";
+        menu.title=L"OrbitHub";
         menu.add(Settings,Icon::Gear,L"设置");
         menu.add(Layout,Icon::Layout,L"编辑模块布局");
     }

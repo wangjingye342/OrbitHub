@@ -61,7 +61,12 @@ bool OrbitHandoff::recordBinding(HWND,bool,Binding &key){
     key={keyChoice,keyMods};return picked;
 }
 extern "C" BOOL Hub_AllowsHandoff(HMONITOR){return allowed;}
-extern "C" void ClipHud_Handoff(const WCHAR *text,BOOL warning){assert(*text && !warning);++tips;}
+static int rolePick=-1,roleWarnings;
+extern "C" void ClipHud_Handoff(const WCHAR *text,BOOL warning){
+    assert(*text);
+    if(warning){assert(rolePick==0 && wcsstr(text,L"设备与同步"));++roleWarnings;}
+    else ++tips;
+}
 static MIHandoffResult simulated{0,2,1};
 static MIDeskRoute route{1,2,2,1,1,2,1};
 static int keyboardModel,mouseTo,keyboardTo,mapped,routeSide,slot=0;
@@ -80,12 +85,12 @@ extern "C" MIDeskRoute mi_desk_route(int side,int x,int y){
 extern "C" int mi_desk_layout(){return mapped;}
 extern "C" uint64_t mi_desk_revision(){return 1;}
 extern "C" int mi_desk_role(){return MI_DESK_LOCAL;}
-extern "C" int mi_desk_set_role(int){return 1;}
+extern "C" int mi_desk_set_role(int value){return value!=MI_DESK_HOST;}
 extern "C" int mi_desk_triggers(MIDeskTriggers *data){
     if(!applyTriggers){triggers=*data; return 0;}
     *data=triggers; return 1;
 }
-extern "C" int PickBox(HWND,const WCHAR *, const WCHAR *const *,int,int){return -1;}
+extern "C" int PickBox(HWND,const WCHAR *, const WCHAR *const *,int,int){return rolePick;}
 extern "C" void SettingsDesk(HWND,int){}
 extern "C" MIHandoffResult mi_handoff_route(int m,int k,int mt,int kt,int model,int keyboard,int send){
     ++calls;mouseFrom=m;keyboardFrom=k;sendMode=send;mouseModel=model;
@@ -257,6 +262,9 @@ int main(){
     HandoffDeskTick();assert(!HandoffEdge() && HandoffChordEdge());
     mapped=0;applyTriggers=false;HandoffDeskTick();
     assert(HandoffEdge()==Top && !HandoffChordEdge() && !HandoffDirect());
+    rolePick=-1;HandoffDeskPrompt(win);assert(!roleWarnings);
+    rolePick=0;HandoffDeskPrompt(win);assert(roleWarnings==1 && !ctl.recording);
+    rolePick=2;HandoffDeskPrompt(win);assert(roleWarnings==1 && !ctl.recording);
     route.slot=-1;HandoffProbe();assert(!ctl.worker && calls==10);
     HandoffShutdown();DestroyWindow(win);
     puts("Windows handoff control: opt-in, probe, migration, mouse/keyboard bindings, stacked screens, release and concurrent modes passed.");

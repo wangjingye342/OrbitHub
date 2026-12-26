@@ -1915,7 +1915,7 @@ final class HubSurface: NSView, NSDraggingSource {
         box(viewport.minX-1,HubRail.center-17,1,34).fill()
         if keyboardIndex == -1 { g.flat(mark.insetBy(dx:2,dy:2),8,.clear,accent) }
         let status = snapshot.online ? "已连接" : "离线"
-        target(mark,.settings,hint:"Orbit Hub · 设置 · " + status)
+        target(mark,.settings,hint:"OrbitHub · 设置 · " + status)
         let blocked = ProcessInfo.processInfo.systemUptime < dragWarningUntil
         let notice = blocked ? "请先添加暂存区" : message ?? snapshot.importNotice
         let selected = selectedFiles.isEmpty ? nil : "已选 \(selectedFiles.count) 项"
@@ -2479,7 +2479,9 @@ final class DesktopHub {
             modal = false
             let role = result == .alertFirstButtonReturn ? MI_DESK_HOST :
                        result == .alertSecondButtonReturn ? MI_DESK_FOLLOW : MI_DESK_LOCAL
-            _ = mi_desk_set_role(Int32(role))
+            if mi_desk_set_role(Int32(role)) == 0 {
+                ClipboardHUD.shared.showHandoff("未保存设置来源，请在「设备与同步」重试",warning:true)
+            }
         }
         let options = handoff.options
         let modules = preferences.modules

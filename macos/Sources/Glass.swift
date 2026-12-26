@@ -28,7 +28,7 @@ enum OrbitMark {
         return image
         #else
         guard let url = Bundle.main.url(forResource: "orbit-arc", withExtension: "png") else {
-            return NSImage(systemSymbolName: "globe", accessibilityDescription: "Orbit Hub")
+            return NSImage(systemSymbolName: "globe", accessibilityDescription: "OrbitHub")
         }
         return NSImage(contentsOf: url)
         #endif
