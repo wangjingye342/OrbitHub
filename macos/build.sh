@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
 # 编译 macOS 版（Apple Silicon）
-# 产物固定叫 MonitorInput.app —— 名字不要变，否则更新时无法直接覆盖旧版
 # 用法: ./build.sh            默认 arm64
 #       ARCH=x86_64 ./build.sh  交叉编译 Intel 版
 set -euo pipefail
 cd "$(dirname "$0")"
 
-APP="MonitorInput.app"
+APP="OrbitHub.app"
 ARCH="${ARCH:-arm64}"
 
 rm -rf "$APP"
@@ -36,7 +35,7 @@ for file in shelf shelf_sync shelf_store; do
 done
 swiftc -O -import-objc-header ../shared/wire.h "$obj"/*.o \
     -target "${ARCH}-apple-macos12.0" \
-    -o "$APP/Contents/MacOS/MonitorInput" \
+    -o "$APP/Contents/MacOS/OrbitHub" \
     Sources/Permissions.swift \
     Sources/DisplayMemory.swift \
     Sources/ImageClipboard.swift \
@@ -50,8 +49,9 @@ swiftc -O -import-objc-header ../shared/wire.h "$obj"/*.o \
     Sources/Update.swift \
     -lc++ -framework Carbon -framework ImageIO -framework Cocoa -framework IOKit -framework CoreGraphics -lz
 
-# 本地临时签名，避免 Gatekeeper 直接拒绝运行
-codesign --force --sign - "$APP" >/dev/null 2>&1 || true
+# 临时签名只提供完整性检查，不代表开发者身份或 Apple 公证。
+codesign --force --sign - "$APP"
+codesign --verify --deep --strict "$APP"
 
 echo "==> 完成: $APP"
 echo "    拖到「应用程序」文件夹即可，首次运行如被拦截："

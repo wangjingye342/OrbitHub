@@ -15,6 +15,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Verify the public ZIP via both update routes without installing
         run: |
           tag="v$(python3 tests/release-version.py)"
@@ -22,6 +24,8 @@ jobs:
           swiftc macos/Sources/Update.swift tests/mac-update.swift -o update-test
           ./update-test --online "$tag"
           ./update-test --live "$tag"
+      - name: Check published upgrade from v3.0.0 in a temporary directory
+        run: bash tests/mac-legacy-update.sh "$(python3 tests/release-version.py)" --live
 
   windows:
     name: Windows download checks

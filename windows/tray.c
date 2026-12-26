@@ -26,7 +26,7 @@
 #include "handoff.h"
 
 #define APP_TITLE       L"OrbitHub"
-#define APP_VERSION     "3.0.0"  // 联动报文里互报，方便确认对面装的是哪版
+#define APP_VERSION     "3.0.1"  // 联动报文里互报，方便确认对面装的是哪版
 #define APP_REG_NAME    L"MonitorInputSwitcher"
 #define WM_TRAY         (WM_APP + 1)
 #define WM_DONE         (WM_APP + 2)

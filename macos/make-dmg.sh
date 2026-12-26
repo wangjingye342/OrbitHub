@@ -4,10 +4,10 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-APP="MonitorInput.app"
+APP="OrbitHub.app"
 VOL="OrbitHub"
 ARCH="${ARCH:-arm64}"
-DMG="MonitorInput.dmg"
+DMG="OrbitHub.dmg"
 STAGE=".dmg-stage"
 
 if [ ! -d "$APP" ]; then

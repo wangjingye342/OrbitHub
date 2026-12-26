@@ -16,6 +16,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Test shared protocol
         run: |
@@ -90,46 +92,76 @@ jobs:
       - name: Package (dmg)
         run: |
           cd macos
-          chmod +x make-dmg.sh
-          ./make-dmg.sh
-          ls -lh MonitorInput.dmg
+          bash make-dmg.sh
+          ls -lh OrbitHub.dmg
 
       - name: Verify dmg
         run: |
+          set -euo pipefail
+          VER="$(python3 tests/release-version.py)"
           cd macos
           MNT=$(mktemp -d)
-          hdiutil attach MonitorInput.dmg -nobrowse -readonly -mountpoint "$MNT"
-          echo "--- 卷内容 ---"
-          ls -la "$MNT"
-          echo "--- 可执行文件架构 ---"
-          file "$MNT/MonitorInput.app/Contents/MacOS/MonitorInput"
-          # 名字必须固定为 MonitorInput.app，否则用户没法直接覆盖旧版
-          test -d "$MNT/MonitorInput.app" || { echo "::error::DMG 里没有 MonitorInput.app"; exit 1; }
-          test -L "$MNT/Applications"     || { echo "::error::缺少 Applications 软链接"; exit 1; }
-          test -f "$MNT/MonitorInput.app/Contents/Resources/AppIcon.icns" \
-            || { echo "::error::缺少应用图标 AppIcon.icns"; exit 1; }
-          /usr/libexec/PlistBuddy -c "Print :CFBundleIconFile" \
-            "$MNT/MonitorInput.app/Contents/Info.plist"
-          /usr/libexec/PlistBuddy -c "Print :CFBundleDisplayName" \
-            "$MNT/MonitorInput.app/Contents/Info.plist" | grep -qx OrbitHub \
-            || { echo "::error::CFBundleDisplayName 不是 OrbitHub"; exit 1; }
-          lipo -archs "$MNT/MonitorInput.app/Contents/MacOS/MonitorInput" | grep -q arm64 \
-            || { echo "::error::不是 arm64"; exit 1; }
-          codesign --verify --deep --strict --verbose=2 "$MNT/MonitorInput.app"
-          cmp "$MNT/MonitorInput.app/Contents/MacOS/MonitorInput" MonitorInput.app/Contents/MacOS/MonitorInput
-          hdiutil detach "$MNT" -quiet
+          hdiutil attach OrbitHub.dmg -nobrowse -readonly -mountpoint "$MNT"
+          trap 'hdiutil detach "$MNT" -quiet' EXIT
+          APP="$MNT/OrbitHub.app"
+          BIN="$APP/Contents/MacOS/OrbitHub"
+          test "$(find "$MNT" -iname '*.app' -print)" = "$APP"
+          test -d "$APP" && test ! -L "$APP" || exit 1
+          test "$(readlink "$MNT/Applications")" = /Applications
+          test -x "$BIN"
+          test ! -e "$APP/Contents/MacOS/MonitorInput"
+          test "$(lipo -archs "$BIN")" = arm64
+          field() { /usr/libexec/PlistBuddy -c "Print :$1" "$APP/Contents/Info.plist"; }
+          test "$(field CFBundleName)" = OrbitHub
+          test "$(field CFBundleDisplayName)" = OrbitHub
+          test "$(field CFBundleExecutable)" = OrbitHub
+          test "$(field CFBundleIdentifier)" = cn.monitorinput.switcher
+          test "$(field CFBundleIconFile)" = AppIcon
+          test "$(field CFBundleShortVersionString)" = "${VER%%-*}"
+          test "$(field CFBundleVersion)" = "${VER/-beta./b}"
+          test "$(field OrbitHubReleaseVersion)" = "$VER"
+          cmp AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          cmp "$BIN" OrbitHub.app/Contents/MacOS/OrbitHub
+          cmp "$APP/Contents/Info.plist" OrbitHub.app/Contents/Info.plist
 
       - name: Prepare versioned Mac downloads
         run: |
-          VER="$(/usr/libexec/PlistBuddy -c 'Print :OrbitHubReleaseVersion' macos/MonitorInput.app/Contents/Info.plist)"
-          test "$VER" = "$(python3 tests/release-version.py)"
+          set -euo pipefail
+          VER="$(python3 tests/release-version.py)"
           cd macos
-          mv MonitorInput.dmg "OrbitHub-${VER}.dmg"
-          ditto -c -k --sequesterRsrc --keepParent MonitorInput.app "OrbitHub-${VER}.zip"
+          mv OrbitHub.dmg "OrbitHub-${VER}.dmg"
+          bash make-updates.sh "$VER"
           dst=$(mktemp -d)
-          ditto -x -k "OrbitHub-${VER}.zip" "$dst"
-          codesign --verify --deep --strict "$dst/MonitorInput.app"
-          cmp MonitorInput.app/Contents/MacOS/MonitorInput "$dst/MonitorInput.app/Contents/MacOS/MonitorInput"
+          verify_archive() {
+            local archive="$1" name="$2" dir="$3"
+            local app="$dir/$name.app"
+            mkdir "$dir"
+            ditto -x -k "$archive" "$dir"
+            test "$(find "$dir" -iname '*.app' -print)" = "$app"
+            test -d "$app" && test ! -L "$app" || exit 1
+            test -x "$app/Contents/MacOS/$name"
+            test "$(lipo -archs "$app/Contents/MacOS/$name")" = arm64
+            field() { /usr/libexec/PlistBuddy -c "Print :$1" "$app/Contents/Info.plist"; }
+            test "$(field CFBundleName)" = OrbitHub
+            test "$(field CFBundleDisplayName)" = OrbitHub
+            test "$(field CFBundleExecutable)" = "$name"
+            test "$(field CFBundleIdentifier)" = cn.monitorinput.switcher
+            test "$(field CFBundleIconFile)" = AppIcon
+            test "$(field CFBundleShortVersionString)" = "${VER%%-*}"
+            test "$(field CFBundleVersion)" = "${VER/-beta./b}"
+            test "$(field OrbitHubReleaseVersion)" = "$VER"
+            cmp AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
+            codesign --verify --deep --strict --verbose=2 "$app"
+          }
+          verify_archive "OrbitHub-${VER}-macOS.zip" OrbitHub "$dst/current"
+          verify_archive "OrbitHub-${VER}.zip" MonitorInput "$dst/compat"
+          cmp OrbitHub.app/Contents/MacOS/OrbitHub "$dst/current/OrbitHub.app/Contents/MacOS/OrbitHub"
+          cmp OrbitHub.app/Contents/Info.plist "$dst/current/OrbitHub.app/Contents/Info.plist"
+          cmp "OrbitHub-${VER}-macOS.zip" "$dst/compat/MonitorInput.app/Contents/Resources/OrbitHub.zip"
+
+      - name: Verify v3.0.0 upgrade, collision protection and rollback
+        run: bash tests/mac-legacy-update.sh "$(python3 tests/release-version.py)"
 
       - uses: actions/upload-artifact@v4
         with:

@@ -1304,8 +1304,16 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         let genCard = CardView()
 
         let autoToggle = ClosureToggle(on: Autostart.isEnabled)
-        autoToggle.onToggle = { [weak self] on in
-            Autostart.set(on)
+        autoToggle.onToggle = { [weak self, weak autoToggle] on in
+            if let reason = Autostart.set(on) {
+                autoToggle?.state = Autostart.isEnabled ? .on : .off
+                let alert = NSAlert()
+                alert.messageText = "无法更改自动启动设置"
+                alert.informativeText = reason
+                alert.addButton(withTitle: "好")
+                alert.runModal()
+                return
+            }
             self?.onChanged()
         }
         genCard.addRow(makeSettingRow(title: "开机自动启动", control: autoToggle))
@@ -1315,7 +1323,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         cfgBtn.controlSize = .small
         genCard.addRow(makeSettingRow(
             title: "配置文件",
-            subtitle: "~/Library/Application Support/MonitorInput",
+            subtitle: "查看显示器配置和诊断日志。",
             control: cfgBtn
         ))
 
@@ -1665,8 +1673,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     }
 
     @objc private func openConfigDir() {
-        let dir = ("~/Library/Application Support/MonitorInput" as NSString).expandingTildeInPath
-        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
-        NSWorkspace.shared.open(URL(fileURLWithPath: dir))
+        let directory = URL(fileURLWithPath: Log.path).deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(directory)
     }
 }

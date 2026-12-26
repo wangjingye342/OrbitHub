@@ -3,23 +3,23 @@
 <plist version="1.0">
 <dict>
     <key>CFBundleName</key>
-    <string>MonitorInput</string>
+    <string>OrbitHub</string>
     <key>CFBundleDisplayName</key>
     <string>OrbitHub</string>
     <key>CFBundleIdentifier</key>
     <string>cn.monitorinput.switcher</string>
     <key>CFBundleExecutable</key>
-    <string>MonitorInput</string>
+    <string>OrbitHub</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleVersion</key>
-    <string>3.0.0</string>
+    <string>3.0.1</string>
     <key>CFBundleShortVersionString</key>
-    <string>3.0.0</string>
+    <string>3.0.1</string>
     <key>OrbitHubReleaseVersion</key>
-    <string>3.0.0</string>
+    <string>3.0.1</string>
     <key>LSMinimumSystemVersion</key>
     <string>12.0</string>
     <key>NSLocalNetworkUsageDescription</key>

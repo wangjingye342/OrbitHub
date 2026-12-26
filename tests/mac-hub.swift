@@ -6,6 +6,45 @@ do {
     let ephemeral = UserDefaults(suiteName: suite)!
     defer { ephemeral.removePersistentDomain(forName: suite) }
     let prefs = HubPreferences(ephemeral)
+    // Model the LaunchAgent entirely in memory. No installed plist, login
+    // preference or running application is inspected or modified here.
+    do {
+        let current = "/Applications/OrbitHub.app/Contents/MacOS/OrbitHub"
+        let old = "/Applications/MonitorInput.app/Contents/MacOS/MonitorInput"
+        let agent: [String: Any] = [
+            "Label": "cn.monitorinput.switcher", "ProgramArguments": [old, "--quiet", "my profile"],
+            "RunAtLoad": true, "KeepAlive": false, "ProcessType": "Background"
+        ]
+        precondition(Autostart.usableDestination(current, readOnly: false))
+        precondition(!Autostart.usableDestination(current, readOnly: true))
+        precondition(!Autostart.usableDestination("/Volumes/OrbitHub" + current, readOnly: false))
+        precondition(!Autostart.usableDestination("/private/var/folders/q/Temp/AppTranslocation/id/d" + current, readOnly: false))
+        precondition(!Autostart.usableDestination("/Users/test/AppTranslocation/abc" + current, readOnly: false))
+        let fixed = Autostart.repaired(agent, executable: current)!
+        precondition(fixed["ProgramArguments"] as? [String] == [current, "--quiet", "my profile"])
+        precondition(fixed["ProcessType"] as? String == "Background" && fixed["KeepAlive"] as? Bool == false)
+        precondition(fixed["Program"] == nil && Autostart.repaired(fixed, executable: current) == nil)
+        precondition(Autostart.repaired(agent, executable: "/Volumes/OrbitHub" + current) == nil)
+        var custom = agent
+        custom["Program"] = old
+        precondition(Autostart.repaired(custom, executable: current)?["Program"] as? String == current)
+        custom["Program"] = "/bin/echo"
+        precondition(Autostart.repaired(custom, executable: current) == nil)
+        custom = agent
+        custom["ProgramArguments"] = ["/Applications/Other.app/Contents/MacOS/Other"]
+        precondition(Autostart.repaired(custom, executable: current) == nil)
+        custom["ProgramArguments"] = []
+        precondition(Autostart.repaired(custom, executable: current) == nil)
+        custom = agent
+        custom["Disabled"] = true
+        precondition(Autostart.repaired(custom, executable: current) == nil)
+        custom = agent
+        custom["RunAtLoad"] = false
+        precondition(Autostart.repaired(custom, executable: current) == nil)
+        custom = agent
+        custom["Label"] = "example.other"
+        precondition(Autostart.repaired(custom, executable: current) == nil)
+    }
     // Both navigation treatments must expose all four pages and map the
     // arrow keys to the visual order without loading any actual settings.
     for sidebar in [true,false] {

@@ -8,12 +8,12 @@
 
 ## 安装与升级
 
-从 [v3.0.0 发布页](https://github.com/wangjingye342/OrbitHub/releases/tag/v3.0.0) 下载对应安装包和 [SHA256SUMS.txt](https://github.com/wangjingye342/OrbitHub/releases/download/v3.0.0/SHA256SUMS.txt)。Windows 安装程序未签名，Mac 应用使用临时签名，未经 Apple 公证，系统可能显示安全警告。请确认下载来源，在下载目录运行对应命令，将输出与校验文件中同名条目逐位比对。若不一致，请勿安装。
+从 [v3.0.1 发布页](https://github.com/wangjingye342/OrbitHub/releases/tag/v3.0.1) 下载对应安装包和 [SHA256SUMS.txt](https://github.com/wangjingye342/OrbitHub/releases/download/v3.0.1/SHA256SUMS.txt)。Windows 安装程序未签名，Mac 应用使用临时签名，未经 Apple 公证，系统可能显示安全警告。请确认下载来源，在下载目录运行对应命令，将输出与校验文件中同名条目逐位比对。若不一致，请勿安装。
 
 **Windows 10 / 11 x64** 在 PowerShell 中运行
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\OrbitHub-Setup-3.0.0.exe
+Get-FileHash -Algorithm SHA256 .\OrbitHub-Setup-3.0.1.exe
 ```
 
 退出旧版后运行安装程序，程序文件沿用 `MonitorInput.exe`。
@@ -21,10 +21,14 @@ Get-FileHash -Algorithm SHA256 .\OrbitHub-Setup-3.0.0.exe
 **Apple Silicon Mac，macOS 12 或更高版本** 在终端中运行
 
 ```shell
-shasum -a 256 OrbitHub-3.0.0.dmg
+shasum -a 256 OrbitHub-3.0.1.dmg
 ```
 
-退出旧版后打开 DMG，把 `MonitorInput.app` 拖到「应用程序」中，如有旧版请选择替换。请从「应用程序」启动，直接从磁盘映像运行无法原地更新。`OrbitHub-3.0.0.zip` 供应用内更新使用。
+- **首次安装**　打开 DMG，将 `OrbitHub.app` 拖到「应用程序」，从这里启动。请勿从磁盘映像运行或更新。
+- **已安装 OrbitHub v3.0.0**　打开「左侧星环 → 通用 → 检查更新」。确认后，旧更新器先安装兼容包，再从包内取出已签名的 `OrbitHub.app`，在原目录切换到新名称。自行改过的应用文件名会保留。若同目录已经存在 `OrbitHub.app`，自动改名会停止并保留已有文件。
+- **手动升级**　先退出旧版。如果「应用程序」中只有原来的 `MonitorInput.app`，请先将它改名为 `OrbitHub.app`，再从 DMG 拖入新版，确认替换自己的旧版。如果已有两个副本，请先核对位置和版本，只保留要使用的一份。不要覆盖其他同名应用。打开新版后，已开启的登录项会更新路径，原来关闭的仍会关闭。macOS 可能要求重新授予输入监控或文件访问权限。
+
+`OrbitHub-3.0.1-macOS.zip` 和 `OrbitHub-3.0.1.zip` 分别供新版和旧版更新器使用。手动安装只需 DMG。
 
 **从 MonitorInput 升级**时，请在每台电脑上手动安装一次。新旧版本共用安装标识和偏好，请勿同时运行。升级后先检查显示器、联动设备及剪贴板授权。后续在「左侧星环 → 通用 → 检查更新」获取新版。在「通用」也能设置开机启动。
 

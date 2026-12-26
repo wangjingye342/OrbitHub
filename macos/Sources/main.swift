@@ -21,7 +21,7 @@ import QuartzCore
 enum Log {
     static let path = ("~/Library/Application Support/MonitorInput/debug.log" as NSString)
         .expandingTildeInPath
-    private static let q = DispatchQueue(label: "MonitorInput.log")
+    private static let q = DispatchQueue(label: "OrbitHub.log")
     private static let fmt: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "HH:mm:ss.SSS"
@@ -1397,40 +1397,100 @@ enum Link {
 // MARK: - 开机自启（LaunchAgent）
 
 enum Autostart {
+    private static let label = "cn.monitorinput.switcher"
+    static let legacyExecutables: Set<String> = ["MonitorInput", "MonitorInputMac"]
     static var plistPath: String {
-        ("~/Library/LaunchAgents/cn.monitorinput.switcher.plist" as NSString).expandingTildeInPath
+        ("~/Library/LaunchAgents/\(label).plist" as NSString).expandingTildeInPath
     }
 
-    static var isEnabled: Bool {
-        FileManager.default.fileExists(atPath: plistPath)
+    // Keep the LaunchAgent identity and data paths from previous releases.
+    // Never redirect a working login item to the installer or a temporary copy.
+    static func usableDestination(_ path: String, readOnly: Bool) -> Bool {
+        guard !readOnly, path.hasPrefix("/"), path.hasSuffix(".app/Contents/MacOS/OrbitHub") else { return false }
+        let url = URL(fileURLWithPath: path).standardizedFileURL
+        let transient = ["/Volumes/", "/private/tmp/", "/tmp/", "/private/var/folders/", "/var/folders/"]
+        return !url.pathComponents.contains("AppTranslocation") && !transient.contains { url.path.hasPrefix($0) }
     }
 
-    /// 应用被改名或挪了位置（比如从 MonitorInputMac.app 换成 MonitorInput.app）之后，
-    /// 旧的开机项还指着老路径，开机就起不来了。启动时悄悄修一下。
+    private static var executable: String? {
+        guard Bundle.main.bundleIdentifier == label, let url = Bundle.main.executableURL?.resolvingSymlinksInPath(),
+              let volume = try? url.resourceValues(forKeys: [.volumeIsReadOnlyKey]),
+              let readOnly = volume.volumeIsReadOnly, usableDestination(url.path, readOnly: readOnly)
+        else { return nil }
+        return url.path
+    }
+
+    // Only adopt this app's own agent. Leave wrappers, unrelated executables
+    // and conflicting Program / ProgramArguments entries untouched.
+    private static func target(_ item: [String: Any]) -> String? {
+        guard item["Label"] as? String == label,
+              let args = item["ProgramArguments"] as? [String], let path = args.first,
+              path.hasPrefix("/"), item["Program"] == nil || item["Program"] as? String == path
+        else { return nil }
+        let name = (path as NSString).lastPathComponent
+        guard (name == "OrbitHub" || legacyExecutables.contains(name)),
+              path.hasSuffix(".app/Contents/MacOS/\(name)") else { return nil }
+        return path
+    }
+
+    private static func enabled(_ item: [String: Any]) -> Bool {
+        item["RunAtLoad"] as? Bool == true && item["Disabled"] as? Bool != true
+    }
+
+    static func repaired(_ item: [String: Any], executable: String) -> [String: Any]? {
+        guard enabled(item), let old = target(item), old != executable,
+              usableDestination(executable, readOnly: false),
+              var args = item["ProgramArguments"] as? [String] else { return nil }
+        var updated = item
+        args[0] = executable
+        updated["ProgramArguments"] = args
+        if item["Program"] != nil { updated["Program"] = executable }
+        return updated
+    }
+
+    private static var existing: [String: Any]? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: plistPath),
+              attrs[.type] as? FileAttributeType == .typeRegular,
+              let item = NSDictionary(contentsOfFile: plistPath) as? [String: Any],
+              target(item) != nil else { return nil }
+        return item
+    }
+
+    static var isEnabled: Bool { existing.map(enabled) ?? false }
+
     static func repair() {
-        guard isEnabled, let exe = Bundle.main.executablePath else { return }
-        guard let dict = NSDictionary(contentsOfFile: plistPath) as? [String: Any],
-              let args = dict["ProgramArguments"] as? [String],
-              let current = args.first else { return }
-        if current == exe { return }
-        set(true)          // 用当前路径重写一份
+        guard let item = existing, let executable,
+              let updated = repaired(item, executable: executable) else { return }
+        if !(updated as NSDictionary).write(toFile: plistPath, atomically: true) {
+            Log.w("无法更新 OrbitHub 的登录启动路径")
+        }
     }
 
-    static func set(_ on: Bool) {
-        if on {
-            guard let exe = Bundle.main.executablePath else { return }
-            let dict: [String: Any] = [
-                "Label": "cn.monitorinput.switcher",
-                "ProgramArguments": [exe],
-                "RunAtLoad": true,
-                "KeepAlive": false
-            ]
-            let dir = (plistPath as NSString).deletingLastPathComponent
-            try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
-            (dict as NSDictionary).write(toFile: plistPath, atomically: true)
-        } else {
-            try? FileManager.default.removeItem(atPath: plistPath)
+    static func set(_ on: Bool) -> String? {
+        let fm = FileManager.default
+        let previous = existing
+        let failure = "请检查当前用户的登录项和 LaunchAgents 目录权限。"
+        if previous == nil, (try? fm.attributesOfItem(atPath: plistPath)) != nil {
+            return "检测到自定义登录项，已保留原配置。请在系统设置中检查登录项。"
         }
+        if !on {
+            if previous != nil {
+                do { try fm.removeItem(atPath: plistPath) } catch { return failure }
+            }
+            return nil
+        }
+        guard let executable else {
+            return "请先把 OrbitHub 拖入「应用程序」，从那里打开后再开启自动启动。"
+        }
+        var item: [String: Any] = previous ?? [
+            "Label": label, "ProgramArguments": [executable], "KeepAlive": false
+        ]
+        item["RunAtLoad"] = true
+        item.removeValue(forKey: "Disabled")
+        let updated = repaired(item, executable: executable) ?? item
+        let dir = (plistPath as NSString).deletingLastPathComponent
+        do { try fm.createDirectory(atPath: dir, withIntermediateDirectories: true) } catch { return failure }
+        return (updated as NSDictionary).write(toFile: plistPath, atomically: true) ? nil : failure
     }
 }
 
@@ -1600,7 +1660,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var panelView: PanelView?
     private var lastKnownInput: UInt16?
     private var refreshing = false
-    private let ddcQueue = DispatchQueue(label: "MonitorInput.DDC")
+    private let ddcQueue = DispatchQueue(label: "OrbitHub.DDC")
     private var switching = false
     private var pendingTarget: UInt16?
     private var pendingSince = Date.distantPast
@@ -2285,6 +2345,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 }
 
 let app = NSApplication.shared
+// Finder may allow both bundles to launch during a manual migration.
+// Avoid starting a second clipboard listener or rewriting the old login
+// item until the user has finished with the earlier copy.
+if let identifier = Bundle.main.bundleIdentifier,
+   NSRunningApplication.runningApplications(withBundleIdentifier: identifier).contains(where: { other in
+       guard other.processIdentifier != ProcessInfo.processInfo.processIdentifier, !other.isTerminated,
+             let name = other.executableURL?.lastPathComponent else { return false }
+       return name == "OrbitHub" || Autostart.legacyExecutables.contains(name)
+   }) {
+    app.setActivationPolicy(.accessory)
+    let notice = NSAlert()
+    notice.messageText = "已有 OrbitHub 正在运行"
+    notice.informativeText = "请在菜单栏中退出正在运行的应用，再打开新安装的 OrbitHub。"
+    notice.addButton(withTitle: "好")
+    app.activate(ignoringOtherApps: true)
+    notice.runModal()
+    exit(EXIT_SUCCESS)
+}
+// Only the compatibility download enters migration. On rollback keep this
+// functional copy open instead of starting a second automatic attempt.
+do {
+    if CommandLine.arguments.contains("--orbit-recovered") {
+        throw Update.Failed(message: "未能启动新版，已恢复可用的应用。请退出后从发布页下载 DMG 手动安装。")
+    }
+    if try Update.migrateLegacyUpdate() != nil { exit(EXIT_SUCCESS) }
+} catch {
+    app.setActivationPolicy(.accessory)
+    let notice = NSAlert()
+    notice.messageText = "未完成 OrbitHub 更新"
+    notice.informativeText = error.localizedDescription
+    notice.addButton(withTitle: "继续使用当前版本")
+    app.activate(ignoringOtherApps: true)
+    notice.runModal()
+}
 let delegate = AppDelegate()
 app.delegate = delegate
 app.run()

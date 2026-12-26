@@ -43,7 +43,8 @@ struct UpdateTests {
                     "v3.0.0\n\n", " v3.0.0", "v3.0.0 ", "https://example.org/v3.0.0"] {
             precondition(Update.Info(channel: Data(bad.utf8)) == nil)
         }
-        var fields = ["CFBundleIdentifier":"cn.monitorinput.switcher", "CFBundleExecutable":"MonitorInput",
+        var fields = ["CFBundleIdentifier":"cn.monitorinput.switcher", "CFBundleExecutable":"OrbitHub",
+                      "CFBundleName":"OrbitHub", "CFBundleDisplayName":"OrbitHub",
                       "CFBundleShortVersionString":"3.0.0", "CFBundleVersion":"3.0.0b10",
                       "OrbitHubReleaseVersion":info.version]
         precondition(info.matches(bundle:fields) && !stable.matches(bundle:fields))
@@ -78,7 +79,7 @@ struct UpdateTests {
         })
         let newer = try await primary.check(current: "3.0.0-beta.9")
         precondition(newer?.zip.absoluteString ==
-            "https://github.com/wangjingye342/OrbitHub/releases/download/v3.0.0-beta.10/OrbitHub-3.0.0-beta.10.zip")
+            "https://github.com/wangjingye342/OrbitHub/releases/download/v3.0.0-beta.10/OrbitHub-3.0.0-beta.10-macOS.zip")
         precondition(newer?.checksums.absoluteString ==
             "https://github.com/wangjingye342/OrbitHub/releases/download/v3.0.0-beta.10/SHA256SUMS.txt")
         let same = try await primary.check(current: info.version)

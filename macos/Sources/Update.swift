@@ -2,6 +2,7 @@
 // validated tag from the beta channel, never an arbitrary download URL.
 import Foundation
 import CryptoKit
+import Darwin
 
 enum Update {
     static let repo = "wangjingye342/OrbitHub"
@@ -21,7 +22,7 @@ enum Update {
         let beta: Int?
         private let components: [Int]
         var tag: String { "v" + version }
-        var filename: String { "OrbitHub-\(version).zip" }
+        var filename: String { "OrbitHub-\(version)-macOS.zip" }
         private var base: String { "https://github.com/\(repo)/releases/download/\(tag)/" }
         var zip: URL { URL(string: base + filename)! }
         var checksums: URL { URL(string: base + "SHA256SUMS.txt")! }
@@ -70,7 +71,10 @@ enum Update {
         func matches(bundle metadata: [String: Any]) -> Bool {
             let build = core + (beta.map { "b\($0)" } ?? "")
             return metadata["CFBundleIdentifier"] as? String == "cn.monitorinput.switcher"
-                && metadata["CFBundleExecutable"] as? String == "MonitorInput"
+                && metadata["CFBundleName"] as? String == "OrbitHub"
+                && metadata["CFBundleDisplayName"] as? String == "OrbitHub"
+                && metadata["CFBundleExecutable"] as? String == "OrbitHub"
+                && metadata["OrbitHubLegacyUpdate"] == nil
                 && metadata["CFBundleShortVersionString"] as? String == core
                 && metadata["CFBundleVersion"] as? String == build
                 && metadata["OrbitHubReleaseVersion"] as? String == version
@@ -252,17 +256,47 @@ enum Update {
         }
     }
 
-    // MARK: Install only after confirmation in Settings.
-    static func install(_ info: Info) async throws {
-        let dest = Bundle.main.bundlePath
-        guard !dest.hasPrefix("/Volumes/") else {
+    // Only the v3.0.0 bridge carries the signed canonical archive. Never
+    // scan Applications for old copies, or move any app other than our own.
+    static func destination(for source: URL) throws -> URL {
+        let path = source.standardizedFileURL.path
+        guard !path.hasPrefix("/Volumes/"), !source.pathComponents.contains("AppTranslocation") else {
             throw Failed(message: "请先把 OrbitHub 从磁盘映像拖进「应用程序」再更新。")
         }
-        let bytes = try await client.verifiedArchive(info, current: currentVersion)
-        try apply(zip: bytes, dest: dest, info: info)
+        guard source.lastPathComponent == "MonitorInput.app" else { return source }
+        let target = source.deletingLastPathComponent().appendingPathComponent("OrbitHub.app", isDirectory: true)
+        // lstat also sees dangling symlinks, which must not be replaced.
+        var status = stat()
+        guard lstat(target.path, &status) != 0, errno == ENOENT else {
+            throw Failed(message: "同一目录已有 OrbitHub.app 或无法检查该位置，已保留原文件。请退出后在访达中确认两个应用的位置。")
+        }
+        return target
     }
 
-    private static func apply(zip: Data, dest: String, info: Info) throws {
+    @discardableResult
+    static func migrateLegacyUpdate(_ bundle: Bundle = .main) throws -> Process? {
+        guard bundle.object(forInfoDictionaryKey: "OrbitHubLegacyUpdate") as? Bool == true,
+              bundle.bundleIdentifier == "cn.monitorinput.switcher",
+              bundle.object(forInfoDictionaryKey: "CFBundleExecutable") as? String == "MonitorInput",
+              bundle.object(forInfoDictionaryKey: "CFBundleName") as? String == "OrbitHub",
+              let version = bundle.object(forInfoDictionaryKey: "OrbitHubReleaseVersion") as? String,
+              let info = Info(tag: "v" + version)
+        else { return nil }
+        let target = try destination(for: bundle.bundleURL)
+        let archive = bundle.bundleURL.appendingPathComponent("Contents/Resources/OrbitHub.zip")
+        return try apply(zip: Data(contentsOf: archive), source: bundle.bundleURL,
+                         target: target, info: info)
+    }
+
+    // Normal updates run only after confirmation in Settings.
+    static func install(_ info: Info) async throws {
+        let source = Bundle.main.bundleURL
+        let target = try destination(for: source)
+        let bytes = try await client.verifiedArchive(info, current: currentVersion)
+        _ = try apply(zip: bytes, source: source, target: target, info: info)
+    }
+
+    private static func apply(zip: Data, source: URL, target: URL, info: Info) throws -> Process {
         let fm = FileManager.default
         let work = fm.temporaryDirectory.appendingPathComponent("mi-update-\(UUID().uuidString)")
         try fm.createDirectory(at: work, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
@@ -279,12 +313,12 @@ enum Update {
         ditto.waitUntilExit()
         guard ditto.terminationStatus == 0 else { throw simple("解压失败") }
 
-        let newApp = work.appendingPathComponent("MonitorInput.app")
+        let newApp = work.appendingPathComponent("OrbitHub.app")
         guard let app = Bundle(url: newApp), let metadata = app.infoDictionary,
               info.matches(bundle: metadata),
               let executable = app.executableURL, fm.isExecutableFile(atPath: executable.path),
               executable.resolvingSymlinksInPath() == work.resolvingSymlinksInPath()
-                  .appendingPathComponent("MonitorInput.app/Contents/MacOS/MonitorInput") else {
+                  .appendingPathComponent("OrbitHub.app/Contents/MacOS/OrbitHub") else {
             throw simple("安装包中的应用或版本不匹配。")
         }
         let verify = Process()
@@ -300,34 +334,35 @@ enum Update {
         let text = """
         #!/bin/sh
         PID="$1"
-        DEST="$2"
+        CURRENT="$2"
         SOURCE="$3"
         WORK="$4"
+        DEST="$6"
         NEW="$DEST.$5.new.app"
-        OLD="$DEST.$5.old.app"
-        while kill -0 "$PID" 2>/dev/null; do sleep 0.3; done
-        if [ -e "$NEW" ] || [ -e "$OLD" ]; then
-            /usr/bin/open "$DEST"
-            exit 1
-        fi
-        trap 'rm -rf "$NEW" "$WORK"' EXIT
-        if ! /usr/bin/ditto "$SOURCE" "$NEW" || ! mv "$DEST" "$OLD"; then
-            /usr/bin/open "$DEST"
-            exit 1
-        fi
-        restore() {
-            if mv "$OLD" "$DEST"; then
-                /usr/bin/open "$DEST"
-            else
-                /usr/bin/open "$OLD"
-            fi
+        OLD="$CURRENT.$5.old.app"
+        while kill -0 "$PID" 2>/dev/null; do sleep 0.1; done
+        occupied() { [ -e "$1" ] || [ -L "$1" ]; }
+        move() { ! occupied "$2" && /bin/mv -n "$1" "$2" && ! occupied "$1"; }
+        reopen() {
+            /usr/bin/open "$1" --args --orbit-recovered
             exit 1
         }
-        if ! mv "$NEW" "$DEST"; then restore; fi
+        if occupied "$NEW" || occupied "$OLD"; then reopen "$CURRENT"; fi
+        trap 'rm -rf "$NEW" "$WORK"' EXIT
+        if [ "$DEST" != "$CURRENT" ] && occupied "$DEST"; then reopen "$CURRENT"; fi
+        if ! /usr/bin/ditto "$SOURCE" "$NEW" ||
+           ! /usr/bin/codesign --verify --deep --strict "$NEW" ||
+           ! move "$CURRENT" "$OLD"; then
+            reopen "$CURRENT"
+        fi
+        restore() {
+            if move "$OLD" "$CURRENT"; then reopen "$CURRENT"; fi
+            reopen "$OLD"
+        }
+        if ! move "$NEW" "$DEST"; then restore; fi
         if ! /usr/bin/open "$DEST"; then
-            if mv "$DEST" "$NEW"; then restore; fi
-            /usr/bin/open "$OLD"
-            exit 1
+            if move "$DEST" "$NEW"; then restore; fi
+            reopen "$OLD"
         fi
         rm -rf "$OLD"
         """
@@ -337,12 +372,13 @@ enum Update {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/sh")
         p.arguments = [script.path, String(ProcessInfo.processInfo.processIdentifier),
-                       dest, newApp.path, work.path, UUID().uuidString]
+                       source.path, newApp.path, work.path, UUID().uuidString, target.path]
         try p.run()
         launched = true
+        return p
     }
 
     private static func simple(_ s: String) -> NSError {
-        NSError(domain: "MonitorInput", code: 1, userInfo: [NSLocalizedDescriptionKey: s])
+        NSError(domain: "OrbitHub", code: 1, userInfo: [NSLocalizedDescriptionKey: s])
     }
 }

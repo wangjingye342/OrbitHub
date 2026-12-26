@@ -155,7 +155,7 @@ struct ClipboardCache {
                 files.append(Target(name: entry.name, size: entry.range.count, fd: fd))
                 // Preserve Gatekeeper checks when pasted elsewhere. Never
                 // inherit execute bits or open the received file in an app.
-                try cache.setAttribute(fd, "com.apple.quarantine", Data("0081;\(stamp);MonitorInput;\(id)".utf8))
+                try cache.setAttribute(fd, "com.apple.quarantine", Data("0081;\(stamp);OrbitHub;\(id)".utf8))
             }
             // Persist ownership before the first payload byte. A power loss
             // during a transfer cannot strand an unmarked multi-GB file.

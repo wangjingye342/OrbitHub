@@ -5,6 +5,11 @@ import re
 
 root = Path(__file__).resolve().parents[1]
 info = plistlib.loads((root / "macos/Info.plist").read_bytes())
+for key in ("CFBundleName", "CFBundleDisplayName", "CFBundleExecutable"):
+    if info.get(key) != "OrbitHub":
+        raise SystemExit(f"Unexpected macOS {key}")
+if info.get("CFBundleIdentifier") != "cn.monitorinput.switcher" or "OrbitHubLegacyUpdate" in info:
+    raise SystemExit("Unexpected macOS application identity")
 version = info["OrbitHubReleaseVersion"]
 component = r"(?:0|[1-9][0-9]{0,8})"
 match = re.fullmatch(rf"({component}\.{component}\.{component})(?:-beta\.([1-9][0-9]{{0,8}}))?", version)
