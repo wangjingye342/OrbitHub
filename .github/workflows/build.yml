@@ -11,7 +11,8 @@ permissions:
 jobs:
   macos:
     name: macOS (Apple Silicon)
-    runs-on: macos-26
+    # Run native UI tests on the Intel pool. Build the shipping app for arm64.
+    runs-on: macos-15-intel
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -54,6 +55,8 @@ jobs:
       - name: Build
         # Compile the production target even if a unit test fails. Packaging still requires all tests.
         if: ${{ !cancelled() }}
+        env:
+          ARCH: arm64
         run: |
           cd macos
           chmod +x build.sh
