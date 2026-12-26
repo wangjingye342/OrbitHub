@@ -81,6 +81,7 @@ static constexpr UINT settingFrameMessage=WM_APP+0x389;
 static double settingTick=0;
 static BOOL g_setClassReady = FALSE;
 static BOOL g_pickClassReady = FALSE;
+static bool pickerOpen();
 
 static int S(float v) { return (int)(v * g_set.scale + 0.5f); }
 
@@ -662,13 +663,13 @@ static void switchTab(HWND h, int tab) {
 
 static void activateRow(HWND h,int i) {
     if (i<0 || i>=g_set.n || !g_set.rowVis[i] || !g_set.rows[i].enabled || !g_set.cb) return;
-    const SetRow &row=g_set.rows[i];
+    const SetRow row=g_set.rows[i]; // 回调可能启动模态消息循环，不能保留可变行的引用
     if (row.kind!=SR_ROW && row.kind!=SR_SWITCH) return;
     if(row.kind==SR_SWITCH && startSettingMotion(h)) {
         g_set.switchProgress=g_set.slidingSwitch==row.id ? 1-g_set.switchProgress : 0;
         g_set.slidingSwitch=row.id;
     }
-    g_set.cb(row.id,row.index);
+    g_set.cb(row.id,row.index,row.monitorKey);
 }
 
 static int nextFocus(int current,int step) {
@@ -688,6 +689,10 @@ static LRESULT CALLBACK setProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_ERASEBKGND:
         return 1;
+    case WM_MOUSEACTIVATE:
+        // A dismissal click must never toggle a setting underneath the picker.
+        if(pickerOpen())return MA_ACTIVATEANDEAT;
+        break;
     case WM_MOUSEWHEEL:
         if(g_set.maxOffset>0 && !g_set.draggingThumb) {
             g_set.focusRow=-1;
@@ -749,8 +754,9 @@ static LRESULT CALLBACK setProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             }
             if(g_set.offset!=g_set.targetOffset)movePage(h,g_set.offset);
         }
-        int row=hitRow(h,x,y);
-        g_set.pressedAction=row>=0 ? g_set.rows[row].id : -1;
+        int row=hitRow(h,x,y), t=hitTab(h,x,y);
+        g_set.pressedAction=hitClose(h,x,y) ? -2 : t>=0 ? -3-t : row;
+        if (g_set.pressedAction!=-1) SetCapture(h);
         float sc = scOf(h);
         if (sc > 0 && y < (int)(TITLE_H * sc) && !hitClose(h, x, y)) {
             ReleaseCapture();
@@ -759,18 +765,25 @@ static LRESULT CALLBACK setProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         }
         return 0;
     }
+    case WM_CANCELMODE:
+        if (GetCapture()==h) ReleaseCapture();
+        return 0;
     case WM_CAPTURECHANGED:
+        g_set.pressedAction=-1;
         g_set.draggingThumb=false;
         InvalidateRect(h,NULL,FALSE);
         return 0;
     case WM_LBUTTONUP: {
         if(g_set.draggingThumb) { ReleaseCapture(); return 0; }
         int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
-        if (hitClose(h, x, y)) { SettingsDismiss(); return 0; }
+        const int pressed=g_set.pressedAction;
+        g_set.pressedAction=-1;
+        if (GetCapture()==h) ReleaseCapture();
+        if (pressed==-2 && hitClose(h, x, y)) { SettingsDismiss(); return 0; }
         int t = hitTab(h, x, y);
-        if (t >= 0) { switchTab(h, t); return 0; }
+        if (t >= 0 && pressed==-3-t) { switchTab(h, t); return 0; }
         int i = hitRow(h, x, y);
-        if (i >= 0 && g_set.pressedAction==g_set.rows[i].id) activateRow(h,i);
+        if (i >= 0 && pressed==i) activateRow(h,i);
         return 0;
     }
     case settingFrameMessage:
@@ -845,6 +858,7 @@ void SettingsShow(HWND owner, const SetRow *rows, int n, SetActionFn fn, int ini
     ZeroMemory(&g_set, sizeof(g_set));
     g_set.used = TRUE;
     g_set.cb = fn;
+    g_set.pressedAction = -1;
     g_set.focusRow = -1;
     g_set.tab = initialTab>=0 && initialTab<STAB_COUNT ? initialTab : STAB_LINK;
     g_set.n = (n > MAX_ROWS) ? MAX_ROWS : n;
@@ -897,13 +911,21 @@ void SettingsShow(HWND owner, const SetRow *rows, int n, SetActionFn fn, int ini
     SetFocus(h);
 }
 
+static bool sameAction(const SetRow *rows,int n,int pos) {
+    if (pos<0 || pos>=g_set.n || pos>=n) return false;
+    const SetRow &before=g_set.rows[pos], &after=rows[pos];
+    return after.enabled && before.enabled && before.id==after.id && before.tab==after.tab &&
+           before.index==after.index && before.kind==after.kind &&
+           !wcscmp(before.label,after.label) && !_wcsicmp(before.monitorKey,after.monitorKey);
+}
+
 void SettingsUpdate(const SetRow *rows, int n) {
     HWND h = SettingsHandle();
     if (!h) return;
 
-    int focus=g_set.focusRow;
-    if (focus>=0 && (focus>=n || g_set.rows[focus].id!=rows[focus].id || !rows[focus].enabled))
-        g_set.focusRow=-1;
+    if (!sameAction(rows,n,g_set.focusRow)) g_set.focusRow=-1;
+    if (g_set.pressedAction>=0 && !sameAction(rows,n,g_set.pressedAction))
+        g_set.pressedAction=-1;
     g_set.n = (n > MAX_ROWS) ? MAX_ROWS : n;
     for (int i = 0; i < g_set.n; i++) g_set.rows[i] = rows[i];
     if (g_set.hover >= g_set.n) g_set.hover = -1;
@@ -942,7 +964,7 @@ typedef struct {
     const WCHAR *const *items;
     int   n;
     int   sel;
-    int   hover;
+    int   hover, pressed;
     BOOL  done;
     UiTheme th;
     float scale;
@@ -950,6 +972,8 @@ typedef struct {
 } PICK;
 
 static PICK g_pick;
+static bool pickerOpen() { return g_pick.used && !g_pick.done; }
+static constexpr int pickDismiss=-2;
 
 #define PICK_W 300
 
@@ -969,6 +993,18 @@ static int pickRow(int y,float scale) {
 
 static RectF pickClose() { return RectF(PICK_W-40,8,30,30); }
 
+static int pickTarget(int x,int y,float scale) {
+    if(scale<=0)return -1;
+    if(pickClose().Contains(x/scale,y/scale))return pickDismiss;
+    return x<9*scale || x>=(PICK_W-9)*scale ? -1 : pickRow(y,scale);
+}
+
+static int pickNext(int index,int count,bool back) {
+    if(count<1)return -1;
+    if(index<0 || index>=count)return back?count-1:0;
+    return (index+(back?count-1:1))%count;
+}
+
 static void drawPicker(Graphics &g,float sc) {
     g.SetSmoothingMode(SmoothingModeAntiAlias);
     g.SetPixelOffsetMode(PixelOffsetModeHalf);
@@ -985,6 +1021,8 @@ static void drawPicker(Graphics &g,float sc) {
     Font row(&ff,13.5f,FontStyleRegular,UnitPixel);
     Text2(g,g_pick.title,&title,RectF(16,0,PICK_W-57,46),main,StringAlignmentNear);
     RectF close=pickClose();
+    if(g_pick.hover==pickDismiss)
+        Glass::flat(g,close,10,Glass::rgb(dark?0xffffff:0x0a315d,20));
     float cx=close.X+15,cy=close.Y+15;
     Pen pen(main,1.5f);
     pen.SetLineCap(LineCapRound,LineCapRound,DashCapRound);
@@ -995,7 +1033,8 @@ static void drawPicker(Graphics &g,float sc) {
         bool on=i==g_pick.sel;
         RectF choice(9,y+1,PICK_W-18,32);
         if(on) Glass::flat(g,choice,10,Glass::rgb(0xffffff,dark?23:255));
-        if(i==g_pick.hover) Glass::flat(g,choice,10,Glass::rgb(dark?0xffffff:0x0a315d,15));
+        if(i==g_pick.hover)
+            Glass::flat(g,choice,10,Glass::rgb(dark?0xffffff:0x0a315d,i==g_pick.pressed?31:17));
         Text2(g,g_pick.items[i],&row,RectF(18,y,238,34),on?accent:main,StringAlignmentNear);
         if(on) {
             Pen check(accent,1.8f);
@@ -1033,53 +1072,75 @@ static void pickPaint(HWND h) {
     EndPaint(h, &ps);
 }
 
+static void finishPick(HWND h,int choice) {
+    if(g_pick.done)return;
+    g_pick.sel=choice>=0 && choice<g_pick.n ? choice : -1;
+    g_pick.done=TRUE;
+    if(GetCapture()==h)ReleaseCapture();
+    DestroyWindow(h);
+}
+
 static LRESULT CALLBACK pickProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     switch (m) {
     case WM_PAINT: pickPaint(h); return 0;
     case WM_ERASEBKGND: return 1;
+    case WM_ACTIVATE:
+        if(LOWORD(wp)==WA_INACTIVE && !g_pick.done) {
+            g_pick.done=TRUE;
+            g_pick.sel=-1;
+            PostMessageW(h,WM_CLOSE,0,0);
+        }
+        return 0;
+    case WM_MOUSELEAVE:
+        g_pick.hover=-1;
+        InvalidateRect(h,NULL,FALSE);
+        return 0;
     case WM_MOUSEMOVE: {
-        int i=pickRow(GET_Y_LPARAM(lp),psc(h));
+        TRACKMOUSEEVENT track={sizeof(track),TME_LEAVE,h,0};
+        TrackMouseEvent(&track);
+        int i=pickTarget(GET_X_LPARAM(lp),GET_Y_LPARAM(lp),psc(h));
         if (i != g_pick.hover) { g_pick.hover = i; InvalidateRect(h, NULL, FALSE); }
         return 0;
     }
+    case WM_LBUTTONDOWN:
+        g_pick.pressed=pickTarget(GET_X_LPARAM(lp),GET_Y_LPARAM(lp),psc(h));
+        if(g_pick.pressed!=-1) SetCapture(h);
+        InvalidateRect(h,NULL,FALSE);
+        return 0;
+    case WM_CAPTURECHANGED:
+        g_pick.pressed=-1;
+        InvalidateRect(h,NULL,FALSE);
+        return 0;
     case WM_LBUTTONUP: {
-        int y = GET_Y_LPARAM(lp);
-        float sc = psc(h);
-        int i=pickRow(y,sc);
-        if(pickClose().Contains(GET_X_LPARAM(lp)/sc,y/sc)) {
-            SendMessageW(h,WM_CLOSE,0,0);
-            return 0;
-        }
-        if (i >= 0 && i < g_pick.n) {
-            g_pick.sel = i;
-            g_pick.done = TRUE;
-            DestroyWindow(h);
-        }
+        int i=pickTarget(GET_X_LPARAM(lp),GET_Y_LPARAM(lp),psc(h));
+        int pressed=g_pick.pressed;
+        g_pick.pressed=-1;
+        if(GetCapture()==h)ReleaseCapture();
+        if(pressed!=-1 && pressed==i)finishPick(h,i);
         return 0;
     }
     case WM_KEYDOWN:
-        if (wp == VK_ESCAPE) SendMessageW(h,WM_CLOSE,0,0);
-        else if(wp==VK_UP || wp==VK_DOWN) {
+        if (wp==VK_ESCAPE) finishPick(h,-1);
+        else if(wp==VK_UP || wp==VK_DOWN || wp==VK_TAB || wp==VK_HOME || wp==VK_END) {
             int index=g_pick.hover>=0?g_pick.hover:g_pick.sel;
-            g_pick.hover=(index+(wp==VK_UP?g_pick.n-1:1))%g_pick.n;
+            bool back=wp==VK_UP || (wp==VK_TAB && GetKeyState(VK_SHIFT)<0);
+            g_pick.hover=wp==VK_HOME ? 0 : wp==VK_END ? g_pick.n-1 : pickNext(index,g_pick.n,back);
             InvalidateRect(h,NULL,FALSE);
         } else if ((wp==VK_RETURN || wp==VK_SPACE) && !(lp&(1L<<30))) {
-            if(g_pick.hover>=0) g_pick.sel=g_pick.hover;
-            g_pick.done=TRUE;
-            DestroyWindow(h);
+            int index=g_pick.hover==-1?g_pick.sel:g_pick.hover;
+            if(index!=-1)finishPick(h,index);
         }
         return 0;
+    case WM_CANCELMODE:
     case WM_CLOSE:
-        g_pick.sel=-1;
-        g_pick.done = TRUE;
-        DestroyWindow(h);
+        finishPick(h,-1);
         return 0;
     }
     return DefWindowProcW(h, m, wp, lp);
 }
 
 int PickBox(HWND owner, const WCHAR *title, const WCHAR *const *items, int n, int sel) {
-    if (g_pick.used) return -1;
+    if (g_pick.used || !items || n<=0) return -1;
     if (!g_pickClassReady) {
         GdiplusStartupInput gsi;
         ULONG_PTR token = 0;
@@ -1095,19 +1156,24 @@ int PickBox(HWND owner, const WCHAR *title, const WCHAR *const *items, int n, in
         RegisterClassExW(&wc);
         g_pickClassReady = TRUE;
     }
-    if (n <= 0) return -1;
 
     ZeroMemory(&g_pick, sizeof(g_pick));
     g_pick.used = TRUE;
     wcsncpy(g_pick.title, title ? title : L"请选择", 63);
     g_pick.items = items;
     g_pick.n = n;
-    g_pick.sel = sel;
-    g_pick.hover = -1;
+    g_pick.sel = sel>=0 && sel<n ? sel : -1;
+    g_pick.pressed = g_pick.hover = -1;
     UiGetTheme(&g_pick.th);
 
-    POINT p;
+    POINT p={};
     GetCursorPos(&p);
+    RECT anchor;
+    if(owner && IsWindowVisible(owner) && GetWindowRect(owner,&anchor) &&
+       (!PtInRect(&anchor,p) || (owner==SettingsHandle() && g_set.focusRow>=0))) {
+        p.x=anchor.left+(anchor.right-anchor.left)/2;
+        p.y=anchor.top+(anchor.bottom-anchor.top)/2;
+    }
     HMONITOR hm = MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST);
 
     int dpi = dpiOfMon(hm);
@@ -1127,7 +1193,7 @@ int PickBox(HWND owner, const WCHAR *title, const WCHAR *const *items, int n, in
         if (y < mi.rcWork.top)  y = mi.rcWork.top + P(16);
     }
 
-    HWND h = CreateWindowExW(WS_EX_TOOLWINDOW, PICK_CLASS, L"",
+    HWND h = CreateWindowExW(WS_EX_TOOLWINDOW, PICK_CLASS, g_pick.title,
                              WS_POPUP, x, y, g_pick.w, g_pick.h,
                              owner, NULL, GetModuleHandleW(NULL), NULL);
     if (!h) {g_pick.used=FALSE; return -1;}
@@ -1148,6 +1214,7 @@ int PickBox(HWND owner, const WCHAR *title, const WCHAR *const *items, int n, in
 
     ShowWindow(h, SW_SHOW);
     SetForegroundWindow(h);
+    SetFocus(h);
 
     MSG msg;
     while (!g_pick.done && IsWindow(h)) {
@@ -1159,6 +1226,7 @@ int PickBox(HWND owner, const WCHAR *title, const WCHAR *const *items, int n, in
     if (IsWindow(h)) DestroyWindow(h);
 
     int r = g_pick.done ? g_pick.sel : -1;
+    g_pick.items = NULL;
     g_pick.used = FALSE;
     return r;
 }

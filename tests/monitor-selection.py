@@ -46,6 +46,7 @@ handle=handle[:handle.index('    INPUT_ITEM *its')]+'    lastCommand=id;\n}\n'
 code=prefix+stubs+handle+''.join(fn(sig) for sig in (
     'static MON_CFG *findCfg(', 'static int itemsFor(int monIdx, INPUT_ITEM **out) {',
     'static int findMonitorByKey(const WCHAR *key) {', 'static int uniqueMonitor(',
+    'static BOOL captureDisplayEdit(', 'static BOOL matchesDisplayEdit(',
     'static BOOL knownInput(', 'static BOOL clipPeerReady(', 'static int monitorAfterRescan(',
     'static void sortMonitors(', 'static void nameMonitors(void) {','static void scanMonitors(void) {',
     'static void toggleHub(void) {', 'static void trayAction(',
@@ -84,6 +85,26 @@ int main(void) {
     g_cfgs[0].items[1]=(INPUT_ITEM){0x0f,L"Mac USB-C",L"USB-C"};
     g_defCount=1;
     g_defItems[0]=(INPUT_ITEM){0x0f,L"DisplayPort",L"DP"};
+    {
+    DisplayEdit edit;
+    assert(!captureDisplayEdit(1,g_mons[0].key,&edit));
+    assert(!captureDisplayEdit(-2,NULL,&edit));
+    assert(captureDisplayEdit(-1,g_mons[0].key,&edit));
+    assert(matchesDisplayEdit(&edit,TRUE) && edit.count==1 && !edit.manualPort);
+    MON_INFO original=g_mons[0];
+    g_mons[0]=g_mons[1]; g_mons[1]=original;
+    assert(!matchesDisplayEdit(&edit,TRUE) && matchesDisplayEdit(&edit,FALSE));
+    g_mons[1]=g_mons[0];assert(!matchesDisplayEdit(&edit,FALSE));
+    assert(!captureDisplayEdit(1,NULL,&edit));
+    g_mons[0]=original;
+    g_defItems[0].code=0x11;assert(!matchesDisplayEdit(&edit,FALSE));
+    g_defItems[0].code=0x0f;
+    assert(captureDisplayEdit(1,NULL,&edit));
+    g_cfgs[0].hasSelf=TRUE;g_cfgs[0].selfPort=0x10;
+    assert(!matchesDisplayEdit(&edit,FALSE));
+    assert(captureDisplayEdit(1,NULL,&edit) && edit.manualPort==0x10);
+    g_cfgs[0].hasSelf=FALSE;
+    }
     g_peerSelfPort=0x0f; peerActive=1;
     assert(readHub(&v,FALSE) && v.selected==0 && v.displayCount==2);
     assert(!v.monitorShared[0] && v.monitorShared[1] && !v.peer && !v.current);

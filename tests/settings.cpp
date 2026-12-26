@@ -329,6 +329,22 @@ static void runSettingsTests() {
     g_pick.th.dark=TRUE;
     wcscpy(g_pick.title,L"单张图片上限");
     assert(pickRow(45,1)==-1 && pickRow(46,1)==0);
+    assert(pickTarget(0,49,1)==-1 && pickTarget(297,72,1)==-1);
+    assert(pickTarget(10,49,1)==0 && pickTarget(20,125,1.5f)==1);
+    assert(pickTarget(275,23,1)==pickDismiss && pickTarget(-50,50,1)==-1);
+    assert(pickNext(-1,3,true)==2 && pickNext(-1,3,false)==0);
+    assert(pickNext(2,3,false)==0 && pickNext(0,3,true)==2);
+    assert(pickNext(-1,0,true)==-1);
+    {
+        SetRow cached={};
+        cached.id=100; cached.enabled=TRUE;
+        wcscpy(cached.monitorKey,L"ORBA123");
+        g_set.n=1; g_set.rows[0]=cached;
+        assert(sameAction(&cached,1,0));
+        wcscpy(cached.monitorKey,L"ORBB123");
+        assert(!sameAction(&cached,1,0));
+        assert(!sameAction(&cached,0,0));
+    }
     assert(pickRow(68,1.5f)==-1 && pickRow(69,1.5f)==0);
     assert(pickRow(171,1.5f)==2 && pickRow(222,1.5f)==-1);
     Bitmap picker(PICK_W*2,(46+3*34+14)*2,PixelFormat32bppPARGB);

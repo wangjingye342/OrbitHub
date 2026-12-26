@@ -122,6 +122,15 @@ typedef struct {
     int itemCount;
 } MON_CFG;
 
+// A dialog may dispatch a rescan or a remote rename before it returns.
+// Never keep indexes or references to the live list across its message loop.
+typedef struct {
+    WCHAR key[32], name[64];
+    INPUT_ITEM items[8];
+    int count;
+    DWORD manualPort;
+} DisplayEdit;
+
 static MON_INFO g_mons[HUB_MAX_MONITORS];
 static int      g_monTotal = 0;
 static int      g_monSel   = 0;        // 当前操作的显示器
@@ -214,6 +223,7 @@ static void loadConfig(void);
 static void nameMonitors(void);
 static void refreshSettings(void);
 static void onSettingsAction(int id, int index);
+static void onSettingsClick(int id, int index, const WCHAR *expectedKey);
 static void showAbout(void);
 static void openDebugLog(void);
 static void checkUpdateQuietly(void);
@@ -573,6 +583,43 @@ static int uniqueMonitor(const WCHAR *key) {
     if(i<0)return -1;
     for(int j=i+1;j<g_monTotal;j++)if(!_wcsicmp(key,g_mons[j].key))return -1;
     return i;
+}
+
+static BOOL captureDisplayEdit(int index,const WCHAR *expected,DisplayEdit *edit) {
+    BOOL ok=FALSE;
+    EnterCriticalSection(&g_cs);
+    int i=index==-1 ? g_monSel : index;
+    if(i>=0 && i<g_monTotal && uniqueMonitor(g_mons[i].key)==i &&
+       (!expected || !_wcsicmp(expected,g_mons[i].key))) {
+        MON_CFG *cfg=findCfg(g_mons[i].key);
+        INPUT_ITEM *items=NULL;
+        int n=itemsFor(i,&items);
+        if(n>=0 && n<=8) {
+            wcscpy(edit->key,g_mons[i].key);
+            wcscpy(edit->name,g_mons[i].name);
+            edit->count=n;
+            edit->manualPort=cfg && cfg->hasSelf ? cfg->selfPort : 0;
+            memcpy(edit->items,items,sizeof(*items)*n);
+            ok=TRUE;
+        }
+    }
+    LeaveCriticalSection(&g_cs);
+    return ok;
+}
+
+static BOOL matchesDisplayEdit(const DisplayEdit *edit,BOOL selected) {
+    DisplayEdit now;
+    EnterCriticalSection(&g_cs);
+    int i=uniqueMonitor(edit->key);
+    BOOL ok=i>=0 && (!selected || g_monSel==i) && captureDisplayEdit(i,edit->key,&now);
+    LeaveCriticalSection(&g_cs);
+    if(!ok || now.count!=edit->count || now.manualPort!=edit->manualPort ||
+       wcscmp(now.name,edit->name))return FALSE;
+    for(int j=0;j<now.count;j++)
+        if(now.items[j].code!=edit->items[j].code ||
+           wcscmp(now.items[j].label,edit->items[j].label) ||
+           wcscmp(now.items[j].shortName,edit->items[j].shortName))return FALSE;
+    return TRUE;
 }
 
 static BOOL knownInput(int i,DWORD code) {
@@ -1405,7 +1452,7 @@ static BOOL iniSetInSection(INIBUF *b, const char *key, const char *prefix, cons
 
 // 给显示器写 name=
 static BOOL cfgSetName(const WCHAR *key, const WCHAR *name) {
-    if (!key || !key[0] || !name || !name[0]) return FALSE;
+    if (!key || !key[0] || !name || !name[0] || wcspbrk(name,L"\r\n") || wcslen(name)>=64)return FALSE;
     char k[64] = "", v[192] = "", line[256];
     WideCharToMultiByte(CP_UTF8, 0, key, -1, k, 64, NULL, NULL);
     WideCharToMultiByte(CP_UTF8, 0, name, -1, v, 192, NULL, NULL);
@@ -1423,6 +1470,8 @@ static BOOL cfgSetItemFull(const WCHAR *key, const INPUT_ITEM *items, int n,
                            DWORD code, const WCHAR *label, const WCHAR *shortName) {
     if (!key || !key[0] || !label || !label[0]) return FALSE;
     const WCHAR *sh = (shortName && shortName[0]) ? shortName : label;
+    if(!code || code>255 || wcspbrk(label,L"|\r\n") || wcspbrk(sh,L"|\r\n") ||
+       wcslen(label)>=48 || wcslen(sh)>=24)return FALSE;
     char k[64] = "", lv[192] = "", sv[96] = "";
     WideCharToMultiByte(CP_UTF8, 0, key, -1, k, 64, NULL, NULL);
     WideCharToMultiByte(CP_UTF8, 0, label, -1, lv, 192, NULL, NULL);
@@ -1517,31 +1566,41 @@ static void broadcastMonRename(const WCHAR *monKey, const WCHAR *name) {
     Link_SendSyncMon(k, nv);
 }
 
-static void doRenameInput(int idx) {
-    if (g_monSel<0 || g_monSel>=g_monTotal) return;
-    INPUT_ITEM *its = NULL;
-    int n = itemsFor(g_monSel, &its);
-    if (idx < 0 || idx >= n) return;
-    if (!g_mons[g_monSel].key[0]) {
-        MessageBoxW(g_hwnd, L"这块屏没识别出型号，配置里没有它的段，暂时改不了名。",
-                    APP_TITLE, MB_ICONINFORMATION);
-        return;
-    }
-    DWORD code = its[idx].code;
-    WCHAR out[24];
-    WCHAR title[96];
-    swprintf(title, 96, L"重命名「%s」", its[idx].label);
-    if (!RenameBox(g_hwnd, title, L"改名后自动同步到对端",
-                   its[idx].shortName, out, 24)) return;
-    if (cfgSetItem(g_mons[g_monSel].key, its, n, idx, out)) {
-        broadcastInputRename(g_mons[g_monSel].key, code, out, out);
-        loadConfig();
-        nameMonitors();
-        refreshIcon();
+static void displayEditChanged(HWND owner) {
+    refreshSettings();
+    MessageBoxW(owner,L"显示器或端口已更改，或无法区分同型号的屏幕。请确认后重新选择。",
+                APP_TITLE,MB_ICONINFORMATION);
+}
+
+static void reloadDisplayConfig(void) {
+    EnterCriticalSection(&g_cs);
+    loadConfig();
+    nameMonitors();
+    LeaveCriticalSection(&g_cs);
+    refreshIcon();
+}
+
+static void renameSelectedInput(HWND owner,const DisplayEdit *edit,int idx) {
+    if(idx<0 || idx>=edit->count)return;
+    if(!matchesDisplayEdit(edit,TRUE)) {displayEditChanged(owner);return;}
+    DWORD code=edit->items[idx].code;
+    WCHAR out[24],title[96];
+    swprintf(title,96,L"重命名「%ls」",edit->items[idx].label);
+    if(!RenameBox(owner,title,L"联动时会同步到对端",edit->items[idx].shortName,out,24))return;
+    if(!matchesDisplayEdit(edit,TRUE)) {displayEditChanged(owner);return;}
+    if(cfgSetItem(edit->key,edit->items,edit->count,idx,out)) {
+        broadcastInputRename(edit->key,code,out,out);
+        reloadDisplayConfig();
     } else {
-        MessageBoxW(g_hwnd, L"写 inputs.ini 失败，可能文件被占用或是只读。",
-                    APP_TITLE, MB_ICONWARNING);
+        MessageBoxW(owner,L"无法保存输入源名称。请检查配置文件是否可写，名称中不能包含竖线。",
+                    APP_TITLE,MB_ICONWARNING);
     }
+}
+
+static void doRenameInput(int idx) {
+    DisplayEdit edit;
+    if(!captureDisplayEdit(-1,NULL,&edit)) {displayEditChanged(g_hwnd);return;}
+    renameSelectedInput(g_hwnd,&edit,idx);
 }
 
 // 用记事本打开 inputs.ini（改名、改端口、设 self 都在这里）
@@ -2121,10 +2180,12 @@ static void buildSettingsRows(SetRow *rows, int *pn) {
     setRow(&rows[n++], STAB_LINK, SR_GROUP, 0, 0, L"局域网联动", NULL);
     setRow(&rows[n], STAB_LINK, SR_SWITCH, SID_LINK, 0, L"连接另一台电脑", pairVal);
     rows[n++].on=g_linkOn;
+    EnterCriticalSection(&g_cs);
     int si=uniqueMonitor(sharedKey);
     WCHAR screen[72];
     if(si>=0) swprintf(screen,72,L"%.30ls · %.7ls",g_mons[si].name,sharedKey);
     else wcscpy(screen,sharedKey[0]?L"未连接或型号重复":L"自动识别");
+    LeaveCriticalSection(&g_cs);
     setRow(&rows[n++],STAB_LINK,SR_ROW,SID_SHARED,0,L"共享显示器",screen);
 
     n+=buildClipboardRows(rows+n);
@@ -2168,6 +2229,7 @@ static void buildSettingsRows(SetRow *rows, int *pn) {
     rows[n-1].enabled=*peerPin || Link_Online();
 
     // 显示器
+    EnterCriticalSection(&g_cs);
     setRow(&rows[n++], STAB_DISPLAY, SR_GROUP, 0, 0, L"显示器与本机端口", NULL);
 
     for (int i = 0; i < g_monTotal && i < HUB_MAX_MONITORS; i++) {
@@ -2175,17 +2237,20 @@ static void buildSettingsRows(SetRow *rows, int *pn) {
         if (g_monTotal>1) swprintf(lbl,64,L"显示器 %d 名称",i+1);
         else wcscpy(lbl,L"显示器名称");
         setRow(&rows[n++], STAB_DISPLAY, SR_ROW, SID_RENAME_MON + i, i, lbl, g_mons[i].name);
+        wcscpy(rows[n-1].monitorKey,g_mons[i].key);
 
         DWORD self = selfPortFor(i);
         WCHAR val[72];
         if (self) {
-            swprintf(val, 72, L"%.70ls", labelOfFor(i, self));
+            MON_CFG *cfg=findCfg(g_mons[i].key);
+            swprintf(val,72,cfg && cfg->hasSelf ? L"%.70ls" : L"自动 · %.64ls",labelOfFor(i,self));
         } else {
             wcscpy(val, L"未识别");
         }
         if (g_monTotal > 1) swprintf(lbl, 64, L"显示器 %d 本机端口", i+1);
         else wcscpy(lbl, L"本机端口");
         setRow(&rows[n++], STAB_DISPLAY, SR_ROW, SID_SELF + i, i, lbl, val);
+        wcscpy(rows[n-1].monitorKey,g_mons[i].key);
     }
 
     if (g_monTotal==0) {
@@ -2193,8 +2258,11 @@ static void buildSettingsRows(SetRow *rows, int *pn) {
         rows[n-1].enabled=FALSE;
     }
     setRow(&rows[n++], STAB_DISPLAY, SR_GROUP, 0, 0, L"输入源与桌面", NULL);
-    if (g_monSel>=0 && g_monSel<g_monTotal)
+    if (g_monSel>=0 && g_monSel<g_monTotal) {
         setRow(&rows[n++], STAB_DISPLAY, SR_ROW, SID_RENAME_ITEM, 0, L"输入源名称", g_mons[g_monSel].name);
+        wcscpy(rows[n-1].monitorKey,g_mons[g_monSel].key);
+    }
+    LeaveCriticalSection(&g_cs);
     setRow(&rows[n],STAB_DISPLAY,SR_SWITCH,SID_HIDE,0,L"切走后自动复制桌面",NULL);
     rows[n++].on=g_autoHide;
 
@@ -2238,86 +2306,54 @@ static void openSettings(int initialTab) {
     SetRow rows[SETTINGS_MAX_ROWS];
     int n = 0;
     buildSettingsRows(rows, &n);
-    SettingsShow(g_hwnd, rows, n, onSettingsAction, initialTab);
+    SettingsShow(g_hwnd, rows, n, onSettingsClick, initialTab);
 }
 
 // 设置窗口里点了某一行
 static void onSettingsAction(int id, int index) {
-    // ---- 给显示器改名 ----
-    if (id >= SID_RENAME_MON && id < SID_RENAME_MON + 8) {
-        int i = id - SID_RENAME_MON;
-        if (i < 0 || i >= g_monTotal) return;
-        if (!g_mons[i].key[0]) {
-            MessageBoxW(g_hwnd, L"这块屏没识别出型号，配置里没有它的段，暂时改不了名。",
-                        APP_TITLE, MB_ICONINFORMATION);
-            return;
-        }
-        WCHAR out[64];
-        if (!RenameBox(g_hwnd, L"重命名显示器", L"改名后自动同步到对端",
-                       g_mons[i].name, out, 64)) return;
-        if (cfgSetName(g_mons[i].key, out)) {
-            broadcastMonRename(g_mons[i].key, out);
-            loadConfig();
-            nameMonitors();
-            refreshIcon();
+    onSettingsClick(id,index,NULL);
+}
+
+static void onSettingsClick(int id,int index,const WCHAR *expectedKey) {
+    HWND dialogOwner=SettingsHandle();
+    if(!dialogOwner)dialogOwner=g_hwnd;
+    BOOL rename=id>=SID_RENAME_MON && id<SID_RENAME_MON+8;
+    BOOL port=id>=SID_SELF && id<SID_SELF+8;
+    if(rename || port || id==SID_RENAME_ITEM) {
+        DisplayEdit edit;
+        int i=rename ? id-SID_RENAME_MON : port ? id-SID_SELF : -1;
+        if(!captureDisplayEdit(i,expectedKey,&edit)) {displayEditChanged(dialogOwner);return;}
+        if(rename) {
+            WCHAR out[64];
+            if(!RenameBox(dialogOwner,L"重命名显示器",L"联动时会同步到对端",edit.name,out,64))return;
+            if(!matchesDisplayEdit(&edit,FALSE)) {displayEditChanged(dialogOwner);return;}
+            if(cfgSetName(edit.key,out)) {
+                broadcastMonRename(edit.key,out);
+                reloadDisplayConfig();
+            } else MessageBoxW(dialogOwner,L"无法保存显示器名称，请检查配置文件是否可写。",
+                               APP_TITLE,MB_ICONWARNING);
         } else {
-            MessageBoxW(g_hwnd, L"写 inputs.ini 失败，可能文件被占用或是只读。",
-                        APP_TITLE, MB_ICONWARNING);
+            const WCHAR *items[9]={L"自动识别"};
+            int sel=port && edit.manualPort==0 ? 0 : -1;
+            for(int k=0;k<edit.count;k++) {
+                items[k+1]=edit.items[k].label;
+                if(port && edit.manualPort==edit.items[k].code)sel=k+1;
+            }
+            if(port) {
+                int pick=PickBox(dialogOwner,L"本机连接的端口",items,edit.count+1,sel);
+                if(pick<0 || pick>edit.count || pick==sel)return;
+                if(!matchesDisplayEdit(&edit,FALSE)) {displayEditChanged(dialogOwner);return;}
+                DWORD code=pick ? edit.items[pick-1].code : 0;
+                if(cfgSetSelf(edit.key,code)) {
+                    reloadDisplayConfig();
+                    SetEvent(g_evtWork);
+                } else MessageBoxW(dialogOwner,L"无法保存本机端口，请检查配置文件是否可写。",
+                                   APP_TITLE,MB_ICONWARNING);
+            } else {
+                int pick=PickBox(dialogOwner,L"选择要改名的输入源",items+1,edit.count,-1);
+                renameSelectedInput(dialogOwner,&edit,pick);
+            }
         }
-        refreshSettings();
-        return;
-    }
-
-    // ---- 指定某台显示器的本机端口 ----
-    if (id >= SID_SELF && id < SID_SELF + 8) {
-        int i = id - SID_SELF;
-        if (i < 0 || i >= g_monTotal) return;
-        if (!g_mons[i].key[0]) {
-            MessageBoxW(g_hwnd, L"这块屏没识别出型号，配置里没有它的段，暂时改不了。",
-                        APP_TITLE, MB_ICONINFORMATION);
-            return;
-        }
-
-        INPUT_ITEM *its = NULL;
-        int cnt = itemsFor(i, &its);
-        const WCHAR *items[10];
-        items[0] = L"自动识别";
-        for (int k = 0; k < cnt && k < 8; k++) items[k + 1] = its[k].label;
-
-        DWORD cur = selfPortFor(i);
-        int sel = 0;
-        for (int k = 0; k < cnt; k++) if (its[k].code == cur) sel = k + 1;
-
-        int pick = PickBox(g_hwnd, L"这台电脑接在哪一路？", items, cnt + 1, sel);
-        if (pick < 0) return;
-        DWORD port = (pick == 0) ? 0 : its[pick - 1].code;
-        if (!cfgSetSelf(g_mons[i].key, port))
-            MessageBoxW(g_hwnd, L"写 inputs.ini 失败，可能文件被占用或是只读。",
-                        APP_TITLE, MB_ICONWARNING);
-        loadConfig();
-        SetEvent(g_evtWork);
-        refreshSettings();
-        return;
-    }
-
-    // ---- 重命名输入源：先选哪一路 ----
-    if (id == SID_RENAME_ITEM) {
-        if (g_monSel < 0 || g_monSel >= g_monTotal) return;
-        if (!g_mons[g_monSel].key[0]) {
-            MessageBoxW(g_hwnd, L"这块屏没识别出型号，配置里没有它的段，暂时改不了名。",
-                        APP_TITLE, MB_ICONINFORMATION);
-            return;
-        }
-        INPUT_ITEM *its = NULL;
-        int cnt = itemsFor(g_monSel, &its);
-        if (cnt <= 0) return;
-
-        const WCHAR *items[8];
-        for (int k = 0; k < cnt && k < 8; k++) items[k] = its[k].label;
-        int pick = PickBox(g_hwnd, L"给哪一路输入改名？", items, cnt, 0);
-        if (pick < 0) return;
-
-        doRenameInput(pick);
         refreshSettings();
         return;
     }
@@ -2434,7 +2470,11 @@ static void onSettingsAction(int id, int index) {
 
     case SID_SHARED: {
         const WCHAR *options[9]={L"自动识别"};
-        WCHAR names[8][96],keys[8][32];
+        WCHAR names[8][96],keys[8][32],previous[32];
+        char pin[65];
+        EnterCriticalSection(&g_cs);
+        wcscpy(previous,sharedKey);
+        strcpy(pin,peerPin);
         int n=0,sel=0;
         for(int i=0;i<g_monTotal && n<8;i++) {
             if(uniqueMonitor(g_mons[i].key)!=i)continue;
@@ -2444,9 +2484,15 @@ static void onSettingsAction(int id, int index) {
             options[n+1]=names[n];
             n++;
         }
-        int p=PickBox(g_hwnd,L"仅允许此屏参与联动",options,n+1,sel);
-        if(p<0)return;
+        LeaveCriticalSection(&g_cs);
+        int p=PickBox(dialogOwner,L"共享显示器",options,n+1,sel);
+        if(p<0 || p>n)return;
         const WCHAR *key=p?keys[p-1]:L"";
+        EnterCriticalSection(&g_cs);
+        BOOL stale=_wcsicmp(previous,sharedKey) || strcmp(pin,peerPin) ||
+                   (p && uniqueMonitor(key)<0);
+        LeaveCriticalSection(&g_cs);
+        if(stale) {displayEditChanged(dialogOwner);return;}
         if(!_wcsicmp(key,sharedKey) || !mi_generate(pairingCode))return;
         stopPairing();
         peerPin[0]=0;

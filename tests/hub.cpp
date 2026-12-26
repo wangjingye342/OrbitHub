@@ -42,6 +42,7 @@ static uint64_t rev=1;
 static int available=128;
 static const char *fakeKey="0123456789abcdef0123456789abcdef";
 static bool online=true;
+static int picked=-1,optionCount,initial;
 static string configured,hint,deskTrust,deskHint;
 extern "C" {
 int HandoffLocal(){return 2;}
@@ -61,6 +62,12 @@ int mi_desk_prompt(){return 0;}
 int mi_desk_prefs(MIDeskPrefs*){return 0;}
 int mi_desk_hover(int v){return v;}
 void UiGetTheme(UiTheme *t){t->dark=TRUE;}
+int PickBox(HWND,const WCHAR *title,const WCHAR *const *items,int n,int selected){
+    assert(title && *title && n>0);
+    for(int i=0;i<n;++i)assert(items[i] && *items[i]);
+    optionCount=n;initial=selected;
+    return picked;
+}
 BOOL RenameBox(HWND,const WCHAR *,const WCHAR *,const WCHAR *,WCHAR *,int){assert(false);return FALSE;}
 void mi_clip_binding(char out[33],const char *pin,const char *) {strcpy(out,pin);}
 const char *mi_shelf_pair_key(const char *){return fakeKey;}
@@ -341,6 +348,19 @@ static void testMembership() {
     assert(deskTrust==group && deskHint.empty());
     assert(ui.share.persist(Group,fakeKey));
     reboot.restoreGrant();assert(reboot.mode==Group && reboot.group==fakeKey);
+    picked=-1;
+    auto oldWindow=ui.hwnd;ui.hwnd=(HWND)(intptr_t)1234;
+    chooseScope(nullptr);
+    assert(optionCount==5 && initial==-1 && ui.share.mode==Group);
+    auto oldEdge=ui.edge;
+    triggerMenu(nullptr,true);
+    assert(!ui.busy && ui.edge==oldEdge && initial==int(oldEdge) && optionCount==7);
+    triggerMenu(nullptr,false);
+    assert(!ui.busy && initial==int(ui.shortcut) && optionCount==5);
+    picked=Right;
+    triggerMenu(nullptr,true);
+    assert(!ui.busy && ui.edge==Right && pref(L"HubEdge",Off)==Right);
+    picked=-1;ui.hwnd=oldWindow;ui.edge=oldEdge;ui.lockout=false;
     assert(save(L"HubEdge",Right) && save(L"HubShortcut",2));
     assert(pref(L"HubEdge",Off)==Right && pref(L"HubShortcut",4)==2);
     assert(save(L"HubEdge",255) && pref(L"HubEdge",Off)==Top);

@@ -32,9 +32,10 @@ typedef struct {
     BOOL  primary;
     int   member;        // 设置组内的计算机编号 1..3，其他行 0
     WCHAR detail[96];    // 普通行的补充说明
+    WCHAR monitorKey[32]; // 显示器操作只对打开这一行时的设备生效
 } SetRow;
 
-typedef void (*SetActionFn)(int id, int index);
+typedef void (*SetActionFn)(int id, int index, const WCHAR *monitorKey);
 
 // 打开（或重建）设置窗口。rows 会被拷进内部缓冲，调用方不用保活
 void SettingsShow(HWND owner, const SetRow *rows, int n, SetActionFn fn, int initialTab);

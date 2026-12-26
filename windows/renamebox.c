@@ -29,7 +29,8 @@ typedef struct {
     UiTheme th;
     HFONT   fTitle, fText, fBtn;
     HWND    edit, ok, cancel;
-    WNDPROC oldEdit;
+    int limit;
+    BOOL used;
     WCHAR   title[64];
     WCHAR   hint[128];
     WCHAR   result[64];
@@ -60,13 +61,19 @@ static void LayoutChildren(void) {
 static void Finish(BOOL accept) {
     if (g_rb.done) return;
     if (accept) {
+        int len=GetWindowTextLengthW(g_rb.edit);
+        if(len>g_rb.limit) {
+            SetFocus(g_rb.edit);
+            SendMessageW(g_rb.edit,EM_SETSEL,g_rb.limit,-1);
+            return;
+        }
         GetWindowTextW(g_rb.edit, g_rb.result, 64);
         // 去掉首尾空白
         WCHAR *s = g_rb.result;
         while (*s == L' ' || *s == L'\t') s++;
         WCHAR *e = s + wcslen(s);
         while (e > s && (e[-1] == L' ' || e[-1] == L'\t')) *--e = 0;
-        if (!s[0]) return;                  // 空名字不接受
+        if (!s[0]) { SetFocus(g_rb.edit); return; }
         if (s != g_rb.result) memmove(g_rb.result, s, (wcslen(s) + 1) * sizeof(WCHAR));
         g_rb.accepted = TRUE;
     }
@@ -74,18 +81,24 @@ static void Finish(BOOL accept) {
     DestroyWindow(GetParent(g_rb.edit));
 }
 
-// ---------------- 子类化输入框：回车确定 / Esc 取消 / Tab 换焦点 ----------------
-static LRESULT CALLBACK EditProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
-    if (m == WM_KEYDOWN) {
-        if (wp == VK_RETURN) { Finish(TRUE);  return 0; }
-        if (wp == VK_ESCAPE) { Finish(FALSE); return 0; }
-        if (wp == VK_TAB)    { SetFocus(g_rb.ok); return 0; }
+// Handle all three controls, including reverse Tab and Escape from either button.
+static BOOL dialogKey(const MSG *msg) {
+    if(msg->message!=WM_KEYDOWN)return FALSE;
+    HWND controls[]={g_rb.edit,g_rb.ok,g_rb.cancel};
+    for(int i=0;i<3;i++) {
+        if(controls[i]!=msg->hwnd)continue;
+        if(msg->wParam==VK_TAB) {
+            SetFocus(controls[(i+(GetKeyState(VK_SHIFT)<0?2:1))%3]);
+            return TRUE;
+        }
+        if(msg->wParam==VK_ESCAPE || msg->wParam==VK_RETURN) {
+            if(!(msg->lParam&(1L<<30)))Finish(msg->wParam==VK_RETURN && i!=2);
+            return TRUE;
+        }
     }
-    if (m == WM_CHAR && (wp == VK_RETURN || wp == 27)) return 0;   // 别响提示音
-    return CallWindowProcW(g_rb.oldEdit, h, m, wp, lp);
+    return FALSE;
 }
 
-// ---------------- 绘制 ----------------
 static void DrawBtn(HDC dc, RECT rc, const WCHAR *text, BOOL primary, BOOL hot) {
     HBRUSH br;
     COLORREF bg, fg;
@@ -200,11 +213,10 @@ static LRESULT CALLBACK rbProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
             0, 0, 10, 10, h, (HMENU)IDC_EDIT, GetModuleHandleW(NULL), NULL);
         SendMessageW(g_rb.edit, WM_SETFONT, (WPARAM)g_rb.fText, TRUE);
-        SendMessageW(g_rb.edit, EM_SETLIMITTEXT, 40, 0);
+        SendMessageW(g_rb.edit, EM_SETLIMITTEXT, g_rb.limit, 0);
         SendMessageW(g_rb.edit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
                      MAKELONG(DIP(8), DIP(8)));
         SetWindowTheme(g_rb.edit, g_rb.th.dark ? L"DarkMode_Explorer" : L"Explorer", NULL);
-        g_rb.oldEdit = (WNDPROC)SetWindowLongPtrW(g_rb.edit, GWLP_WNDPROC, (LONG_PTR)EditProc);
 
         g_rb.ok = CreateWindowExW(0, L"BUTTON", L"确定",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
@@ -213,6 +225,7 @@ static LRESULT CALLBACK rbProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
             0, 0, 10, 10, h, (HMENU)IDC_CANCEL, GetModuleHandleW(NULL), NULL);
 
+        if(!g_rb.edit || !g_rb.ok || !g_rb.cancel)return -1;
         LayoutChildren();
         return 0;
     }
@@ -226,6 +239,11 @@ static LRESULT CALLBACK rbProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         if (di->CtlID == IDC_OK || di->CtlID == IDC_CANCEL) {
             DrawBtn(di->hDC, di->rcItem, di->CtlID == IDC_OK ? L"确定" : L"取消",
                     di->CtlID == IDC_OK, (di->itemState & ODS_SELECTED) != 0);
+            if(di->itemState & ODS_FOCUS) {
+                RECT focus=di->rcItem;
+                InflateRect(&focus,-DIP(5),-DIP(5));
+                DrawFocusRect(di->hDC,&focus);
+            }
             return TRUE;
         }
         return FALSE;
@@ -256,7 +274,7 @@ static LRESULT CALLBACK rbProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
 // ---------------- 对外接口 ----------------
 BOOL RenameBox(HWND owner, const WCHAR *title, const WCHAR *hint,
                const WCHAR *init, WCHAR *out, int cch) {
-    if (!out || cch <= 1) return FALSE;
+    if (g_rb.used || !out || cch <= 1) return FALSE;
 
     static BOOL clsReady = FALSE;
     HINSTANCE hi = GetModuleHandleW(NULL);
@@ -274,6 +292,8 @@ BOOL RenameBox(HWND owner, const WCHAR *title, const WCHAR *hint,
     }
 
     ZeroMemory(&g_rb, sizeof(g_rb));
+    g_rb.used=TRUE;
+    g_rb.limit=cch<64?cch-1:63;
     wcsncpy(g_rb.title, title ? title : L"重命名", 63);
     g_rb.title[63] = 0;
     if (hint) { wcsncpy(g_rb.hint, hint, 127); g_rb.hint[127] = 0; }
@@ -286,8 +306,13 @@ BOOL RenameBox(HWND owner, const WCHAR *title, const WCHAR *hint,
     g_rb.h = DIP(172);
 
     // 在用户点击的位置附近打开
-    POINT p;
+    POINT p={0};
     GetCursorPos(&p);
+    RECT anchor;
+    if(owner && IsWindowVisible(owner) && GetWindowRect(owner,&anchor)) {
+        p.x=(anchor.left+anchor.right)/2;
+        p.y=(anchor.top+anchor.bottom)/2;
+    }
     int x = p.x - g_rb.w / 2;
     int y = p.y - g_rb.h / 2;
     HMONITOR hm = MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST);
@@ -300,10 +325,11 @@ BOOL RenameBox(HWND owner, const WCHAR *title, const WCHAR *hint,
         if (y < mi.rcWork.top)  y = mi.rcWork.top + DIP(16);
     }
 
-    HWND h = CreateWindowExW(WS_EX_TOOLWINDOW, RB_CLASS, L"",
+    HWND h = CreateWindowExW(WS_EX_TOOLWINDOW, RB_CLASS, g_rb.title,
                              WS_POPUP | WS_CLIPCHILDREN,
                              x, y, g_rb.w, g_rb.h, owner, NULL, hi, NULL);
-    if (!h) return FALSE;
+    BOOL restore=FALSE;
+    if (!h) goto cleanup;
 
     // Win11：圆角 + 深色，输入框的滚动条/光标才跟着主题走
     {
@@ -323,18 +349,29 @@ BOOL RenameBox(HWND owner, const WCHAR *title, const WCHAR *hint,
     SetWindowTextW(g_rb.edit, init ? init : L"");
     SendMessageW(g_rb.edit, EM_SETSEL, 0, -1);
 
-    ShowWindow(h, SW_SHOWNOACTIVATE);
+    restore=owner && IsWindowVisible(owner) && IsWindowEnabled(owner);
+    if(restore)EnableWindow(owner,FALSE);
+    ShowWindow(h, SW_SHOW);
     SetForegroundWindow(h);
     SetFocus(g_rb.edit);
 
     // 模态循环：只等这个小窗结束，期间托盘的其它消息照常处理
     MSG msg;
-    while (!g_rb.done && GetMessageW(&msg, NULL, 0, 0) > 0) {
+    while (!g_rb.done && IsWindow(h)) {
+        int status=GetMessageW(&msg,NULL,0,0);
+        if(status<=0) { if(!status)PostQuitMessage((int)msg.wParam); break; }
+        if(dialogKey(&msg))continue;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
 
     if (IsWindow(h)) DestroyWindow(h);
+    if(restore && IsWindow(owner)) {
+        EnableWindow(owner,TRUE);
+        if(GetActiveWindow()==NULL || GetActiveWindow()==owner)SetActiveWindow(owner);
+    }
+
+cleanup:
 
     if (g_rb.accepted) {
         wcsncpy(out, g_rb.result, cch - 1);
@@ -344,5 +381,7 @@ BOOL RenameBox(HWND owner, const WCHAR *title, const WCHAR *hint,
     if (g_rb.fTitle) DeleteObject(g_rb.fTitle);
     if (g_rb.fBtn)   DeleteObject(g_rb.fBtn);
     if (g_rb.brField) DeleteObject(g_rb.brField);
-    return g_rb.accepted;
+    BOOL accepted=g_rb.accepted;
+    SecureZeroMemory(&g_rb,sizeof(g_rb));
+    return accepted;
 }

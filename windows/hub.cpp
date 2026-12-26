@@ -21,6 +21,7 @@
 #include "glass.h"
 #include "clipitems.h"
 #include "renamebox.h"
+#include "settings.h"
 #include "../shared/shelf.h"
 #include "../shared/hub_layout.h"
 #include "hub_icons.h"
@@ -1255,32 +1256,24 @@ string normalizedKey(const WCHAR *raw) {
 bool confirm(const WCHAR *title,const WCHAR *text) {
     return MessageBoxW(ui.hwnd,text,title,MB_OKCANCEL|MB_DEFBUTTON2|MB_ICONINFORMATION)==IDOK;
 }
-UINT menuAtPointer(HWND owner,HMENU menu) {
-    POINT p={};GetCursorPos(&p);
-    SetForegroundWindow(owner);
-    UINT id=TrackPopupMenu(menu,TPM_LEFTALIGN|TPM_TOPALIGN|TPM_RETURNCMD|TPM_NONOTIFY,p.x,p.y,0,owner,NULL);
-    DestroyMenu(menu);
-    return id;
-}
 void chooseScope(HWND owner) {
     auto warning=[&](const WCHAR *text) {MessageBoxW(owner,text,L"暂存区",MB_ICONINFORMATION);};
     Share &s=ui.share;
     auto last=s.active,binding=s.peer;
-    enum { UseLocal=1, UsePair, CreateGroup, JoinGroup, Invite };
-    HMENU menu=CreatePopupMenu();
-    AppendMenuW(menu,MF_STRING|(s.mode==Local?MF_CHECKED:0),UseLocal,L"仅本机暂存");
-    AppendMenuW(menu,MF_STRING|(s.mode==Paired?MF_CHECKED:0)|(s.canPair()?0:MF_GRAYED),
-                UsePair,s.canPair()?L"与配对电脑同步":L"与配对电脑同步（需开启联动并配对）");
-    AppendMenuW(menu,MF_SEPARATOR,0,NULL);
-    AppendMenuW(menu,MF_STRING,CreateGroup,L"创建新共享组…");
-    AppendMenuW(menu,MF_STRING,JoinGroup,L"加入共享组…");
-    if(!last.empty())AppendMenuW(menu,MF_STRING,Invite,L"邀请其他设备…");
-    UINT choice=menuAtPointer(owner,menu);
-    if(!choice || last!=s.active)return;
+    enum { UseLocal, UsePair, CreateGroup, JoinGroup, Invite };
+    const WCHAR *items[]={L"仅本机暂存",s.canPair()?L"与配对电脑同步":L"与配对电脑同步 · 需先配对",
+                          L"创建共享组…",L"加入共享组…",L"邀请其他设备…"};
+    const int count=last.empty()?Invite:Invite+1;
+    auto mode=s.mode;
+    int choice=PickBox(owner,L"暂存区同步范围",items,count,mode==Local ? UseLocal : mode==Paired ? UsePair : -1);
+    if(choice<0 || choice>=count || last!=s.active || mode!=s.mode)return;
+    if(choice==UsePair && (!s.canPair() || s.peer!=binding)) {
+        warning(L"请先在「设备与同步」中连接另一台电脑，再选择同步范围。");
+        return;
+    }
     if(choice==Invite) {revealKey();return;}
     Mode next=choice==UseLocal?Local:choice==UsePair?Paired:Group;
     if(next==s.mode && next!=Group)return;
-    if(next==Paired && !s.canPair())return;
     wstring info=next==Local?L"停止共享，切回仅本机暂存区。":
         next==Paired?L"两台电脑都选择此项后，可同步到配对电脑和受邀设备。":
         L"共享组独立于显示器联动，关闭联动不会中止群组同步。";
@@ -1301,10 +1294,10 @@ void chooseScope(HWND owner) {
     if(next==Group && !mi_shelf_valid_key(key.c_str())) {
         warning(L"密钥无效，请核对另一台电脑的 32 位邀请密钥");return;
     }
-    if(last!=s.active || (next==Paired && (!s.canPair() || binding!=s.peer))) {
+    if(last!=s.active || mode!=s.mode || (next==Paired && (!s.canPair() || binding!=s.peer))) {
         warning(L"设备已变化，请重新选择");return;
     }
-    if(!s.persist(next,key))warning(L"未能保存同步设置，请重试");
+    if(!s.persist(next,key)) {warning(L"未能保存同步设置，请重试");return;}
     configureShelf();
     if(choice==CreateGroup && key==s.active)revealKey();
 }
@@ -1326,28 +1319,31 @@ void changeShortcut(unsigned choice) {
     ui.registered=key.key && RegisterHotKey(ui.hwnd,hotKeyId,key.modifiers|MOD_NOREPEAT,key.key);
 }
 void triggerMenu(HWND owner,bool edge) {
-    if(!ui.hwnd || ui.busy || ui.dragging)return;
+    if(!ui.hwnd || ui.busy || ui.dragging || ui.dropping)return;
     ui.busy=true;
-    HMENU menu=CreatePopupMenu();
-    if(edge) {
-        for(unsigned i=0;i<std::size(edgeNames);i++)
-            AppendMenuW(menu,MF_STRING|(ui.edge==i?MF_CHECKED:0),10+i,edgeNames[i]);
-    } else {
-        for(unsigned i=0;i<std::size(shortcuts);i++)
-            AppendMenuW(menu,MF_STRING|(ui.shortcut==i?MF_CHECKED:0),30+i,shortcuts[i].name);
-    }
-    UINT choice=menuAtPointer(owner,menu);
-    if(choice>=10 && choice<10+std::size(edgeNames)) {
-        ui.edge=Edge(choice-10);
-        save(L"HubEdge",ui.edge);
-        ui.lockout=true;
-    } else if(choice>=30 && choice<30+std::size(shortcuts)) {
-        auto previous=ui.shortcut;
-        changeShortcut(choice-30);
-        if(shortcuts[ui.shortcut].key && !ui.registered) {
-            changeShortcut(previous);
-            MessageBoxW(owner,L"该快捷键已被占用，请选择另一个组合。",L"全局快捷键",MB_ICONINFORMATION);
-        } else save(L"HubShortcut",ui.shortcut);
+    const WCHAR *keys[std::size(shortcuts)];
+    for(unsigned i=0;i<std::size(shortcuts);i++)keys[i]=shortcuts[i].name;
+    int count=edge ? (int)std::size(edgeNames) : (int)std::size(shortcuts);
+    int previous=edge ? int(ui.edge) : int(ui.shortcut);
+    int choice=PickBox(owner,edge?L"触发位置":L"工具台快捷键",edge?edgeNames:keys,count,previous);
+    if(choice>=0 && choice<count && ui.hwnd) {
+        bool failed=false;
+        if(edge && choice!=previous) {
+            if(save(L"HubEdge",choice)) {
+                ui.edge=Edge(choice);
+                ui.lockout=true;ui.entered=0;ui.recheckTrigger=true;
+            } else failed=true;
+        } else if(!edge && (choice!=previous || (shortcuts[choice].key && !ui.registered))) {
+            changeShortcut(choice);
+            if(shortcuts[choice].key && !ui.registered) {
+                changeShortcut(previous);
+                MessageBoxW(owner,L"该快捷键已被占用，请选择另一个组合。",L"工具台快捷键",MB_ICONINFORMATION);
+            } else if(!save(L"HubShortcut",ui.shortcut)) {
+                changeShortcut(previous);
+                failed=true;
+            }
+        }
+        if(failed)MessageBoxW(owner,L"未能保存更改，请重试。",L"工具台",MB_ICONWARNING);
     }
     ui.busy=false;
 }
