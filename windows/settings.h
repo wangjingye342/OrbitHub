@@ -18,7 +18,7 @@ enum {
     STAB_HUB, STAB_DISPLAY, STAB_LINK, STAB_GENERAL, STAB_COUNT
 };
 
-#define SETTINGS_MAX_ROWS 64
+#define SETTINGS_MAX_ROWS 80
 
 typedef struct {
     int   tab;           // 所属标签页：STAB_*
@@ -45,6 +45,7 @@ HWND SettingsHandle(void);
 
 // 通用单选列表：返回选中的下标，取消返回 -1
 int PickBox(HWND owner, const WCHAR *title, const WCHAR *const *items, int n, int sel);
+void SettingsDesk(HWND owner,int kind);
 
 #ifdef __cplusplus
 }

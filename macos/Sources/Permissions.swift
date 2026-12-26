@@ -148,6 +148,7 @@ enum Permissions {
         if history.takeWelcome(installed: installed) { showGuide() }
     }
 
+    static var guideVisible: Bool { panel.isVisible }
     static func showGuide() { panel.show(activate: true) }
     static func reopenIfVisible() -> Bool {
         guard panel.isVisible else { return false }

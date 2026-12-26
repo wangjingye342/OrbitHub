@@ -5,9 +5,12 @@
 #include "handoff.h"
 #include "handoff_gate.h"
 #include "../shared/handoff.h"
+#include "../shared/desk.h"
+#include "settings.h"
 #include "hub.h"
 #include "cliphud.h"
 #include <algorithm>
+#include <array>
 #include <cwchar>
 #include <process.h>
 
@@ -22,7 +25,10 @@ struct Controller {
     HWND target=nullptr,receiver=nullptr;
     UINT statusMessage=0;
     Options options;
-    Gate gate,chord;
+    std::array<Gate,4> gate{},chord{};
+    uint64_t revision=0;
+    int waitSide=Off,pendingDwell=-1;
+    MIDeskRoute pendingRoute{};
     RECT screen{};
     Binding pending;
     HMONITOR waitScreen=nullptr;
@@ -44,20 +50,22 @@ void timer(){
     else if(ctl.receiver)KillTimer(ctl.receiver,tick);
 }
 
-struct Operation { HWND receiver; Options options; bool probe; MIHandoffResult result; } work;
+struct Operation { HWND receiver; MIDeskRoute route; bool probe; MIHandoffResult result; } work;
 unsigned __stdcall dispatch(void *context){
     auto &op=*static_cast<Operation*>(context);
     try {
-        op.result=mi_handoff_run(op.options.local,op.options.keyboardLocal,op.options.mouse,
-                                op.probe?MI_HANDOFF_PROBE:MI_HANDOFF_SEND);
+        const auto &r=op.route;
+        op.result=mi_handoff_route(r.ml,r.kl,r.mt,r.kt,r.mouse,r.keyboard,
+                                   op.probe?MI_HANDOFF_PROBE:MI_HANDOFF_SEND);
     } catch(...) {}
     PostMessageW(op.receiver,completed,0,0);
     return 0;
 }
-void run(bool probe) {
+void run(bool probe,MIDeskRoute route) {
     if(!ctl.receiver || ctl.recording || ctl.worker || (!probe && !ctl.options.enabled))return;
     ctl.gate={};ctl.chord={};ctl.releaseBy=0;timer();
-    work={ctl.receiver,ctl.options,probe,{MI_HANDOFF_FAILED,0,0}};
+    if(route.slot<0) { status(L"没有可用的目标设备，请检查设备与屏幕");return; }
+    work={ctl.receiver,route,probe,{MI_HANDOFF_FAILED,0,0}};
     ctl.worker=reinterpret_cast<HANDLE>(_beginthreadex(nullptr,0,dispatch,&work,0,nullptr));
     if(!ctl.worker){status(L"无法启动设备检测");return;}
     status(probe?L"正在检测键鼠…":L"正在检查通道…");
@@ -70,7 +78,7 @@ void finish() {
     const int code=result.code;
     CloseHandle(ctl.worker);ctl.worker=nullptr;
     ctl.cooldown=GetTickCount64()+850;
-    const auto &o=work.options;
+    const auto &o=work.route;
     WCHAR channels[64]={};
     const WCHAR *message=L"键鼠暂不可用";
     switch(code) {
@@ -78,10 +86,10 @@ void finish() {
             if(work.probe)
                 std::swprintf(channels,64,L"鼠标 %d · 键盘 %d 已就绪",result.mouse_host,result.keyboard_host);
             else
-                std::swprintf(channels,64,L"已发送 · 鼠标 %d · 键盘 %d",3-result.mouse_host,3-result.keyboard_host);
+                std::swprintf(channels,64,L"已发送 · 鼠标 %d · 键盘 %d",o.mt,o.kt);
             message=channels;break;
         case MI_HANDOFF_NO_MOUSE:message=o.mouse==MI_VERTICAL?L"未找到 MX Vertical":L"未找到 MX Master 3";break;
-        case MI_HANDOFF_NO_KEYBOARD:message=L"未找到 K380";break;
+        case MI_HANDOFF_NO_KEYBOARD:message=o.keyboard==MI_MX_KEYS?L"未找到 MX Keys":L"未找到 K380";break;
         case MI_HANDOFF_NONE:message=L"请唤醒所选键鼠后重试";break;
         case MI_HANDOFF_WRONG_HOST:
             std::swprintf(channels,64,L"实测 鼠标 %d · 键盘 %d，请核对",result.mouse_host,result.keyboard_host);
@@ -89,7 +97,7 @@ void finish() {
         case MI_HANDOFF_DUPLICATE:message=L"请断开多余的同型号设备";break;
         case MI_HANDOFF_FAILED:message=L"键鼠切换指令发送失败";break;
         case MI_HANDOFF_PARTIAL:
-            std::swprintf(channels,64,L"请手动切回鼠标 %d、键盘 %d",o.local,o.keyboardLocal);
+            std::swprintf(channels,64,L"请手动切回鼠标 %d、键盘 %d",o.ml,o.kl);
             message=channels;break;
         case MI_HANDOFF_PERMISSION:message=L"设备被占用或无法访问";break;
         case MI_HANDOFF_UNSUPPORTED:message=L"设备不支持目标通道";break;
@@ -102,9 +110,10 @@ bool available(ULONGLONG now) {
     return ctl.options.enabled && !ctl.recording && !ctl.worker && now>=ctl.cooldown &&
            IsWindowEnabled(ctl.target);
 }
-void latch(ULONGLONG now,Binding key,HMONITOR monitor=nullptr) {
+void latch(ULONGLONG now,Binding key,MIDeskRoute route,HMONITOR monitor=nullptr,int side=Off) {
     if(key.mouse() && !monitor && !GetCursorPos(&ctl.pressAt))return;
     ctl.gate={};ctl.chord={};ctl.pending=key;ctl.waitScreen=monitor;
+    ctl.pendingRoute=route;ctl.waitSide=side;
     ctl.releaseBy=now+1500;
     timer();
 }
@@ -115,11 +124,11 @@ void directPress(UINT key) {
        otherButton(key) || key!=o.directKey.key)return;
     if(o.directKey.mouse() && (!ctl.rawMouse || modifiers()!=o.directKey.mods))return;
     if(!o.directKey.mouse() && !ctl.registered)return;
-    latch(now,o.directKey);
+    latch(now,o.directKey,mi_desk_route(0,0,0));
 }
 
-bool eligible(HMONITOR at,const RECT &r,int side) {
-    EdgeCheck check{r,side};
+bool eligible(HMONITOR at,const RECT &r,int side,POINT point) {
+    EdgeCheck check{r,side,false,!!mi_desk_layout(),point};
     return Hub_AllowsHandoff(at) &&
            EnumDisplayMonitors(nullptr,nullptr,otherScreen,reinterpret_cast<LPARAM>(&check)) &&
            !check.neighbor;
@@ -127,12 +136,15 @@ bool eligible(HMONITOR at,const RECT &r,int side) {
 void edges(HMONITOR at,RECT r,POINT p,ULONGLONG now) {
     const auto &o=ctl.options;
     if(!EqualRect(&r,&ctl.screen)){ctl.gate={};ctl.chord={};ctl.screen=r;}
+    bool mapped=mi_desk_layout()!=0;
     auto hit=[&](Gate &gate,int side,bool chord) {
-        if(!side)return false;
         auto d=EdgePosition::at(side,r,p);
         bool blocked=false;
+        MIDeskRoute route={};
+        route.slot=-1;
         if(d.distance==0 && gate.armed) {
-            blocked=mainButton() || !eligible(at,r,side);
+            route=mi_desk_route(side,p.x,p.y);
+            blocked=route.slot<0 || mainButton() || !eligible(at,r,side,p);
             if(chord) {
                 // Pressing Ctrl to copy after parking at an edge must not
                 // turn an idle pointer into a handoff.
@@ -145,21 +157,38 @@ void edges(HMONITOR at,RECT r,POINT p,ULONGLONG now) {
                          (o.direct && down(o.directKey.key));
             }
         }
-        return gate.sample(at,d.distance,d.corner,blocked,now,chord?45:o.delay());
+        if(!gate.sample(at,d.distance,d.corner,blocked,now,chord?45:o.delay(),route.slot))return false;
+        if(chord)latch(now,o.chordKey,route,at,side);
+        else run(false,route);
+        return true;
     };
-    if(hit(ctl.chord,o.chordEdge,true))latch(now,o.chordKey,at);
-    else if(hit(ctl.gate,o.edge,false))run(false);
+    for(int side=Left;side<=Bottom;side++){
+        if(o.chordEdge && (mapped || side==o.chordEdge) && hit(ctl.chord[side-1],side,true))return;
+        if(o.edge && (mapped || side==o.edge) && hit(ctl.gate[side-1],side,false))return;
+    }
 }
 bool stillPending(){
     auto &key=ctl.pending;
     if(mainButton() || otherButton(key.key) || (modifiers()&~key.mods))return false;
+    // A response can arrive between pressing a key and releasing it. Never
+    // send the previous channels if that route has since changed.
+    auto sameRoute=[](MIDeskRoute r){
+        const auto &a=ctl.pendingRoute;
+        return r.slot==a.slot && r.mouse==a.mouse && r.keyboard==a.keyboard &&
+               r.ml==a.ml && r.kl==a.kl && r.mt==a.mt && r.kt==a.kt;
+    };
     POINT p;
     if(ctl.waitScreen){
         if(!GetCursorPos(&p) || !PtInRect(&ctl.screen,p))return false;
-        auto d=EdgePosition::at(ctl.options.chordEdge,ctl.screen,p);
-        return d.distance<=1 && d.corner>=30 &&
-               eligible(ctl.waitScreen,ctl.screen,ctl.options.chordEdge);
+        auto d=EdgePosition::at(ctl.waitSide,ctl.screen,p);
+        if(d.distance>1 || d.corner<30 || !eligible(ctl.waitScreen,ctl.screen,ctl.waitSide,p))return false;
+        if(ctl.waitSide==Left)p.x=ctl.screen.left;
+        if(ctl.waitSide==Right)p.x=ctl.screen.right-1;
+        if(ctl.waitSide==Top)p.y=ctl.screen.top;
+        if(ctl.waitSide==Bottom)p.y=ctl.screen.bottom-1;
+        return sameRoute(mi_desk_route(ctl.waitSide,p.x,p.y));
     }
+    if(!sameRoute(mi_desk_route(0,0,0)))return false;
     if(!key.mouse() || key.tilt())return true;
     return GetCursorPos(&p) && abs(p.x-ctl.pressAt.x)<=10 && abs(p.y-ctl.pressAt.y)<=10;
 }
@@ -172,7 +201,7 @@ void sample() {
     }
     if(ctl.releaseBy){
         if(now>=ctl.releaseBy || !stillPending()){ctl.releaseBy=0;timer();return;}
-        if(!modifiers() && !otherButton() && !down(ctl.pending.key))run(false);
+        if(!modifiers() && !otherButton() && !down(ctl.pending.key))run(false,ctl.pendingRoute);
         return;
     }
     if(!ctl.options.edge && !ctl.options.chordEdge)return;
@@ -231,16 +260,18 @@ bool bind(const Options &o) {
     ctl.registered=!!RegisterHotKey(ctl.receiver,shortcut,o.directKey.mods|MOD_NOREPEAT,o.directKey.key);
     return ctl.registered;
 }
-void configure(HWND owner,const Options &next) {
+void configure(HWND owner,const Options &next,bool background=false) {
     if(!next.valid() || ctl.recording)return;
     if(ctl.worker){status(L"请待检测完成后再更改");return;}
     if(next.conflict()){
+        if(background){status(L"同步按键冲突，已保留本机设置");return;}
         bind(ctl.options);
         MessageBoxW(owner,L"触边按键和直接快捷键相同，请给其中一种换个按键。",L"键鼠切换",MB_OK|MB_ICONINFORMATION);
         return;
     }
     if(!bind(next)){
         bind(ctl.options);
+        if(background){status(L"同步快捷键已占用，已保留本机设置");return;}
         MessageBoxW(owner,next.directKey.mouse()?L"无法启用鼠标按键，已保留原设置。":
                     L"这个快捷键已被占用或被系统保留，请换一个组合。",L"键鼠切换",MB_OK|MB_ICONINFORMATION);
         return;
@@ -248,6 +279,7 @@ void configure(HWND owner,const Options &next) {
     ULONGLONG raw=next.packed();
     if(RegSetKeyValueW(HKEY_CURRENT_USER,prefs,value,REG_QWORD,&raw,sizeof(raw))!=ERROR_SUCCESS) {
         bind(ctl.options);
+        if(background){status(L"保存同步设置失败");return;}
         MessageBoxW(owner,L"无法保存键鼠设置。",L"键鼠切换",MB_OK|MB_ICONINFORMATION);
         return;
     }
@@ -288,16 +320,24 @@ void HandoffResetGesture() {
     timer();
 }
 int HandoffEnabled(){return ctl.options.enabled;}
-int HandoffLocal(){return ctl.options.local;}
-int HandoffKeyboardLocal(){return ctl.options.keyboardLocal;}
+int HandoffLocal(){
+    int n=mi_desk_channel(mi_desk_self(),MI_DESK_MOUSE);
+    return n?n:ctl.options.local;
+}
+int HandoffKeyboardLocal(){
+    int n=mi_desk_channel(mi_desk_self(),MI_DESK_KEYBOARD);
+    return n?n:ctl.options.keyboardLocal;
+}
 int HandoffEdge(){return ctl.options.edge;}
-int HandoffMouse(){return ctl.options.mouse;}
+int HandoffMouse(){
+    int n=mi_desk_model(MI_DESK_MOUSE);
+    return n?n:ctl.options.mouse;
+}
 const WCHAR *HandoffStatus(){return *ctl.status?ctl.status:idle;}
-void HandoffProbe(){run(true);}
-void HandoffConfigure(HWND owner,int enabled,int local,int edge,int mouse,int keyboardLocal) {
+void HandoffProbe(){run(true,mi_desk_route(0,0,0));}
+void HandoffConfigure(HWND owner,int enabled,int edge) {
     Options next=ctl.options;
-    next.enabled=enabled;next.local=local;next.edge=edge;
-    next.mouse=mouse;next.keyboardLocal=keyboardLocal;
+    next.enabled=enabled;next.edge=edge;
     configure(owner,next);
 }
 int HandoffDwell(){return ctl.options.dwell;}
@@ -327,3 +367,53 @@ void HandoffRecord(HWND owner,int direct) {
     else if(!bind(ctl.options)){ctl.options.direct=0;status(L"快捷键不可用，请重新设置");}
     timer();
 }
+
+void HandoffDeskRefresh() {
+    ctl.revision=mi_desk_revision();
+    HandoffResetGesture();
+    if(ctl.target)PostMessageW(ctl.target,ctl.statusMessage,0,0);
+}
+void HandoffDeskDwell(int index){
+    if(index<0 || index>3)return;
+    ctl.pendingDwell=-1;
+    if(index==ctl.options.dwell)return;
+    if(ctl.worker || ctl.recording){ctl.pendingDwell=index;return;}
+    Options next=ctl.options;
+    next.dwell=index;
+    configure(ctl.target,next,true);
+}
+void HandoffDeskTick(){
+    if(!ctl.receiver || ctl.recording || ctl.worker)return;
+    if(ctl.pendingDwell>=0)HandoffDeskDwell(ctl.pendingDwell);
+    if(ctl.revision!=mi_desk_revision())HandoffDeskRefresh();
+    const auto &o=ctl.options;
+    MIDeskTriggers state{o.edge,o.chordEdge,o.direct,usage(o.chordKey.key),sharedMods(o.chordKey.mods),
+                         usage(o.directKey.key),sharedMods(o.directKey.mods)};
+    if(!mi_desk_triggers(&state))return;
+    // Never enable the local handoff master switch via remote preferences.
+    Options next=o;
+    next.edge=state.edge;
+    next.chordEdge=state.chordEdge;
+    next.direct=state.direct;
+    bool chord=sharedBinding(state.chordKey,state.chordMods,false,next.chordKey);
+    bool direct=sharedBinding(state.directKey,state.directMods,true,next.directKey);
+    if(!chord)next.chordEdge=o.chordEdge;
+    if(!direct)next.direct=o.direct;
+    if(next.valid() && next.packed()!=o.packed())configure(ctl.target,next,true);
+}
+
+void HandoffDeskOpen(HWND owner,int kind){
+    if(ctl.recording || ctl.worker){status(L"请等待设备检测完成");return;}
+    ctl.recording=true;
+    HandoffResetGesture();
+    if(kind==0){
+        const WCHAR *items[]={L"创建配置 · 以本机设置开始",L"加入并同步 · 先载入对端设置",L"仅本机"};
+        int selected=PickBox(owner,L"设置来源 · 加入后可双向编辑",items,3,mi_desk_role()-1);
+        if(selected>=0 && selected<3 && !mi_desk_set_role(selected+1))
+            status(L"无法保存同步方式");
+    }else SettingsDesk(owner,kind);
+    ctl.cooldown=GetTickCount64()+350;
+    ctl.recording=false;
+    HandoffDeskRefresh();
+}
+void HandoffDeskPrompt(HWND owner){HandoffDeskOpen(owner,0);}

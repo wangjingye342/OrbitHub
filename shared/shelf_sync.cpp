@@ -1,5 +1,5 @@
-// Shared shelf, protocol 1. Independent of display discovery and clipboard.
-// Only the authenticated inventory and file contents cross the TCP channel.
+// Two independent protocols: shared shelf and desktop settings. They reuse
+// socket and authenticated channel code but have distinct keys and messages.
 // UDP announces presence and an opaque generation, never names or paths.
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -38,6 +38,7 @@ using Key = std::array<uint8_t,32>;
 using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
 constexpr size_t MAX_BLOCK=65536;
+constexpr size_t MAX_PROFILE=8192;
 constexpr uint64_t TTL=7*86400;
 constexpr size_t MAX_CATALOG=maxActive*(16+1+8+8+2+240)+256*25+2;
 struct Failure {};
@@ -249,7 +250,7 @@ bool waitReady(Handle s,bool writing,int millis) {
 #endif
     return select(nfds,writing?nullptr:&f,writing?&f:nullptr,nullptr,&tv)>0;
 }
-enum Type : uint8_t { Proof=1, Index, Request, Chunk, EndFile, Done, Ack };
+enum Type : uint8_t { Proof=1, Index, Request, Chunk, EndFile, Done, Ack, Snapshot };
 struct Channel {
     Handle sock;
     Events& events;
@@ -313,6 +314,15 @@ struct Channel {
         check(crypto_aead_read(&rx,b.data(),header+5,header,5,b.data(),n)==0);
         b.resize(n);
         return b;
+    }
+    void exchangeProfile(bool client,const std::string& local,const Profile& profile) {
+        check(local.size()<=MAX_PROFILE);
+        auto give=[&]{send(Snapshot,(const uint8_t*)local.data(),local.size());};
+        if(client)give();
+        auto remote=get(Snapshot,MAX_PROFILE);
+        if(!client)give();
+        check(events.current());
+        if(!remote.empty())profile.receive(std::string(remote.begin(),remote.end()));
     }
     struct Progress {
         Events& events;
@@ -424,7 +434,10 @@ std::string derive(const std::string& secret,const char* purpose) {
 }
 
 struct Sync::Impl {
-    Store& store;
+    Store* store; // Null for a desktop profile. No file store is opened.
+    Profile profile;
+    std::string local;
+    bool oversized=false;
     Events events;
     Network net;
     Socket udp,tcp;
@@ -438,15 +451,21 @@ struct Sync::Impl {
         sockaddr_in endpoint{};
         Tag revision{};
         Clock::time_point seen{},retry{},answered{};
+        Clock::time_point earliest{};
         unsigned failures=0;
     };
     std::map<std::string,Peer> peers;
     std::string lastPeer;
 
-    Impl(const std::string& shared,Store& s,Events cb,Network n)
-        :store(s),events(std::move(cb)),net(std::move(n)),
-         beaconKey(subkey(shared,"MonitorInput/shelf/beacon/v1")),
-         channelKey(subkey(shared,"MonitorInput/shelf/transfer/v1")) {
+    Impl(const std::string& shared,Store* s,Profile p,Events cb,Network n)
+        :store(s),profile(std::move(p)),events(std::move(cb)),net(std::move(n)),
+         beaconKey(subkey(shared,s?"MonitorInput/shelf/beacon/v1":"OrbitHub/desk/beacon/v1")),
+         channelKey(subkey(shared,s?"MonitorInput/shelf/transfer/v1":"OrbitHub/desk/transfer/v1")) {
+        if(!store) {
+            check(events.current && profile.provide && profile.receive && net.port);
+            if(!events.status)events.status=[](const std::string&){};
+            randomBytes(revision.data(),revision.size());
+        }
 #ifdef _WIN32
         static bool started=[] { WSADATA d{}; return WSAStartup(MAKEWORD(2,2),&d)==0; }();
         check(started);
@@ -457,6 +476,7 @@ struct Sync::Impl {
         crypto_wipe(channelKey.data(),channelKey.size());
     }
     void refresh(const std::vector<Item>& items) {
+        if(!store)return;
         auto normalized=items;
         // Two offline endpoints can independently remove the same item.
         // Their tombstone timestamps need not agree for convergence.
@@ -465,8 +485,25 @@ struct Sync::Impl {
         auto tag=mac(beaconKey,b.data(),b.size());
         if(tag!=revision) {revision=tag;announce={};}
     }
+    void refreshProfile() {
+        auto next=profile.provide();
+        if(next.size()>MAX_PROFILE) {
+            if(!oversized)events.status("设置快照超过 8192 字节，已暂停发送");
+            oversized=true;
+            next.clear(); // Never truncate or keep advertising a stale snapshot.
+        } else oversized=false;
+        if(local==next)return;
+        local.swap(next);
+        // Desktop snapshots generally differ between participants. Advertise
+        // only a fresh opaque token on change, not a hash of local settings.
+        randomBytes(revision.data(),revision.size());
+        announce={};
+        for(auto& e:peers)if(!e.second.failures)e.second.retry={};
+    }
+    const char* magic() const {return store?"MSH\1":"ODP\1";}
     Bytes hello() {
-        Bytes b{'M','S','H',1};
+        Bytes b;
+        append(b,magic(),4);
         appendID(b,node);
         append(b,revision.data(),revision.size());
         integer(b,uint64_t(time(nullptr)),8);
@@ -499,7 +536,7 @@ struct Sync::Impl {
             uint8_t b[80];
             int n=recvfrom(udp.h,(char*)b,sizeof b,0,(sockaddr*)&from,&len);
             if(n<0)break;
-            if(n!=60 || memcmp(b,"MSH\1",4)) continue;
+            if(n!=60 || memcmp(b,magic(),4)) continue;
 #ifdef MI_SHELF_TEST
             if(from.sin_addr.s_addr!=htonl(INADDR_LOOPBACK))continue;
 #else
@@ -535,15 +572,23 @@ struct Sync::Impl {
         try {
             Channel ch(h,events);
             ch.start(client,channelKey,node,id,helloBytes);
-            ch.exchange(client,store);
+            if(store)ch.exchange(client,*store);
+            else ch.exchangeProfile(client,local,profile);
             peer.failures=0;
-            peer.retry=Clock::now()+1500ms;
             peer.seen=Clock::now();
-            events.status("暂存区已同步");
-            announce={};
+            if(store) {
+                peer.retry=peer.seen+1500ms;
+                events.status("暂存区已同步");
+                announce={};
+            } else {
+                // One heartbeat per pair even when neither side changed.
+                // Keep rapid edits from opening a connection every tick.
+                peer.retry=peer.seen+4s;
+                peer.earliest=peer.seen+150ms;
+            }
         } catch(...) {
             peer.retry=Clock::now()+std::chrono::seconds(1<<std::min(5u,peer.failures++));
-            events.status("同步中断，将自动重试");
+            events.status(store?"同步中断，将自动重试":"设置同步中断，将自动重试");
         }
     }
     bool acceptOne() {
@@ -588,6 +633,10 @@ struct Sync::Impl {
         talk(s.h,true,id,peer);
     }
     void tick(const std::string& hint) {
+        if(!store) {
+            if(!events.current())return;
+            refreshProfile();
+        }
         auto now=Clock::now();
         if(!bound) {
             if(now<rebind)return;
@@ -611,7 +660,9 @@ struct Sync::Impl {
         auto it=peers.upper_bound(lastPeer);
         for(size_t n=peers.size();n;--n) {
             if(it==peers.end())it=peers.begin();
-            if(node<it->first && it->second.revision!=revision && it->second.retry<=now) {
+            auto& peer=it->second;
+            bool due=store ? peer.revision!=revision : peer.earliest<=now;
+            if(node<it->first && due && peer.retry<=now) {
                 lastPeer=it->first;
                 contact(it->first,it->second);
                 break;
@@ -622,7 +673,9 @@ struct Sync::Impl {
 };
 
 Sync::Sync(const std::string& key,Store& store,Events events,Network net)
-    :impl(new Impl(key,store,std::move(events),std::move(net))) {}
+    :impl(new Impl(key,&store,{},std::move(events),std::move(net))) {}
+Sync::Sync(const std::string& key,Profile profile,Events events,Network net)
+    :impl(new Impl(key,nullptr,std::move(profile),std::move(events),std::move(net))) {}
 Sync::~Sync()=default;
 void Sync::tick(const std::string& hint) {impl->tick(hint);}
 void Sync::refresh(const std::vector<Item>& items){impl->refresh(items);}

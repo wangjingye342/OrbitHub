@@ -24,6 +24,7 @@ gcc -O2 -c update.c    -o update.o
 
 echo "==> 编译 C++ 源码"
 g++ -std=c++17 -O2 -c ../shared/shelf.cpp -o shelf.o
+g++ -std=c++17 -O2 -c ../shared/desk.cpp -o desk.o
 g++ -std=c++17 -O2 -c ../shared/shelf_sync.cpp -o shelf_sync.o
 g++ -std=c++17 -O2 -c ../shared/shelf_store.cpp -o shelf_store.o
 g++ -std=c++17 -O2 -c hub.cpp -o hub.o
@@ -34,8 +35,8 @@ g++ -O2 -c settings.cpp -o settings.o
 
 echo "==> 链接"
 g++ -static -O2 -s -mwindows -o MonitorInput.exe \
-    monocypher.o pair.o wire.o clipboard.o shelf.o shelf_sync.o shelf_store.o handoff_protocol.o handoff_hid.o handoff.o hub.o imageclip.o cliphud.o tray.o popup.o settings.o renamebox.o hdr.o display.o link.o update.o app.res \
+    monocypher.o pair.o wire.o clipboard.o shelf.o desk.o shelf_sync.o shelf_store.o handoff_protocol.o handoff_hid.o handoff.o hub.o imageclip.o cliphud.o tray.o popup.o settings.o renamebox.o hdr.o display.o link.o update.o app.res \
     -luser32 -lshell32 -lgdi32 -ladvapi32 -lgdiplus -lws2_32 -liphlpapi -luxtheme -lwinhttp -lbcrypt -lwindowscodecs -lole32 -luuid -lcomdlg32 -lhid -lsetupapi -lcfgmgr32
 
-rm -f monocypher.o pair.o wire.o clipboard.o shelf.o shelf_sync.o shelf_store.o handoff_protocol.o handoff_hid.o handoff.o hub.o imageclip.o cliphud.o tray.o popup.o settings.o renamebox.o hdr.o display.o link.o update.o app.res
+rm -f monocypher.o pair.o wire.o clipboard.o shelf.o desk.o shelf_sync.o shelf_store.o handoff_protocol.o handoff_hid.o handoff.o hub.o imageclip.o cliphud.o tray.o popup.o settings.o renamebox.o hdr.o display.o link.o update.o app.res
 echo "==> 完成: MonitorInput.exe"

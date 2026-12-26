@@ -81,6 +81,44 @@ struct Binding {
 inline Binding defaultKey(bool direct) {
     return direct?Binding{'K',MOD_CONTROL|MOD_ALT}:Binding{0,MOD_CONTROL};
 }
+
+// Use physical USB keyboard usages on the wire, never platform VKs or
+// localized key names. Leave nonportable media keys and wheel tilt local.
+inline int usage(UINT key) {
+    if(key>='A' && key<='Z')return 4+key-'A';
+    if(key>='1' && key<='9')return 30+key-'1';
+    if(key>=VK_F1 && key<=VK_F12)return 58+key-VK_F1;
+    if(key>=VK_F13 && key<=VK_F24)return 104+key-VK_F13;
+    if(key>=VK_NUMPAD1 && key<=VK_NUMPAD9)return 89+key-VK_NUMPAD1;
+    if(key>=VK_MBUTTON && key<=VK_XBUTTON2)return 0x1002+key-VK_MBUTTON;
+    switch(key){
+        case 0:return 0;case '0':return 39;case VK_RETURN:return 40;
+        case VK_BACK:return 42;case VK_TAB:return 43;case VK_SPACE:return 44;
+        case VK_OEM_MINUS:return 45;case VK_OEM_PLUS:return 46;
+        case VK_OEM_4:return 47;case VK_OEM_6:return 48;case VK_OEM_5:return 49;
+        case VK_OEM_1:return 51;case VK_OEM_7:return 52;case VK_OEM_3:return 53;
+        case VK_OEM_COMMA:return 54;case VK_OEM_PERIOD:return 55;case VK_OEM_2:return 56;
+        case VK_INSERT:return 73;case VK_HOME:return 74;case VK_PRIOR:return 75;
+        case VK_DELETE:return 76;case VK_END:return 77;case VK_NEXT:return 78;
+        case VK_RIGHT:return 79;case VK_LEFT:return 80;case VK_DOWN:return 81;case VK_UP:return 82;
+        case VK_DIVIDE:return 84;case VK_MULTIPLY:return 85;case VK_SUBTRACT:return 86;
+        case VK_ADD:return 87;case VK_NUMPAD0:return 98;case VK_DECIMAL:return 99;
+        default:return -1;
+    }
+}
+inline int sharedMods(UINT mods){
+    return (mods&MOD_CONTROL?1:0)|(mods&MOD_ALT?2:0)|(mods&MOD_SHIFT?4:0)|(mods&MOD_WIN?8:0);
+}
+inline bool sharedBinding(int code,int mods,bool direct,Binding& result) {
+    if(code<0 || mods<0 || mods>15)return false;
+    UINT key=0;
+    while(key<255 && usage(key)!=code)++key;
+    Binding value{key,UINT((mods&1?MOD_CONTROL:0)|(mods&2?MOD_ALT:0)|
+                          (mods&4?MOD_SHIFT:0)|(mods&8?MOD_WIN:0))};
+    if(key>=255 || !value.valid(direct))return false;
+    result=value;
+    return true;
+}
 // The picker only processes events sent to its own focused window.
 bool recordBinding(HWND owner,bool direct,Binding &binding);
 }

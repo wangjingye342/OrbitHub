@@ -15,6 +15,8 @@
 #include <string>
 #include <vector>
 #include "hub.h"
+#include "handoff.h"
+#include "../shared/desk.h"
 #include "motion_clock.h"
 #include "glass.h"
 #include "clipitems.h"
@@ -471,6 +473,13 @@ void configureShelf() {
         ui.pressedId.clear();
     }
     mi_shelf_configure(s.root.c_str(),key.c_str(),s.mode==Paired && !key.empty()?s.ip.c_str():"");
+    // Using a paired profile never changes the shelf's file-sharing scope.
+    const char *trust=s.mode==Group?s.group.c_str():s.canPair()?s.pair.c_str():"";
+    WCHAR name[MAX_COMPUTERNAME_LENGTH+1]={};
+    DWORD n=DWORD(std::size(name));
+    GetComputerNameW(name,&n);
+    mi_desk_configure(s.root.c_str(),trust,s.mode==Group?"":s.ip.c_str(),
+                      clipitems::utf8(name).c_str(),HandoffMouse(),HandoffLocal(),HandoffKeyboardLocal());
 }
 void refreshFiles() {
     uint64_t stamp=mi_shelf_revision();
@@ -1728,7 +1737,61 @@ void present(HMONITOR monitor,bool hoverMode) {
     ShowWindow(ui.hwnd,SW_SHOWNOACTIVATE);
     if(!hoverMode) {SetForegroundWindow(ui.hwnd);SetFocus(ui.hwnd);}
 }
+// Keep presentation settings independent of OS display topology and grants.
+void deskTick(bool screensChanged=false){
+    static Clock pollAt=0,scanAt=0;
+    static bool inPrompt=false;
+    auto now=GetTickCount64();
+    if(screensChanged)scanAt=0;
+    if(inPrompt || ui.share.root.empty() || ui.busy || ui.dragging || ui.dropping ||
+       ui.down!=Nothing || now<pollAt || !IsWindowEnabled(ui.owner))return;
+    pollAt=now+140;
+    if(now>=scanAt){
+        scanAt=now+5000;
+        vector<MIDeskRect> screens;
+        EnumDisplayMonitors(nullptr,nullptr,[](HMONITOR,HDC,LPRECT r,LPARAM ptr)->BOOL{
+            auto& list=*reinterpret_cast<vector<MIDeskRect>*>(ptr);
+            list.push_back({int(r->left),int(r->top),int(r->right-r->left),int(r->bottom-r->top)});
+            return TRUE;
+        },reinterpret_cast<LPARAM>(&screens));
+        mi_desk_screens(screens.data(),int(screens.size()));
+    }
+    constexpr int toCommon[]={0,4,2,1,3};
+    constexpr unsigned fromCommon[]={0,3,2,4,1};
+    MIDeskPrefs p{ui.prefs.order,ui.prefs.shelfUnits,trigger.sizeIndex(),
+                  toCommon[ui.shortcut],HandoffDwell()};
+    bool changed=mi_desk_prefs(&p)!=0;
+    if(changed){
+        if(p.order!=ui.prefs.order || p.units!=ui.prefs.shelfUnits){
+            if(ui.prefs.persist(LayoutPrefs{p.order,p.units})){
+                ui.selected.clear();
+                if(ui.visible)dismiss(true);
+            }
+        }
+        if(p.size!=trigger.sizeIndex() && trigger.applySize(p.size))ui.recheckTrigger=true;
+        if(p.shortcut>=0 && p.shortcut<int(std::size(fromCommon))){
+            unsigned next=fromCommon[p.shortcut],previous=ui.shortcut;
+            if(next!=previous){
+                changeShortcut(next);
+                if((shortcuts[next].key&&!ui.registered) || !save(L"HubShortcut",next))changeShortcut(previous);
+            }
+        }
+        HandoffDeskDwell(p.dwell);
+    }
+    int hover=mi_desk_hover(ui.edge==Off?1:ui.edge==Top?0:int(ui.edge)+2);
+    Edge next=hover==1?Off:hover>=3&&hover<=7?Edge(hover-2):Top;
+    if(next!=ui.edge && save(L"HubEdge",next)){
+        ui.edge=next;ui.lockout=true;ui.entered=0;ui.recheckTrigger=true;
+    }
+    HandoffDeskTick();
+    if(!ui.visible && !PopupIsOpen() && mi_desk_prompt()){
+        inPrompt=true;
+        HandoffDeskPrompt(ui.owner);
+        inPrompt=false;
+    }
+}
 void poll() {
+    deskTick();
     if(ui.busy || ui.dragging || ui.dropping || ui.down!=Nothing || (!ui.visible && ui.edge==Off))return;
     Clock now=GetTickCount64();
     POINT p;if(!GetCursorPos(&p))return;
@@ -1795,6 +1858,7 @@ LRESULT CALLBACK panelProc(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
     case WM_DEVICECHANGE:
     case WM_DISPLAYCHANGE:
         trigger.invalidate();ui.entered=0;ui.recheckTrigger=true;
+        if(msg==WM_DISPLAYCHANGE && ui.hwnd)deskTick(true);
         if(msg==WM_DISPLAYCHANGE && ui.visible && !ui.busy)dismiss(true);
         break;
     case WM_NCHITTEST:
@@ -1961,6 +2025,7 @@ extern "C" void Hub_Shutdown(void) {
     if(ui.dropTarget)RevokeDragDrop(ui.hwnd);
     if(ui.ole)OleUninitialize();
     DestroyWindow(ui.hwnd);ui.hwnd=nullptr;
+    mi_desk_stop();
     mi_shelf_stop();
 
     HubIcons::shutdown();

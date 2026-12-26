@@ -15,6 +15,13 @@ struct Events {
     std::function<void()> changed;
     std::function<void(const std::string&)> status;
 };
+// A separate, file-free protocol on a dedicated port. Both callbacks run on
+// the worker during tick(). Return a stable binary snapshot (1–8192 bytes)
+// or an empty string for receive-only mode. A heartbeat repeats snapshots.
+struct Profile {
+    std::function<std::string()> provide;
+    std::function<void(const std::string&)> receive;
+};
 struct Network {
     uint16_t port = 47824;
 #ifdef MI_SHELF_TEST
@@ -27,6 +34,7 @@ class Sync {
     std::unique_ptr<Impl> impl;
 public:
     Sync(const std::string& key, Store& store, Events events, Network net = {});
+    Sync(const std::string& key, Profile profile, Events events, Network net);
     ~Sync();
     void tick(const std::string& hint);
     void refresh(const std::vector<Item>& items);

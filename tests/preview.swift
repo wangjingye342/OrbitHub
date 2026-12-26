@@ -168,6 +168,24 @@ settings.show(openLink:true)
 content.layoutSubtreeIfNeeded()
 window.displayIfNeeded()
 precondition(!ClipboardSync.enabled && !ClipboardSync.canEnable && ClipboardSync.limitMB == 30)
+do {
+    let suite = "OrbitHub.PreviewConsent." + UUID().uuidString
+    let defaults = UserDefaults(suiteName:suite)!
+    defer { defaults.removePersistentDomain(forName:suite) }
+    let consent = ClipboardPreferences(defaults:defaults)
+    let peer = "preview"
+    let image = ClipboardKind.image.rawValue, text = ClipboardKind.text.rawValue
+    let all = image | text | ClipboardKind.files.rawValue
+    consent.setEnabled(true,binding:peer,online:true,for:.image)
+    consent.setEnabled(true,binding:peer,online:true,for:.text)
+    precondition(ClipboardSync.allowed(consent.mask(peer),shared:image) == image)
+    precondition(ClipboardSync.allowed(consent.mask(peer),shared:0) == 0)
+    precondition(ClipboardSync.allowed(consent.mask(peer),shared:all) == (image | text))
+    consent.setEnabled(false,binding:peer,online:false,for:.text)
+    precondition(ClipboardSync.allowed(consent.mask(peer),shared:all) == image)
+    precondition(ClipboardSync.allowed(consent.mask("other"),shared:all) == 0)
+    precondition(ClipboardSync.paused.isEmpty)
+}
 func visibleLabels(_ view: NSView) -> [String] {
     if let field = view as? NSTextField { return [field.stringValue] }
     return view.subviews.flatMap(visibleLabels)
@@ -187,6 +205,38 @@ precondition(["呼出方式","全局快捷键","悬停展开","模块布局","�
     .allSatisfy(hubLabels.contains))
 content.cacheDisplay(in:content.bounds,to:bitmap)
 try bitmap.representation(using:.png,properties:[:])!.write(to:URL(fileURLWithPath:"mac-hub-settings.png"))
+do {
+    precondition(["设备与屏幕","按屏幕排列切换","联动键盘","联动鼠标","鼠标通道","键盘通道","兼容互换键位"]
+        .allSatisfy(hubLabels.contains))
+    func findDesk(_ view:NSView) -> DeskMapView? {
+        if let map = view as? DeskMapView { return map }
+        for child in view.subviews {
+            if let map = findDesk(child) { return map }
+        }
+        return nil
+    }
+    let map = findDesk(content)!
+    precondition(map.computers.count == 3 && map.computers[0].screens.count == 2)
+    func box(_ i:Int,_ j:Int) -> NSRect {
+        let device = map.computers[i]
+        let r = map.frame(for:device,screen:device.screens[j])
+        precondition(map.bounds.contains(r))
+        return r
+    }
+    precondition(abs(box(0,1).maxX-box(1,0).minX) < 0.01)
+    precondition(abs(box(1,0).maxY-box(2,0).minY) < 0.01)
+    let scroll = map.enclosingScrollView!
+    let target = map.convert(map.bounds,to:scroll.documentView)
+    scroll.contentView.scroll(to:NSPoint(x:0,y:target.midY-scroll.contentView.bounds.height/2))
+    scroll.reflectScrolledClipView(scroll.contentView)
+    window.displayIfNeeded()
+    content.cacheDisplay(in:content.bounds,to:bitmap)
+    try bitmap.representation(using:.png,properties:[:])!.write(to:URL(fileURLWithPath:"mac-desk-layout.png"))
+    let oldOffset = scroll.contentView.bounds.origin.y
+    settings.refreshDesk()
+    let updated = findDesk(content)!.enclosingScrollView!
+    precondition(abs(oldOffset-updated.contentView.bounds.origin.y) < 1)
+}
 settings.show(openLink: true)
 content.layoutSubtreeIfNeeded()
 window.displayIfNeeded()

@@ -613,8 +613,24 @@ enum ClipboardSync {
         return String(cString: value)
     }
 
-    static var enabled: Bool { preferences.mask(binding) != 0 }
-    static func isEnabled(_ kind: ClipboardKind) -> Bool { preferences.authorized(binding, for: kind) }
+    // A synced pause can only narrow the current peer's local consent.
+    // Recheck on every transfer callback, not just when starting the timer.
+    static func allowed(_ authorized:Int32, shared:Int32) -> Int32 { authorized & shared }
+    private static func effective(_ peer:String) -> Int32 {
+        let authorized = preferences.mask(peer)
+        return allowed(authorized,shared:mi_desk_clip(authorized))
+    }
+    static var enabled: Bool { effective(binding) != 0 }
+    static func isEnabled(_ kind: ClipboardKind) -> Bool { effective(binding) & kind.rawValue != 0 }
+    static var paused: [ClipboardKind] {
+        let peer = binding, active = effective(peer)
+        return ClipboardKind.allCases.filter { active & $0.rawValue == 0 && preferences.authorized(peer,for:$0) }
+    }
+    static func revokePaused() {
+        let peer = binding
+        for kind in paused { preferences.setEnabled(false,binding:peer,online:false,for:kind) }
+        tick()
+    }
     static var canEnable: Bool { Link.online && !Link.peerIp.isEmpty && !binding.isEmpty }
     static var limitMB: Int {
         get { preferences.limitMB }
@@ -622,12 +638,18 @@ enum ClipboardSync {
     }
 
     static func enable(_ on: Bool, for kind: ClipboardKind) {
-        preferences.setEnabled(on, binding: binding, online: canEnable, for: kind)
+        let peer = binding
+        guard !on || canEnable else { return }
+        preferences.setEnabled(on,binding:peer,online:canEnable,for:kind)
+        if !on || preferences.authorized(peer,for:kind) {
+            mi_desk_clip_toggle(kind.rawValue,on ? 1 : 0)
+        }
         tick()
     }
 
     static var status: String {
         if !Store.linkEnabled { return "请先启用局域网联动" }
+        if !enabled && !paused.isEmpty { return "已同步暂停" }
         if !enabled { return canEnable ? "已关闭" : "请先连接另一台电脑" }
         guard Link.online else { return "等待对端上线" }
         if clipboard?.readFailed == true { return "无法读取图片，请重新复制" }
@@ -677,7 +699,7 @@ enum ClipboardSync {
             nextCleanup = now + 15 * 60
             DispatchQueue.global(qos: .utility).async { ClipboardCache().cleanup() }
         }
-        let peer = binding, mask = preferences.mask(peer)
+        let peer = binding, mask = effective(peer)
         guard mask != 0, Link.online, !Link.peerIp.isEmpty else {
             stop()
             return
@@ -745,7 +767,7 @@ enum ClipboardSync {
     private static var activeBoard: ImageClipboard? {
         guard let session, Link.online, session.generation == Link.generation,
               session.ip == Link.peerIp, session.peer == binding,
-              preferences.mask(session.peer) == session.mask, session.limit == limitMB else { return nil }
+              effective(session.peer) == session.mask, session.limit == limitMB else { return nil }
         return clipboard
     }
 
@@ -1868,7 +1890,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             default: break
             }
         }
+        hub.profileChanged = { [weak self] in self?.settingsWC?.refreshDesk() }
         hub.start()
+        hub.syncDesk()
         startTicking()
     }
 
@@ -2130,6 +2154,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self.settingsWC?.updateShelfUI()
             let changed = AutoLink.tick(self.displays.map(\.key))
             self.hub.shelf.update()
+            self.hub.syncDesk(allowPrompt:true)
             guard changed else { return }
             self.updateSharedPort()
             self.settingsWC?.connectionChanged()

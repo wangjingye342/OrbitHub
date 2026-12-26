@@ -35,6 +35,8 @@ gcc -O2 -c update.c    -o update.o
 if errorlevel 1 goto fail
 g++ -std=c++17 -O2 -c ../shared/shelf.cpp -o shelf.o
 if errorlevel 1 goto fail
+g++ -std=c++17 -O2 -c ../shared/desk.cpp -o desk.o
+if errorlevel 1 goto fail
 g++ -std=c++17 -O2 -c ../shared/shelf_sync.cpp -o shelf_sync.o
 if errorlevel 1 goto fail
 g++ -std=c++17 -O2 -c ../shared/shelf_store.cpp -o shelf_store.o
@@ -52,11 +54,11 @@ if errorlevel 1 goto fail
 
 echo [3/3] 链接...
 g++ -static -O2 -s -mwindows -o MonitorInput.exe ^
-    monocypher.o pair.o wire.o clipboard.o shelf.o shelf_sync.o shelf_store.o handoff_protocol.o handoff_hid.o handoff.o hub.o imageclip.o cliphud.o tray.o popup.o settings.o renamebox.o hdr.o display.o link.o update.o app.res ^
+    monocypher.o pair.o wire.o clipboard.o shelf.o desk.o shelf_sync.o shelf_store.o handoff_protocol.o handoff_hid.o handoff.o hub.o imageclip.o cliphud.o tray.o popup.o settings.o renamebox.o hdr.o display.o link.o update.o app.res ^
     -luser32 -lshell32 -lgdi32 -ladvapi32 -lgdiplus -lws2_32 -liphlpapi -luxtheme -lwinhttp -lbcrypt -lwindowscodecs -lole32 -luuid -lcomdlg32 -lhid -lsetupapi -lcfgmgr32
 if errorlevel 1 goto fail
 
-del /q monocypher.o pair.o wire.o clipboard.o shelf.o shelf_sync.o shelf_store.o handoff_protocol.o handoff_hid.o handoff.o hub.o imageclip.o cliphud.o tray.o popup.o settings.o renamebox.o hdr.o display.o link.o update.o app.res 2>nul
+del /q monocypher.o pair.o wire.o clipboard.o shelf.o desk.o shelf_sync.o shelf_store.o handoff_protocol.o handoff_hid.o handoff.o hub.o imageclip.o cliphud.o tray.o popup.o settings.o renamebox.o hdr.o display.o link.o update.o app.res 2>nul
 echo.
 echo 编译完成: MonitorInput.exe
 pause

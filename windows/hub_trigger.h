@@ -393,6 +393,11 @@ public:
         return false;
     }
     int span() const {return sizes[index].span;}
+    int sizeIndex() const {return index;}
+    bool applySize(int n) {
+        if(index==n)return true;
+        return persist(Draft(false,n,{},{}));
+    }
     int depth() const {return sizes[index].depth;}
     const WCHAR *sizeName() const {return sizes[index].name;}
     const WCHAR *screensName() {

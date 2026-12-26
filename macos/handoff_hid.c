@@ -5,6 +5,7 @@
 #include <IOKit/hid/IOHIDManager.h>
 #include <IOKit/hid/IOHIDQueue.h>
 #include <IOKit/hid/IOHIDKeys.h>
+#include <os/log.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -12,7 +13,7 @@
 #include <time.h>
 
 #define HANDOFF_MODE CFSTR("cn.monitorinput.switcher.handoff")
-enum { WRITE_MS = 200, REPLY_MS = 250 };
+enum { WRITE_MS = 200, REPLY_MS = 250, BLUETOOTH_REPLY_MS = 450 };
 
 typedef struct {
     MIHandoff *scan;
@@ -20,6 +21,8 @@ typedef struct {
     IOHIDQueueRef queue;
     unsigned char request[20], reply[20];
     int writing, waiting, failed;
+    int reports, direct, occupied, timeouts;
+    IOReturn last_error;
 } Channel;
 
 static double now_seconds(void) {
@@ -40,6 +43,7 @@ static void note_error(Channel *ch, IOReturn status) {
     if (status == kIOReturnNotPermitted || status == kIOReturnNotPrivileged)
         ch->scan->permission = 1;
     ch->failed = 1;
+    ch->last_error = status;
 }
 
 static void written(void *ctx, IOReturn status, void *sender, IOHIDReportType type,
@@ -50,7 +54,8 @@ static void written(void *ctx, IOReturn status, void *sender, IOHIDReportType ty
     ch->writing = 0;
 }
 
-// A queue entry contains the element's bytes, excluding the report ID.
+// A vendor element normally contains only the payload. Some interfaces
+// expose a complete report. Only accept an exact size and matching ID.
 // Do not register a device-wide input callback on a Bluetooth keyboard.
 static void responses(void *ctx, IOReturn status, void *sender) {
     (void)sender;
@@ -62,10 +67,12 @@ static void responses(void *ctx, IOReturn status, void *sender) {
         IOHIDElementRef element = IOHIDValueGetElement(value);
         uint32_t id = IOHIDElementGetReportID(element);
         CFIndex size = IOHIDValueGetLength(value);
-        if (ch->waiting && ((id == 0x10 && size == 6) || (id == 0x11 && size == 19))) {
+        int n = id == 0x10 ? 7 : id == 0x11 ? 20 : 0;
+        const uint8_t *bytes = IOHIDValueGetBytePtr(value);
+        if (ch->waiting && n && bytes && (size == n-1 || (size == n && bytes[0] == id))) {
             unsigned char packet[20] = { (unsigned char)id };
-            memcpy(packet+1, IOHIDValueGetBytePtr(value), (size_t)size);
-            if (mi_handoff_matches(ch->request, packet, (int)size+1)) {
+            memcpy(packet+1, bytes+(size == n), (size_t)n-1);
+            if (mi_handoff_matches(ch->request, packet, n)) {
                 memcpy(ch->reply, packet, sizeof packet);
                 ch->waiting = 0;
             }
@@ -81,11 +88,15 @@ static int exchange(void *ctx, const unsigned char *out, int length,
         !((out[0] == 0x10 && length == 7) || (out[0] == 0x11 && length == 20))) return 0;
     ch->waiting = 0;
     responses(ch, kIOReturnSuccess, NULL); // discard earlier vendor notifications
+    if (ch->failed) return 0;
     memcpy(ch->request, out, (size_t)length);
     ch->waiting = expect_reply;
     ch->writing = 1;
     // IOKit takes a timeout in milliseconds, CFRunLoop takes seconds.
-    const double deadline = now_seconds() + (expect_reply ? REPLY_MS : WRITE_MS) * .001;
+    // Match the Windows wake-up allowance for Bluetooth keyboards without
+    // charging that delay to USB slots or ever repeating a switch command.
+    const int read_ms = ch->direct ? BLUETOOTH_REPLY_MS : REPLY_MS;
+    const double deadline = now_seconds() + (expect_reply ? read_ms : WRITE_MS) * .001;
     IOReturn result = IOHIDDeviceSetReportWithCallback(ch->device, kIOHIDReportTypeOutput,
         out[0], ch->request, length, WRITE_MS, written, ch);
     if (result != kIOReturnSuccess) { note_error(ch, result); return 0; }
@@ -97,7 +108,8 @@ static int exchange(void *ctx, const unsigned char *out, int length,
     }
     // Never recycle the buffer for a pending write. Missing replies from
     // unused receiver slots, in contrast, must not block the next slot.
-    if (ch->writing) ch->failed = 1;
+    if (ch->writing) note_error(ch, kIOReturnTimeout);
+    if (!ch->failed && ch->waiting) ++ch->timeouts;
     if (ch->failed || ch->waiting) return 0;
     if (expect_reply) memcpy(reply, ch->reply, sizeof ch->reply);
     return 1;
@@ -130,7 +142,8 @@ static int open_channel(Channel *ch) {
         if (type < kIOHIDElementTypeInput_Misc || type > kIOHIDElementTypeInput_ScanCodes) continue;
         uint32_t bits = IOHIDElementGetReportSize(e), count = IOHIDElementGetReportCount(e);
         uint32_t payload = ix ? 19 : 6;
-        if (bits != payload*8 && !(bits == 8 && count == payload)) continue;
+        uint64_t total = (uint64_t)bits * count;
+        if (total != payload*8 && total != (payload+1)*8) continue;
         reports[ix] = e;
         input |= 1u << ix;
     }
@@ -152,20 +165,15 @@ static int open_channel(Channel *ch) {
     }
     CFRelease(all);
     if (!ch->queue) return 0;
+    ch->reports = (int)(input & output);
     return (input & output & 2) ? 20 : 7;
 }
 
 static void probe(Channel *ch) {
-    int hint;
-    switch (number(ch->device, CFSTR(kIOHIDProductIDKey))) {
-        case 0xb020: hint = MI_VERTICAL; break;
-        case 0xb023: hint = MI_MASTER3; break;
-        case 0xb342: hint = MI_K380; break;
-        case 0xc52b: case 0xc532: hint = 0; break; // Unifying receiver
-        default: return;
-    }
+    const int hint = mi_handoff_model(number(ch->device, CFSTR(kIOHIDProductIDKey)));
     MIHandoff *scan = ch->scan;
-    if (!mi_handoff_accepts(scan, hint)) return;
+    if (hint < 0 || !mi_handoff_accepts(scan, hint)) return;
+    ch->direct = hint != 0;
     int length = open_channel(ch);
     if (!length) return;
     if (hint) {
@@ -173,12 +181,12 @@ static void probe(Channel *ch) {
         if (!mi_handoff_offer(scan, ch, exchange, slot, length, hint) && !ch->failed)
             mi_handoff_offer(scan, ch, exchange, 255-slot, length, hint);
     } else {
-        for (int slot = 1; slot <= 6 && !ch->failed; ++slot)
-            mi_handoff_offer(scan, ch, exchange, slot, length, 0);
+        ch->occupied = mi_handoff_receiver(scan, ch, exchange, length, ch->reports == 3);
     }
 }
 
 void mi_handoff_scan(MIHandoff *scan) {
+    const double started = now_seconds();
     const int vid = 0x046d;
     IOHIDManagerRef manager = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDManagerOptionIndependentDevices);
     CFNumberRef vendor = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &vid);
@@ -199,7 +207,36 @@ void mi_handoff_scan(MIHandoff *scan) {
                 probe(&channels[i]);
         }
     }
+    // A receiver can disappear while inspecting the remaining slots. Do not
+    // switch the Bluetooth keyboard if the selected mouse route is already lost.
+    for (int i = 0; i < 2; ++i) {
+        Channel *selected = scan->devices[i].ctx;
+        if (selected && selected->failed && !scan->error)
+            scan->error = scan->permission ? MI_HANDOFF_PERMISSION : MI_HANDOFF_FAILED;
+    }
     mi_handoff_finish(scan);
+    if (scan->result != MI_HANDOFF_OK) {
+        int direct = 0, receivers = 0, slots = 0, fallback = 0, timeouts = 0;
+        unsigned error = 0;
+        if (channels) for (CFIndex i = 0; i < count; ++i) {
+            Channel *ch = &channels[i];
+            if (ch->reports) {
+                if (ch->direct) ++direct;
+                else {
+                    ++receivers;
+                    if (ch->occupied < 0) ++fallback;
+                    else slots += ch->occupied;
+                }
+            }
+            timeouts += ch->timeouts;
+            if (ch->last_error) error = (unsigned)ch->last_error;
+        }
+        // Only protocol state and counts. No serials, input data or names.
+        os_log_error(OS_LOG_DEFAULT, "OrbitHub handoff result=%d found=%d direct=%d receivers=%d "
+                     "paired=%d fallback=%d timeouts=%d io=0x%x elapsed=%dms", scan->result,
+                     scan->found, direct, receivers, slots, fallback, timeouts, error,
+                     (int)((now_seconds()-started)*1000));
+    }
     if (channels) for (CFIndex i = 0; i < count; ++i) close_channel(&channels[i]);
     if (devices) CFRelease(devices);
     if (manager) CFRelease(manager);

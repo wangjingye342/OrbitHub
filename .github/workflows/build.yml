@@ -44,6 +44,11 @@ jobs:
           ./shelf-store-test
           clang++ -std=c++17 -O2 -DMI_SHELF_TEST tests/shelf-sync.cpp shared/{shelf,shelf_store,shelf_sync}.cpp mono-test.o -o shelf-sync-test
           ./shelf-sync-test
+          clang++ -std=c++17 -O2 -DMI_SHELF_TEST -c shared/{desk,shelf_store,shelf_sync}.cpp
+          for suite in desk-sync desk-model desk-api; do
+            clang++ -std=c++17 -O2 -DMI_SHELF_TEST "tests/$suite.cpp" desk.o shelf_store.o shelf_sync.o mono-test.o -o "$suite"
+            "./$suite"
+          done
 
       - name: Test Mac update channels
         run: |
@@ -77,7 +82,7 @@ jobs:
           clang -fobjc-arc -c macos/Sources/HDR.m -o "$tmp/HDR.o"
           clang -c shared/pair.c -o "$tmp/pair.o"
           clang -c shared/monocypher/monocypher.c -o "$tmp/monocypher.o"
-          for file in shelf shelf_sync shelf_store; do
+          for file in shelf shelf_sync shelf_store desk; do
             clang++ -std=c++17 -c "shared/$file.cpp" -o "$tmp/$file.o"
           done
           swiftc -D HUB_PREVIEW -import-objc-header shared/wire.h "$tmp"/*.o "$tmp/main.swift" \
@@ -231,6 +236,11 @@ jobs:
           ./shelf-store-test.exe
           g++ -std=c++17 -O2 -static -DMI_SHELF_TEST tests/shelf-sync.cpp shared/{shelf,shelf_store,shelf_sync}.cpp mono-test.o -o shelf-sync-test.exe -lws2_32 -liphlpapi -lbcrypt -lole32 -lshell32 -luuid
           ./shelf-sync-test.exe
+          g++ -static -std=c++17 -O2 -DMI_SHELF_TEST -c shared/{desk,shelf_store,shelf_sync}.cpp
+          for suite in desk-sync desk-model desk-api; do
+            g++ -static -std=c++17 -O2 -DMI_SHELF_TEST "tests/$suite.cpp" desk.o shelf_store.o shelf_sync.o mono-test.o -o "$suite.exe" -lws2_32 -liphlpapi -lbcrypt -lole32 -lshell32 -luuid
+            "./$suite.exe"
+          done
           g++ -std=c++17 -O2 -static tests/hub-editor.cpp -o hub-editor.exe -lgdiplus -lgdi32 -luser32
           ./hub-editor.exe
           g++ -std=c++17 -O2 -static tests/hub-trigger.cpp -o hub-trigger.exe -lgdiplus -lgdi32 -luser32 -ladvapi32

@@ -24,9 +24,11 @@
 #include "settings.h"
 #include "hub_settings.h"
 #include "handoff.h"
+#include "../shared/desk.h"
+#include "../shared/handoff.h"
 
 #define APP_TITLE       L"OrbitHub"
-#define APP_VERSION     "3.0.2"  // 联动报文里互报，方便确认对面装的是哪版
+#define APP_VERSION     "3.1.0-beta.1"  // 联动报文里互报，方便确认对面装的是哪版
 #define APP_REG_NAME    L"MonitorInputSwitcher"
 #define WM_TRAY         (WM_APP + 1)
 #define WM_DONE         (WM_APP + 2)
@@ -1804,12 +1806,19 @@ static ClipOption *clipOption(int id) {
     return NULL;
 }
 
-static int clipMask(const char *binding) {
+static int clipAuthorized(const char *binding) {
     int mask=0;
     for(size_t i=0;i<CLIP_OPTION_COUNT;i++)
         if(*clipOptions[i].binding && !strcmp(clipOptions[i].binding,binding))
             mask|=clipOptions[i].kind;
     return mask;
+}
+
+static int clipMask(const char *binding) {
+    int granted=clipAuthorized(binding);
+    // A desk preference can pause existing grants, never create a grant for
+    // a different paired computer or authorize a new clipboard type.
+    return granted & mi_desk_clip(granted);
 }
 
 static void pauseClipboard(void) {
@@ -1867,7 +1876,9 @@ static void clipTick(void) {
 
 static void clipChanged(void) {
     if(!clipActive)return;
-    if(!g_linkOn || !Link_Online() || clipGeneration!=InterlockedCompareExchange(&peerGeneration,0,0) ||
+    char binding[33];
+    if(!clipPeerReady(binding) || clipActive!=clipMask(binding) ||
+       clipGeneration!=InterlockedCompareExchange(&peerGeneration,0,0) ||
        strcmp(clipPeerIP,Link_PeerIp())) {
         pauseClipboard();
         return;
@@ -2055,6 +2066,18 @@ static void pairingTick(void) {
     } else if(conflict!=mi_pair_conflict(pairSession)) refreshSettings();
 }
 
+static void channelSummary(WCHAR out[72],int kind) {
+    int n=mi_desk_count(), me=mi_desk_self();
+    if(me<0 || me>=n || n<2){
+        wcscpy(out,L"等待同步");
+        return;
+    }
+    int local=mi_desk_channel(me,kind), other=mi_desk_channel((me+1)%n,kind);
+    if(n==2)swprintf(out,72,L"本机 %d → 对端 %d",local,other);
+    else swprintf(out,72,L"本机 %d → %lc %d → %lc %d",local,
+                  L'A'+(me+1)%3,other,L'A'+(me+2)%3,mi_desk_channel((me+2)%3,kind));
+}
+
 static void setRow(SetRow *r, int tab, int kind, int id, int index, const WCHAR *label, const WCHAR *value) {
     ZeroMemory(r, sizeof(*r));
     r->tab = tab;
@@ -2069,11 +2092,13 @@ static void setRow(SetRow *r, int tab, int kind, int id, int index, const WCHAR 
 static int buildClipboardRows(SetRow *rows) {
     char binding[33];
     BOOL ready=clipPeerReady(binding);
-    int enabled=clipMask(binding),n=0;
+    int enabled=clipMask(binding),paused=clipAuthorized(binding)&~enabled,n=0;
     setRow(&rows[n++],STAB_LINK,SR_GROUP,0,0,L"剪贴板同步",L"两台电脑都需开启对应类型");
     for(size_t i=0;i<CLIP_OPTION_COUNT;i++) {
         ClipOption *option=&clipOptions[i];
-        setRow(&rows[n],STAB_LINK,SR_SWITCH,option->id,0,option->label,option->hint);
+        const WCHAR *hint=(paused&option->kind) ?
+            (ready ? L"已在其他电脑暂停，点击恢复同步" : L"同步已暂停，请先连接另一台电脑") : option->hint;
+        setRow(&rows[n],STAB_LINK,SR_SWITCH,option->id,0,option->label,hint);
         rows[n].on=(enabled & option->kind)!=0;
         rows[n].enabled=rows[n].on || ready;
         n++;
@@ -2092,10 +2117,16 @@ static void buildSettingsRows(SetRow *rows, int *pn) {
     uint64_t bytes = 0;
     for (int i = 0; i < count; ++i) bytes += mi_shelf_size(i);
     swprintf(capacity, 72, L"%d 项 · %.1f MB / 4 GB", count, bytes / 1048576.0);
+    WCHAR deskStatus[256]={0}, mouseRoute[72], keyboardRoute[72];
+    MultiByteToWideChar(CP_UTF8,0,mi_desk_status(),-1,deskStatus,_countof(deskStatus));
+    channelSummary(mouseRoute,MI_DESK_MOUSE);
+    channelSummary(keyboardRoute,MI_DESK_KEYBOARD);
     const HubHandoffView handoff = {
-        HandoffEnabled(), HandoffLocal(), HandoffKeyboardLocal(), HandoffMouse(), HandoffStatus(),
+        HandoffEnabled(), HandoffMouse(), HandoffStatus(),
         HandoffEdge(), HandoffDwell(), HandoffChordEdge(), HandoffDirect(),
-        HandoffBindingName(0), HandoffBindingName(1)
+        HandoffBindingName(0), HandoffBindingName(1),
+        mi_desk_model(MI_DESK_KEYBOARD),mi_desk_count(),mi_desk_layout(),mi_desk_role(),
+        deskStatus,mouseRoute,keyboardRoute
     };
     int n = buildHubRows(rows, Hub_Shortcut(), Hub_EdgeName(), Hub_SizeName(), Hub_ScreensName(),
                          Hub_Scope(), capacity, Hub_LayoutName(), &handoff);
@@ -2341,43 +2372,49 @@ static void onSettingsAction(int id, int index) {
         refreshSettings();
         break;
     case SID_HANDOFF:
-        HandoffConfigure(SettingsHandle(), !HandoffEnabled(), HandoffLocal(), HandoffEdge(),
-                         HandoffMouse(), HandoffKeyboardLocal());
+        HandoffConfigure(SettingsHandle(), !HandoffEnabled(), HandoffEdge());
         refreshSettings();
         break;
-    case SID_HANDOFF_MOUSE: {
+    case SID_HANDOFF_ROLE:
+        HandoffDeskPrompt(SettingsHandle());
+        refreshSettings();
+        break;
+    case SID_HANDOFF_MOUSE:
+    case SID_HANDOFF_KEYBOARD: {
         HWND owner=SettingsHandle();
-        int selected=PickBox(owner,L"联动鼠标",handoffMice,2,HandoffMouse()==3);
+        BOOL keyboard=id==SID_HANDOFF_KEYBOARD;
+        int selected=keyboard
+            ? PickBox(owner,L"联动键盘",handoffKeyboards,2,mi_desk_model(MI_DESK_KEYBOARD)==MI_MX_KEYS)
+            : PickBox(owner,L"联动鼠标",handoffMice,2,HandoffMouse()==MI_MASTER3);
         if(selected>=0) {
-            HandoffConfigure(owner,HandoffEnabled(),HandoffLocal(),HandoffEdge(),
-                             selected==1 ? 3 : 1,HandoffKeyboardLocal());
+            if(keyboard)mi_desk_set_model(MI_DESK_KEYBOARD,selected ? MI_MX_KEYS : MI_K380);
+            else mi_desk_set_model(MI_DESK_MOUSE,selected ? MI_MASTER3 : MI_VERTICAL);
+            HandoffDeskRefresh();
             refreshSettings();
         }
         break;
     }
+    case SID_HANDOFF_DESK:
     case SID_HANDOFF_MOUSE_CHANNEL:
-    case SID_HANDOFF_KEYBOARD_CHANNEL: {
-        HWND owner=SettingsHandle();
-        BOOL keyboard=id==SID_HANDOFF_KEYBOARD_CHANNEL;
-        int channel=keyboard ? HandoffKeyboardLocal() : HandoffLocal();
-        int selected=PickBox(owner,keyboard ? L"键盘通道" : L"鼠标通道",handoffChannels,2,channel==2);
-        if(selected>=0) {
-            HandoffConfigure(owner,HandoffEnabled(),keyboard ? HandoffLocal() : selected+1,
-                             HandoffEdge(),HandoffMouse(),keyboard ? selected+1 : HandoffKeyboardLocal());
-            refreshSettings();
-        }
+    case SID_HANDOFF_KEYBOARD_CHANNEL:
+        HandoffDeskOpen(SettingsHandle(),id==SID_HANDOFF_DESK ? 3 :
+                        id==SID_HANDOFF_MOUSE_CHANNEL ? MI_DESK_MOUSE : MI_DESK_KEYBOARD);
+        refreshSettings();
         break;
-    }
     case SID_HANDOFF_EDGE:
     case SID_HANDOFF_CHORD_EDGE: {
         HWND owner=SettingsHandle();
         BOOL chord=id==SID_HANDOFF_CHORD_EDGE;
         int edge=chord ? HandoffChordEdge() : HandoffEdge();
-        int selected=PickBox(owner,chord ? L"按键触边" : L"自动触边",handoffEdges,
-                             (int)_countof(handoffEdges),handoffEdgeIndex(edge));
+        int mapped=mi_desk_layout();
+        int selected=PickBox(owner,chord ? L"按键触边" : L"自动触边",
+                             mapped ? handoffMapping : handoffEdges,
+                             mapped ? 2 : (int)_countof(handoffEdges),
+                             mapped ? !!edge : handoffEdgeIndex(edge));
         if(selected>=0) {
+            if(mapped && selected && edge)selected=edge;
             if(chord) HandoffTriggers(owner,HandoffDwell(),selected,HandoffDirect());
-            else HandoffConfigure(owner,HandoffEnabled(),HandoffLocal(),selected,HandoffMouse(),HandoffKeyboardLocal());
+            else HandoffConfigure(owner,HandoffEnabled(),selected);
             refreshSettings();
         }
         break;
@@ -2469,9 +2506,12 @@ static void onSettingsAction(int id, int index) {
     case SID_FILES_SYNC: {
         ClipOption *option=clipOption(id);
         char binding[33];
-        if(*option->binding)*option->binding=0;
-        else if(clipPeerReady(binding))strcpy(option->binding,binding);
+        BOOL ready=clipPeerReady(binding);
+        BOOL enable=!(clipMask(binding)&option->kind);
+        if(!enable)*option->binding=0;
+        else if(ready)strcpy(option->binding,binding);
         else return;
+        mi_desk_clip_toggle(option->kind,enable);
         saveOptions();
         clipTick();
         refreshSettings();
@@ -2886,6 +2926,20 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             clipCleanupDue(GetTickCount64());
             pairingTick();
             updateHubPeer();
+            BOOL collapse=mi_desk_collapse(!!g_autoHide);
+            if((collapse==0 || collapse==1) && collapse!=g_autoHide){
+                g_autoHide=collapse;
+                RegSetKeyValueW(HKEY_CURRENT_USER,optionsPath,L"AutoHide",REG_DWORD,&g_autoHide,sizeof g_autoHide);
+                SetEvent(g_evtWork);
+                refreshSettings();
+            }
+            int limit=mi_desk_limit((int)clipLimitMB);
+            if((limit==10 || limit==30 || limit==50) && limit!=(int)clipLimitMB){
+                pauseClipboard();
+                clipLimitMB=(DWORD)limit;
+                RegSetKeyValueW(HKEY_CURRENT_USER,optionsPath,L"ImageLimitMB",REG_DWORD,&clipLimitMB,sizeof clipLimitMB);
+                refreshSettings();
+            }
             clipTick();
             int status=mi_clip_status();
             static uint64_t lastRevision;
@@ -3288,8 +3342,8 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow) {
                              WS_POPUP, 0, 0, 0, 0, NULL, NULL, hInst, NULL);
     if (!g_hwnd) return 1;
     ClipHud_Init(g_hwnd,hudMonitor);
-    hubAvailable=Hub_Init(g_hwnd,readHub,hubAction,hudMonitor);
     HandoffInit(g_hwnd,WM_HANDOFF_STATUS);
+    hubAvailable=Hub_Init(g_hwnd,readHub,hubAction,hudMonitor);
 
     g_icon = buildIcon();
     if (!addTrayIcon()) {

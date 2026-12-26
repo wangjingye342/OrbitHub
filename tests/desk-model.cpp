@@ -1,0 +1,238 @@
+// Pure in-memory integration of the production desktop models. No settings,
+// clock sleeps, LAN, native display enumeration or HID operations.
+#include "../shared/desk_model.hpp"
+#include "../shared/handoff.h"
+#include <cassert>
+#include <iostream>
+
+namespace {
+using namespace desk;
+constexpr int direct=0,left=1,right=2,up=3,down=4;
+const string trust(32,'e');
+
+Model device(char id,int ml,int kl) {
+    Model m;
+    m.init(string(32,id),MI_VERTICAL,ml,kl);
+    m.own.name=string("Desk \"")+id+"\" \\ 工作台";
+    return m;
+}
+void identical(const Model& a,const Model& b) {
+    assert(a.cfg.ids==b.cfg.ids && a.cfg.values==b.cfg.values &&
+           a.cfg.stamps==b.cfg.stamps && a.cfg.clock==b.cfg.clock);
+}
+void rejected(Model& dst,const string& data) {
+    auto before=dst;
+    assert(!dst.receive(data));
+    identical(before,dst);
+    assert(dst.revision==before.revision && dst.conflict==before.conflict &&
+           dst.peers==before.peers && dst.seen==before.seen);
+}
+struct Group {
+    Model a=device('a',2,1), b=device('b',3,2), c=device('c',1,3);
+    void converge() {
+        // Each round starts with a consistent snapshot of each sender.
+        for(int round=0;round<2;++round) {
+            auto x=a.payload(),y=b.payload(),z=c.payload();
+            assert(a.receive(z) && a.receive(y));
+            assert(b.receive(x) && b.receive(z));
+            assert(c.receive(y) && c.receive(x));
+        }
+        identical(a,b);
+        identical(b,c);
+    }
+    Group() {
+        a.own.screens={{0,-720,1280,720},{0,0,1280,720}};
+        b.own.screens={{-900,0,900,720}};
+        c.own.screens={{0,0,800,600}};
+        assert(a.payload().empty() && b.payload().empty() && c.payload().empty());
+        a.changeRole(MI_DESK_HOST,trust);
+        assert(a.set(Keyboard,{MI_MX_KEYS}) && a.set(Size,{2}) && a.set(Order,{0x213}));
+        assert(a.set(Hotkey,{0x1004,2}) && a.set(Limit,{50}));
+        rejected(c,a.payload());
+        b.changeRole(MI_DESK_LOCAL,trust);
+        assert(!b.sharing() && b.trust.empty() && b.payload().empty());
+        rejected(b,a.payload());
+        b.changeRole(MI_DESK_FOLLOW,trust);
+        c.changeRole(MI_DESK_FOLLOW,trust);
+        assert(b.waiting() && !b.editable() && b.self()==-1);
+        assert(!b.set(Mouse,{MI_MASTER3}) && b.route(direct,0,0).slot==-1);
+        Message intro;
+        assert(intro.decode(b.payload()) && intro.sender==b.own && !intro.full && intro.host.empty());
+        rejected(b,a.payload()); // An owner must first allocate this installation.
+        assert(a.receive(b.payload()) && b.receive(a.payload()));
+        assert(a.self()==0 && b.self()==1 && !b.waiting() && b.editable());
+        assert(b.get(MouseMap)==213 && b.get(MXKeysMap)==123 && b.get(Keyboard)==MI_MX_KEYS);
+        assert(b.get(Order)==0x213 && b.get(Hotkey)==0x1004 && b.get(Limit)==50);
+        identical(a,b);
+        assert(a.route(direct,0,0).slot==1 && b.route(direct,0,0).slot==0);
+        assert(a.receive(c.payload()) && a.get(Count)==3);
+        assert(b.receive(a.payload()));
+        rejected(c,b.payload()); // A follower cannot seed a new installation.
+        assert(c.receive(a.payload()) && c.self()==2);
+        converge();
+        for(Model* m:{&a,&b,&c}) {
+            assert(m->online(0) && m->online(1) && m->online(2));
+            assert(m->node(0)==a.own && m->node(1)==b.own && m->node(2)==c.own);
+        }
+        auto revision=a.revision;
+        converge();
+        assert(a.revision==revision); // Idle heartbeats do not trigger UI writes.
+    }
+};
+
+void routing() {
+    for(int original:{123,132,213,231,312,321})
+        for(int i=0;i<3;++i)for(int n=1;n<=3;++n) {
+            int next=assign(original,i,n),old=channel(original,i);
+            assert(permutation(next) && channel(next,i)==n && assign(next,i,old)==original);
+            for(int j=0;j<3;++j)if(j!=i) {
+                int value=channel(original,j);
+                assert(channel(next,j)==(value==n?old:value));
+            }
+        }
+    Group g;
+    assert(g.a.set(MouseMap,{assign(g.a.get(MouseMap),0,3)}));
+    assert(g.a.get(MouseMap)==312 && g.a.get(MXKeysMap)==123);
+    assert(g.b.set(MXKeysMap,{assign(g.b.get(MXKeysMap),1,3)}));
+    g.converge();
+    Model* nodes[]={&g.a,&g.b,&g.c};
+    const int mouse[]={3,1,2},keys[]={1,3,2};
+    for(int i=0;i<3;++i) {
+        auto r=nodes[i]->route(direct,0,0);
+        int next=(i+1)%3;
+        assert(r.slot==next && r.ml==mouse[i] && r.kl==keys[i]);
+        assert(r.mt==mouse[next] && r.kt==keys[next] && r.mouse==MI_VERTICAL && r.keyboard==MI_MX_KEYS);
+        assert(nodes[i]->route(up,500,500).slot==next);
+    }
+    g.a.seen[1]=Clock::now()-std::chrono::seconds(20);
+    assert(!g.a.online(1) && g.a.route(direct,0,0).slot==2);
+    assert(g.a.receive(g.b.payload()) && g.a.route(direct,0,0).slot==1);
+    assert(g.a.route(5,0,0).slot==-1 && !g.a.set(Count,{4}) && !g.a.set(Count,{2}));
+    g.b.changeRole(MI_DESK_LOCAL,trust);
+    assert(g.b.self()==0 && g.b.payload().empty());
+    assert(channel(g.b.get(MouseMap),0)==1 && channel(g.b.get(MXKeysMap),0)==3);
+}
+
+void placement() {
+    Group g;
+    assert(g.a.set(Spatial,{1}));
+    g.converge();
+    assert(g.a.route(right,1279,-360).slot==1 && g.b.route(left,-900,360).slot==0);
+    assert(g.b.route(right,-1,360).slot==2 && g.c.route(left,0,360).slot==1);
+    assert(g.a.route(right,1279,360).slot==-1); // No screen along this ray.
+    assert(g.a.route(right,640,-360).slot==-1); // Not near an edge.
+    assert(g.a.route(left,0,-360).slot==-1 && g.c.route(right,799,360).slot==-1);
+    assert(!g.a.move(-1,0,0) && !g.a.move(g.a.get(Count),0,0) && !g.a.move(1,1000001,0));
+    // Drag B above and C below A. A has two stacked displays with a native
+    // desktop origin halfway down the map. The internal seam is never routed.
+    assert(g.b.move(1,20,-715) && g.b.move(2,31,1443));
+    g.converge();
+    auto boxes=g.a.boxes();
+    assert(same(boxes[0],{0,0,1280,1440}));
+    assert(same(boxes[1],{0,-720,900,720}) && same(boxes[2],{0,1440,800,600}));
+    assert(g.a.route(up,400,-720).slot==1 && g.a.route(down,400,719).slot==2);
+    assert(g.a.route(up,400,0).slot==-1 && g.a.route(down,400,-1).slot==-1);
+    assert(g.a.route(up,1150,-720).slot==-1 && g.a.route(down,1150,719).slot==-1);
+    assert(g.b.route(down,-410,719).slot==0 && g.c.route(up,410,0).slot==0);
+    assert(g.a.route(direct,0,0).slot==1 && g.b.route(direct,0,0).slot==2);
+    assert(g.c.set(Positions,{}));
+    g.converge();
+    assert(g.a.route(right,1279,-360).slot==1);
+    // Move the origin itself; the normalized coordinates must stay disjoint.
+    assert(g.a.move(0,3000,0));
+    g.converge();
+    boxes=g.c.boxes();
+    assert(boxes[0].x==0 && boxes[0].y==0 && boxes[2].x==-800);
+    for(int i=0;i<3;++i)for(int j=0;j<i;++j)assert(!Model::overlaps(boxes[i],boxes[j]));
+    assert(g.a.route(left,0,-400).slot==2);
+    // Reconfigure A as two horizontal monitors. The same native origin
+    // now lies inside a horizontal seam, with a distinct computer at each end.
+    g.a.own.screens={{-1280,0,1280,720},{0,0,1280,720}};
+    assert(g.a.set(Positions,{}) && g.a.move(2,-800,0));
+    g.converge();
+    assert(g.a.route(left,0,300).slot==-1 && g.a.route(right,-1,300).slot==-1);
+    assert(g.a.route(left,-1280,300).slot==2 && g.a.route(right,1279,300).slot==1);
+    assert(g.c.route(right,799,300).slot==0 && g.b.route(left,-900,300).slot==0);
+}
+
+void merge() {
+    Group g;
+    auto old=g.a.payload();
+    // Same logical timestamp: the installation ID breaks the tie. Different
+    // fields and whole keyboard bindings must not overwrite one another.
+    assert(g.a.set(Dwell,{0}) && g.b.set(Dwell,{2}) && g.c.set(Dwell,{3}));
+    assert(g.a.set(Edge,{4}) && g.b.set(Chord,{0x1003,5}) && g.c.set(Units,{3}));
+    g.converge();
+    assert(g.a.get(Dwell)==3 && g.b.get(Edge)==4 && g.a.get(Units)==3);
+    assert((g.c.cfg.values[Chord]==Value{0x1003,5}));
+    assert(g.b.receive(old));
+    identical(g.a,g.b);
+    // C stays offline. One follower can carry changes back to the other
+    // without the initial owner being online.
+    assert(g.c.set(Keyboard,{MI_K380}) && g.c.set(Shortcut,{3}));
+    assert(g.a.set(Limit,{10}) && g.b.set(Hotkey,{14,5}));
+    assert(g.b.receive(g.a.payload()) && g.a.receive(g.b.payload()));
+    assert(g.b.get(Keyboard)==MI_MX_KEYS && g.c.get(Limit)==50);
+    assert(g.c.receive(g.b.payload()) && g.b.receive(g.c.payload()));
+    identical(g.b,g.c);
+    assert(g.b.get(Keyboard)==MI_K380 && g.b.get(Shortcut)==3 && g.c.get(Limit)==10);
+    g.converge();
+    assert(g.a.set(Dwell,{1})); // A later edit supersedes an earlier ID tie.
+    g.converge();
+    assert(g.c.get(Dwell)==1);
+}
+
+void rejection() {
+    Group g;
+    auto other=device('d',1,1);
+    other.changeRole(MI_DESK_FOLLOW,trust);
+    rejected(g.a,other.payload()); // No fourth slot.
+    rejected(g.b,other.payload());
+    rejected(g.a,g.a.payload());
+    auto good=g.b.payload();
+    for(const auto& raw:{string{},good.substr(0,good.size()-1),good+"x",string(8193,'a'),"D2"+good.substr(2)})
+        rejected(g.a,raw);
+    auto bad=[&](auto change) {
+        Message packet;
+        assert(packet.decode(good));
+        change(packet);
+        rejected(g.a,packet.encode());
+    };
+    bad([](Message& m){m.sender.name=string(97,'x');});
+    bad([](Message& m){m.sender.name="bad\nname";});
+    bad([](Message& m){m.sender.screens[0].w=0;});
+    bad([](Message& m){m.sender.screens.resize(17,{0,0,100,100});});
+    bad([](Message& m){m.sender.id=string(32,'d');});
+    bad([](Message& m){m.full=false;}); // A join request cannot declare an existing owner.
+    bad([](Message& m){m.cfg.ids[2]=m.cfg.ids[0];});
+    bad([](Message& m){m.cfg.values[Count][0]=2;}); // Never hide an assigned third member.
+    bad([](Message& m){m.cfg.values[MouseMap][0]=113;});
+    bad([](Message& m){m.cfg.values[Keyboard][0]=MI_VERTICAL;});
+    bad([](Message& m){m.cfg.values[Positions][4]=-1000001;});
+    bad([](Message& m){m.cfg.values[Hotkey]={0x1001,0};});
+    bad([](Message& m){m.cfg.values[Limit][1]=5;});
+    bad([](Message& m){m.cfg.stamps[Size].second=string(32,'d');});
+    bad([](Message& m){m.cfg.stamps[Size].first=maxClock;});
+    bad([](Message& m){m.cfg.ids[2]=string(32,'d');m.sender.name="changed by rejected packet";});
+    bad([&](Message& m){m.sender=other.own;m.cfg.ids[1]=other.own.id;});
+    auto exhausted=g.a;
+    exhausted.cfg.clock=maxClock-1;
+    auto before=exhausted.payload();
+    assert(!exhausted.set(Units,{3}) && exhausted.payload()==before);
+    other.changeRole(MI_DESK_HOST,trust);
+    assert(!g.a.receive(other.payload()) && g.a.conflict && !g.a.editable());
+    assert(!g.a.set(Dwell,{0}) && g.a.route(direct,0,0).slot==-1);
+    rejected(g.a,g.c.payload());
+    g.a.changeRole(MI_DESK_LOCAL,trust);
+    assert(!g.a.conflict && g.a.editable() && g.a.payload().empty());
+}
+
+} // namespace
+
+int main() {
+    routing();
+    placement();
+    merge();
+    rejection();
+    std::cout<<"Desktop model: host seeding, three-device routes, display placement, concurrent edits, reconnect and rejection passed.\n";
+}

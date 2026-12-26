@@ -1,0 +1,62 @@
+#pragma once
+#include <stdint.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+// UI-thread C ABI. UTF-8 strings are borrowed until the next string call.
+// In the local layout slot 0 = this computer. In synced layouts 0 = host,
+// 1/2 = followers, and mi_desk_self() is the current computer's slot.
+enum { MI_DESK_UNSET=0, MI_DESK_HOST=1, MI_DESK_FOLLOW=2, MI_DESK_LOCAL=3 };
+enum { MI_DESK_MOUSE=1, MI_DESK_KEYBOARD=2 };
+typedef struct { int x,y,w,h; } MIDeskRect;
+typedef struct { int mouse,keyboard,ml,kl,mt,kt,slot; } MIDeskRoute;
+// Load private settings at first call; update only trust source and hint later.
+// root = same absolute UTF8 root as mi_shelf_configure. secret = group key
+// when an invitation group is selected, else paired key if link is enabled.
+void mi_desk_configure(const char *root,const char *secret,const char *hint,const char *name,
+                       int mouse,int ml,int kl);
+void mi_desk_stop(void);
+void mi_desk_screens(const MIDeskRect *rects,int count); // top-left coordinates, y grows down
+int mi_desk_role(void);
+int mi_desk_set_role(int role);
+int mi_desk_prompt(void); // once, when a trusted connection exists, before sharing
+int mi_desk_self(void); // -1 when waiting for a host
+int mi_desk_count(void); // 2 or 3
+int mi_desk_set_count(int count);
+const char *mi_desk_name(int slot);
+const char *mi_desk_status(void);
+int mi_desk_online(int slot);
+int mi_desk_model(int kind);
+int mi_desk_set_model(int kind,int model);
+int mi_desk_channel(int slot,int kind);
+// Swap with occupant; the two columns are independent. Returns 0 on rejection.
+int mi_desk_set_channel(int slot,int kind,int channel);
+int mi_desk_layout(void); // use map to route eligible outer edges
+int mi_desk_set_layout(int enabled);
+int mi_desk_screen_count(int slot);
+MIDeskRect mi_desk_screen(int slot,int screen); // relative to device's local desktop origin
+MIDeskRect mi_desk_bounds(int slot); // arranged desktop in map coordinates
+int mi_desk_move(int slot,int x,int y); // snap group to nearest exposed edge
+int mi_desk_reset_layout(void);
+uint64_t mi_desk_revision(void);
+// side 0=direct,1..4=left/right/top/bottom. In map mode resolve by
+// the current mouse point in native desktop coordinates. Otherwise cycles.
+MIDeskRoute mi_desk_route(int side,int x,int y); // slot=-1 if not reachable
+// Poll from the UI thread. On first join seed from the host, then all
+// members can edit. Local differences are merged before remote ones apply.
+typedef struct { uint32_t order; int units,size,shortcut,dwell; } MIDeskPrefs;
+int mi_desk_prefs(MIDeskPrefs *prefs); // in/out, 1 if local values need updating
+// Keys: USB keyboard usage, 0 for modifiers only, 0x1000 + mouse button
+// (middle = 2). Modifiers: Ctrl 1, Alt/Option 2, Shift 4, Win/Command 8.
+typedef struct { int edge,chordEdge,direct,chordKey,chordMods,directKey,directMods; } MIDeskTriggers;
+int mi_desk_triggers(MIDeskTriggers *state);
+// The shared preference can pause locally consented types but cannot
+// authorize a new type, bind a new peer or read any clipboard data.
+int mi_desk_clip(int authorized);
+void mi_desk_clip_toggle(int kind,int on);
+int mi_desk_collapse(int on);
+int mi_desk_limit(int megabytes); // 10, 30 or 50. Returns the merged value.
+int mi_desk_hover(int mode); // 0 default/top,1 off,2 notch,3..7 Windows edges
+#ifdef __cplusplus
+}
+#endif

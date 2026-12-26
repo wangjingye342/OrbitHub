@@ -63,8 +63,31 @@ bool OrbitHandoff::recordBinding(HWND,bool,Binding &key){
 extern "C" BOOL Hub_AllowsHandoff(HMONITOR){return allowed;}
 extern "C" void ClipHud_Handoff(const WCHAR *text,BOOL warning){assert(*text && !warning);++tips;}
 static MIHandoffResult simulated{0,2,1};
-extern "C" MIHandoffResult mi_handoff_run(int m,int k,int model,int send){
+static MIDeskRoute route{1,2,2,1,1,2,1};
+static int keyboardModel,mouseTo,keyboardTo,mapped,routeSide,slot=0;
+static bool applyTriggers;
+static MIDeskTriggers triggers;
+extern "C" int mi_desk_self(){return slot;}
+extern "C" int mi_desk_model(int kind){return kind==MI_DESK_MOUSE?route.mouse:route.keyboard;}
+extern "C" int mi_desk_channel(int,int kind){return kind==MI_DESK_MOUSE?route.ml:route.kl;}
+extern "C" MIDeskRoute mi_desk_route(int side,int x,int y){
+    auto current=route;
+    if(mapped && side && side!=routeSide)current.slot=-1;
+    return current;
+}
+extern "C" int mi_desk_layout(){return mapped;}
+extern "C" uint64_t mi_desk_revision(){return 1;}
+extern "C" int mi_desk_role(){return MI_DESK_LOCAL;}
+extern "C" int mi_desk_set_role(int){return 1;}
+extern "C" int mi_desk_triggers(MIDeskTriggers *data){
+    if(!applyTriggers){triggers=*data; return 0;}
+    *data=triggers; return 1;
+}
+extern "C" int PickBox(HWND,const WCHAR *, const WCHAR *const *,int,int){return -1;}
+extern "C" void SettingsDesk(HWND,int){}
+extern "C" MIHandoffResult mi_handoff_route(int m,int k,int mt,int kt,int model,int keyboard,int send){
     ++calls;mouseFrom=m;keyboardFrom=k;sendMode=send;mouseModel=model;
+    mouseTo=mt;keyboardTo=kt;keyboardModel=keyboard;
     return simulated;
 }
 static void drain(){
@@ -84,7 +107,7 @@ int main(){
     assert(!ctl.releaseBy && !calls);
     HandoffProbe();HandoffProbe();drain();
     assert(calls==1 && !sendMode && !tips && !wcscmp(HandoffStatus(),L"鼠标 2 · 键盘 1 已就绪"));
-    HandoffConfigure(win,1,2,0,1,1);assert(bound);
+    HandoffConfigure(win,1,0);assert(bound);
     assert(raw==ctl.options.packed() && HandoffDirect() && HandoffDwell()==1);
     HandoffShutdown();assert(!bound);
     HandoffInit(win,WM_APP+14);
@@ -95,12 +118,14 @@ int main(){
     assert(calls==2 && mouseFrom==2 && keyboardFrom==1 && sendMode==1 && mouseModel==1 && tips==1);
     assert(!wcscmp(HandoffStatus(),L"已发送 · 鼠标 1 · 键盘 2"));
     SendMessageW(ctl.receiver,WM_HOTKEY,shortcut,0);assert(!ctl.releaseBy);
-    HandoffConfigure(win,1,1,0,3,2);
+    route={3,2,1,2,2,1,1};
+    HandoffConfigure(win,1,0);
     simulated={MI_HANDOFF_WRONG_HOST,2,1};
     HandoffProbe();drain();
     assert(calls==3 && !sendMode && !wcsstr(HandoffStatus(),L"就绪") && wcsstr(HandoffStatus(),L"鼠标 2 · 键盘 1"));
     assert(HandoffLocal()==1 && HandoffKeyboardLocal()==2 && mouseModel==3 && tips==1);
-    HandoffConfigure(win,0,1,1,1,1);assert(!bound && !HandoffEnabled());
+    HandoffConfigure(win,0,1);assert(!bound && !HandoffEnabled());
+    route={1,2,2,1,1,2,1};
     HandoffShutdown();
     raw=0x48211021;bytes=4;
     HandoffInit(win,WM_APP+14);
@@ -109,7 +134,7 @@ int main(){
     HandoffRecord(win,1); // cancel
     assert(bound && !ctl.recording && bytes==4);
     HandoffTriggers(win,0,Top,0);
-    HandoffConfigure(win,1,2,Bottom,1,1);
+    HandoffConfigure(win,1,Bottom);
     assert(!bound && !HandoffDirect() && HandoffChordEdge()==Top && HandoffDwell()==0);
     SendMessageW(ctl.receiver,WM_HOTKEY,shortcut,0);assert(!ctl.releaseBy);
     simulated={0,2,1};
@@ -128,7 +153,7 @@ int main(){
     pressed=true;hit(0,-800,now+210);hit(0,-800,now+260);
     assert(!ctl.releaseBy && !ctl.worker); // bare arrival, then Ctrl+C
     hit(0,-500,now+261);HandoffResetGesture();hit(0,-800,now+262);
-    assert(!ctl.chord.armed); // screen layout changed at the edge
+    assert(!ctl.chord[Top-1].armed); // screen layout changed at the edge
     hit(0,-500,now+275);hit(0,-800,now+300);hit(0,-800,now+350);
     assert(ctl.releaseBy);
     pointer.y=-740;sample();assert(!ctl.releaseBy && !ctl.worker); // backed away
@@ -164,9 +189,45 @@ int main(){
     mousePress(RI_MOUSE_HWHEEL,120);assert(ctl.releaseBy);
     sample();drain();assert(calls==8);
     keyChoice=VK_F16;HandoffRecord(win,1);assert(!rawMouse && bound);
-    HandoffTriggers(win,3,0,0);HandoffConfigure(win,1,2,0,1,1);
+    HandoffTriggers(win,3,0,0);HandoffConfigure(win,1,0);
     assert(!bound && !rawMouse && !HandoffEdge() && !HandoffChordEdge() && !HandoffDirect());
     assert(ctl.options.directKey.key==VK_F16 && ctl.options.chordKey.key==VK_XBUTTON2);
+    for(UINT vk=0;vk<258;vk++){
+        Binding back;
+        if(usage(vk)<0 || !Binding{vk,MOD_CONTROL}.valid(false))continue;
+        assert(sharedBinding(usage(vk),sharedMods(MOD_CONTROL),false,back));
+        assert(back.key==vk && back.mods==MOD_CONTROL);
+    }
+    assert(usage(tiltRight)==-1 && usage('K')==14 && usage(VK_XBUTTON1)==0x1003);
+    HandoffConfigure(win,0,0);
+    HandoffDeskTick();
+    assert(triggers.directKey==107 && triggers.chordKey==0x1004);
+    applyTriggers=true;
+    triggers={Top,0,1,0,1,14,3};
+    HandoffDeskTick();HandoffDeskDwell(0);
+    assert(!bound && !HandoffEnabled() && HandoffEdge()==Top && HandoffDwell()==0);
+    assert(ctl.options.directKey.key=='K' && ctl.options.directKey.mods==(MOD_CONTROL|MOD_ALT));
+    triggers.directKey=0x1009;
+    HandoffDeskTick();
+    assert(ctl.options.directKey.key=='K'); // unmappable, local binding survives
+    route={MI_MASTER3,MI_MX_KEYS,2,3,3,1,2};
+    simulated={0,2,3};mapped=1;routeSide=Bottom;
+    HandoffProbe();drain();assert(!sendMode && keyboardModel==MI_MX_KEYS && keyboardFrom==3);
+    HandoffConfigure(win,1,Top);ctl.cooldown=0;
+    hit(0,-500,10);hit(0,-800,100);hit(0,-800,222); // no neighbor in map
+    assert(!ctl.worker && calls==9);
+    hit(1,500,300);hit(1,1079,320);hit(1,1079,440); // local seam
+    assert(!ctl.worker && calls==9);
+    hit(2,1800,500);hit(2,2159,520);hit(2,2159,625);drain();
+    assert(calls==10 && sendMode && mouseTo==3 && keyboardTo==1 && keyboardModel==MI_MX_KEYS);
+    assert(!wcscmp(HandoffStatus(),L"已发送 · 鼠标 3 · 键盘 1"));
+    ctl.cooldown=0;
+    pressed=true;SendMessageW(ctl.receiver,WM_HOTKEY,shortcut,0);
+    assert(ctl.releaseBy);route.mt=1;pressed=false;sample();
+    assert(!ctl.worker && !ctl.releaseBy && calls==10);
+    ctl.recording=true;HandoffDeskDwell(3);assert(HandoffDwell()==0);
+    ctl.recording=false;HandoffDeskTick();assert(HandoffDwell()==3);
+    route.slot=-1;HandoffProbe();assert(!ctl.worker && calls==10);
     HandoffShutdown();DestroyWindow(win);
     puts("Windows handoff control: opt-in, probe, migration, mouse/keyboard bindings, stacked screens, release and concurrent modes passed.");
 }

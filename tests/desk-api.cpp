@@ -1,0 +1,78 @@
+// The real settings file, mirror and C ABI in a temporary profile. No HID,
+// real registry/defaults, OS clipboard, installed monitors or remote traffic.
+#ifndef MI_SHELF_TEST
+#error Compile with -DMI_SHELF_TEST for loopback-only sockets
+#endif
+#include "../shared/desk.h"
+#include "../shared/handoff.h"
+#include "../shared/hub_layout.h"
+#include "../shared/shelf_sync.hpp"
+#include <cassert>
+#include <filesystem>
+#include <iostream>
+#include <fstream>
+
+int main(){
+    namespace fs=std::filesystem;
+    auto folder=fs::temp_directory_path()/("Orbit-test-"+shelf::randomId());
+    auto root=(folder/"Shelf").u8string();
+    auto configure=[&](const std::string& secret){
+        mi_desk_configure(root.c_str(),secret.c_str(),"","MacBook",MI_VERTICAL,1,2);
+    };
+    configure("");
+    assert(mi_desk_self()==0 && !mi_desk_prompt() && mi_desk_count()==2);
+    MIDeskPrefs p{MI_HUB_DEFAULT_ORDER,2,1,0,1};
+    assert(!mi_desk_prefs(&p));
+    assert(mi_desk_set_role(MI_DESK_LOCAL) && mi_desk_set_count(3));
+    assert(mi_desk_set_channel(2,MI_DESK_MOUSE,2));
+    assert(mi_desk_channel(1,MI_DESK_MOUSE)==3 && mi_desk_channel(1,MI_DESK_KEYBOARD)==1);
+    assert(mi_desk_set_channel(1,MI_DESK_MOUSE,2));
+    assert(mi_desk_set_model(MI_DESK_MOUSE,MI_MASTER3));
+    assert(mi_desk_set_channel(0,MI_DESK_MOUSE,3));
+    assert(mi_desk_set_model(MI_DESK_MOUSE,MI_VERTICAL) && mi_desk_channel(0,MI_DESK_MOUSE)==1);
+    assert(mi_desk_set_model(MI_DESK_KEYBOARD,MI_MX_KEYS));
+    assert(mi_desk_set_channel(0,MI_DESK_KEYBOARD,3));
+    assert(mi_desk_set_model(MI_DESK_KEYBOARD,MI_K380) && mi_desk_channel(0,MI_DESK_KEYBOARD)==2);
+    assert(!mi_desk_set_channel(-1,1,1) && !mi_desk_set_channel(0,2,4));
+    assert(!mi_desk_set_model(MI_DESK_KEYBOARD,MI_MASTER3));
+    assert(mi_desk_set_count(2));
+    MIDeskRect screens[]={{0,0,1440,900},{-1200,-2160,3840,2160}};
+    mi_desk_screens(screens,2);
+    assert(mi_desk_set_layout(1) && mi_desk_move(1,1200,-900));
+    auto top=mi_desk_route(3,500,-2160);
+    assert(top.slot==1 && top.ml==1 && top.mt==2 && top.kl==2 && top.kt==1);
+    assert(mi_desk_route(3,500,0).slot==-1 && mi_desk_route(4,500,-1).slot==-1);
+    assert(mi_desk_route(3,-1000,-2160).slot==-1);
+    assert(!mi_desk_prefs(&p));
+    p.units=3;
+    assert(!mi_desk_prefs(&p));
+    assert(mi_desk_collapse(0)==0 && mi_desk_limit(50)==50);
+    mi_desk_stop();
+    configure("");
+    p.units=2;
+    assert(mi_desk_prefs(&p) && p.units==3);
+    assert(mi_desk_collapse(1)==0 && mi_desk_limit(10)==50);
+    assert(mi_desk_role()==MI_DESK_LOCAL && mi_desk_route(3,500,-2160).slot==1);
+    assert(mi_desk_set_model(MI_DESK_MOUSE,MI_MASTER3) && mi_desk_channel(0,MI_DESK_MOUSE)==3);
+    assert(mi_desk_set_model(MI_DESK_KEYBOARD,MI_MX_KEYS) && mi_desk_channel(0,MI_DESK_KEYBOARD)==3);
+    auto key=shelf::randomId();
+    configure(key);
+    assert(mi_desk_set_role(MI_DESK_HOST));
+    mi_desk_clip_toggle(2,0);
+    assert(mi_desk_clip(7)==5 && mi_desk_clip(2)==0);
+    mi_desk_clip_toggle(2,1);
+    assert(mi_desk_clip(0)==0 && mi_desk_clip(5)==5);
+    configure(shelf::randomId());
+    assert(mi_desk_role()==MI_DESK_UNSET && mi_desk_prompt() && !mi_desk_prompt());
+    assert(mi_desk_set_role(MI_DESK_FOLLOW) && mi_desk_self()==-1);
+    mi_desk_stop();
+    configure("");
+    assert(mi_desk_role()==MI_DESK_FOLLOW && mi_desk_self()==-1 && mi_desk_route(0,0,0).slot==-1);
+    mi_desk_stop();
+    std::ifstream f(folder/"OrbitDesk.v1");
+    std::string raw;
+    assert(std::getline(f,raw) && raw.find(key)==std::string::npos);
+    f.close();
+    fs::remove_all(folder);
+    std::cout<<"Profile restart, independent mouse/keyboard channels, stacked 4K display and consent passed.\n";
+}

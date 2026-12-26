@@ -2,6 +2,71 @@
 #include "../windows/settings.cpp"
 #include "../windows/hub_settings.h"
 #include <cassert>
+// Keep the renderer independent of the network, real displays and Logitech HID.
+static int members=3,me=0,spatial=1;
+static MIDeskRect desktop[]={{0,0,4480,1080},{4480,0,1920,1080},{2560,-1080,1920,1080}};
+static int channels[][2]={{2,1},{1,2},{3,3}};
+int mi_desk_count(){return members;}
+int mi_desk_self(){return me;}
+int mi_desk_set_count(int n){members=n;return 1;}
+const char* mi_desk_name(int slot){
+    const char *names[]={"Studio-PC","MacBook Pro","办公室"};
+    return names[slot];
+}
+int mi_desk_online(int slot){return slot<2;}
+int mi_desk_channel(int slot,int kind){return channels[slot][kind-1];}
+int mi_desk_set_channel(int slot,int kind,int value){
+    for(int i=0;i<3;++i)if(channels[i][kind-1]==value){
+        std::swap(channels[i][kind-1],channels[slot][kind-1]);return 1;
+    }
+    return 0;
+}
+int mi_desk_layout(){return spatial;}
+int mi_desk_set_layout(int value){spatial=value;return 1;}
+MIDeskRect mi_desk_bounds(int slot){return desktop[slot];}
+int mi_desk_screen_count(int slot){return slot==0 ? 2 : slot==1 ? 1 : 0;}
+MIDeskRect mi_desk_screen(int slot,int index){
+    return {index==1?2560:0,0,slot==0 && !index?2560:1920,1080};
+}
+int mi_desk_move(int slot,int x,int y){desktop[slot].x=x;desktop[slot].y=y;return 1;}
+int mi_desk_reset_layout(){return 1;}
+uint64_t mi_desk_revision(){return 1;}
+static void testDesk(const CLSID &png){
+    using namespace OrbitDesk;
+    Editor e;
+    e.load();
+    auto render=[&](const WCHAR *file,bool dark,float scale){
+        e.dark=dark;e.scale=scale;
+        Bitmap view(int(e.width*scale),int(e.height*scale),PixelFormat32bppPARGB);
+        {Graphics g(&view);e.paint(g);}
+        assert(view.Save(file,&png,NULL)==Ok);
+        for(int i=0;i<Channel+6*members;++i){
+            if(i>=Group+members && i<Channel)continue;
+            auto r=e.region(i);
+            auto point=e.point(MAKELPARAM(int((r.X+r.Width/2)*scale),int((r.Y+r.Height/2)*scale)));
+            assert(e.hit(point)==i);
+        }
+    };
+    render(L"settings-desk.png",true,1);
+    render(L"settings-desk-light.png",false,1.5f);
+    auto r=e.region(Group+1);
+    e.pressed=Group+1;e.origin={r.X,r.Y};
+    e.finish({r.X-1920*e.zoom,r.Y+1080*e.zoom});
+    assert(desktop[1].x==2560 && desktop[1].y==1080);
+    e.pressed=Group+1;desktop[0].x=40;
+    e.finish({r.X-100,r.Y+5});
+    assert(e.warning && desktop[1].x==2560);
+    e.perform(e.channelId(2,MI_DESK_MOUSE,2));
+    assert(channels[2][0]==2 && channels[0][0]==3 && channels[2][1]==3);
+    e.perform(e.channelId(1,MI_DESK_KEYBOARD,3));
+    assert(channels[1][1]==3 && channels[2][1]==2 && channels[1][0]==1);
+    e.perform(Mapping);assert(!spatial);
+    e.perform(Two);assert(members==2);
+    render(L"settings-desk-two.png",false,1);
+    me=-1;e.load();e.perform(Three);assert(members==2);
+    e.perform(Mapping);assert(!spatial);
+}
+
 int main() {
     // A tab change and a switch travel equally far after the same wall
     // time, irrespective of how many refreshes have elapsed.
@@ -46,34 +111,39 @@ int main() {
                             &handoff);
     };
     const WCHAR ready[]=L"鼠标 2 · 键盘 1 已就绪";
-    const HubHandoffView defaults={0,2,1,1,ready,0,1,0,1,L"Ctrl",L"Ctrl + Alt + K"};
-    const HubHandoffView modes={1,2,1,1,ready,4,1,2,1,L"Ctrl",L"鼠标中键"};
+    const HubHandoffView defaults={0,1,ready,0,1,0,1,L"Ctrl",L"Ctrl + Alt + K",2,3,1,1,
+        L"2 台在线 · 任意设备均可编辑",L"本机 2 → B 1 → C 3",L"本机 1 → B 2 → C 3"};
+    const HubHandoffView modes={1,1,ready,4,1,2,1,L"Ctrl",L"鼠标中键",2,2,0,1,
+        L"2 台在线 · 任意设备均可编辑",L"本机 2 → 对端 1",L"本机 1 → 对端 2"};
     g_set.n += hubRows(defaults);
     int afterHub = g_set.n;
-    // Four displays use 12 rows. LAN and general use another 13 and 8.
-    assert(afterHub-hub+12+13+8<=SETTINGS_MAX_ROWS);
+    // Eight displays use 20 rows. LAN and general use another 13 and 8.
+    assert(afterHub-hub+20+13+8<=SETTINGS_MAX_ROWS);
     assert(g_set.rows[hub+1].id == SID_LAYOUT && g_set.rows[hub+1].enabled);
     assert(g_set.rows[hub+3].id==SID_EDGE && g_set.rows[hub+4].id==SID_TRIGGER_SIZE);
     assert(g_set.rows[hub+5].id==SID_TRIGGER_SCREENS && SID_HUB_OPEN==422);
     assert(!wcscmp(g_set.rows[hub+4].value,L"标准 · 240 × 7"));
     assert(!wcscmp(g_set.rows[hub+5].value,L"全部屏幕"));
-    assert(g_set.rows[hub+6].kind==SR_GROUP);
-    assert(g_set.rows[hub+7].id==SID_HANDOFF && g_set.rows[hub+7].kind==SR_SWITCH);
-    assert(!g_set.rows[hub+7].on && !wcsstr(g_set.rows[hub+7].value,L"Ctrl + Alt + K"));
-    assert(g_set.rows[hub+8].id==SID_HANDOFF_MOUSE && !wcscmp(g_set.rows[hub+8].value,L"MX Vertical"));
-    assert(g_set.rows[hub+9].id==SID_HANDOFF_MOUSE_CHANNEL && !wcscmp(g_set.rows[hub+9].label,L"鼠标通道"));
-    assert(g_set.rows[hub+10].id==SID_HANDOFF_KEYBOARD_CHANNEL && !wcscmp(g_set.rows[hub+10].label,L"键盘通道"));
-    assert(!wcscmp(g_set.rows[hub+9].value,L"本机 2 → 对端 1"));
-    assert(!wcscmp(g_set.rows[hub+10].value,L"本机 1 → 对端 2"));
-    assert(g_set.rows[hub+11].id==SID_HANDOFF_PROBE && !wcscmp(g_set.rows[hub+11].value,ready));
-    assert(g_set.rows[hub+12].kind==SR_GROUP && !wcscmp(g_set.rows[hub+12].label,L"切换方式"));
-    assert(g_set.rows[hub+13].id==SID_HANDOFF_EDGE && !wcscmp(g_set.rows[hub+13].value,L"关闭"));
-    assert(g_set.rows[hub+14].id==SID_HANDOFF_DWELL && !wcscmp(g_set.rows[hub+14].value,L"180 毫秒"));
-    assert(g_set.rows[hub+15].id==SID_HANDOFF_CHORD_EDGE && !wcscmp(g_set.rows[hub+15].value,L"关闭"));
-    assert(g_set.rows[hub+16].id==SID_HANDOFF_CHORD_KEY && !wcscmp(g_set.rows[hub+16].value,L"Ctrl"));
-    assert(g_set.rows[hub+17].id==SID_HANDOFF_DIRECT && g_set.rows[hub+17].kind==SR_SWITCH && g_set.rows[hub+17].on);
-    assert(g_set.rows[hub+18].id==SID_HANDOFF_DIRECT_KEY && !wcscmp(g_set.rows[hub+18].value,L"Ctrl + Alt + K"));
-    for(int i=hub+7;i<=hub+18;++i)if(g_set.rows[i].kind!=SR_GROUP)
+    assert(g_set.rows[hub+7].id==SID_HANDOFF_ROLE && !wcscmp(g_set.rows[hub+7].value,L"创建配置"));
+    assert(g_set.rows[hub+8].id==SID_HANDOFF_DESK && wcsstr(g_set.rows[hub+8].value,L"3 台电脑"));
+    assert(g_set.rows[hub+9].kind==SR_GROUP);
+    assert(g_set.rows[hub+12].id==SID_HANDOFF_KEYBOARD && !wcscmp(g_set.rows[hub+12].value,L"K380"));
+    assert(g_set.rows[hub+10].id==SID_HANDOFF && g_set.rows[hub+10].kind==SR_SWITCH);
+    assert(!g_set.rows[hub+10].on && !wcsstr(g_set.rows[hub+10].value,L"Ctrl + Alt + K"));
+    assert(g_set.rows[hub+11].id==SID_HANDOFF_MOUSE && !wcscmp(g_set.rows[hub+11].value,L"MX Vertical"));
+    assert(g_set.rows[hub+13].id==SID_HANDOFF_MOUSE_CHANNEL && !wcscmp(g_set.rows[hub+13].label,L"鼠标通道"));
+    assert(g_set.rows[hub+14].id==SID_HANDOFF_KEYBOARD_CHANNEL && !wcscmp(g_set.rows[hub+14].label,L"键盘通道"));
+    assert(!wcscmp(g_set.rows[hub+13].value,L"本机 2 → B 1 → C 3"));
+    assert(!wcscmp(g_set.rows[hub+14].value,L"本机 1 → B 2 → C 3"));
+    assert(g_set.rows[hub+15].id==SID_HANDOFF_PROBE && !wcscmp(g_set.rows[hub+15].value,ready));
+    assert(g_set.rows[hub+16].kind==SR_GROUP && !wcscmp(g_set.rows[hub+16].label,L"切换方式"));
+    assert(g_set.rows[hub+17].id==SID_HANDOFF_EDGE && !wcscmp(g_set.rows[hub+17].value,L"关闭"));
+    assert(g_set.rows[hub+18].id==SID_HANDOFF_DWELL && !wcscmp(g_set.rows[hub+18].value,L"180 毫秒"));
+    assert(g_set.rows[hub+19].id==SID_HANDOFF_CHORD_EDGE && !wcscmp(g_set.rows[hub+19].value,L"关闭"));
+    assert(g_set.rows[hub+20].id==SID_HANDOFF_CHORD_KEY && !wcscmp(g_set.rows[hub+20].value,L"Ctrl"));
+    assert(g_set.rows[hub+21].id==SID_HANDOFF_DIRECT && g_set.rows[hub+21].kind==SR_SWITCH && g_set.rows[hub+21].on);
+    assert(g_set.rows[hub+22].id==SID_HANDOFF_DIRECT_KEY && !wcscmp(g_set.rows[hub+22].value,L"Ctrl + Alt + K"));
+    for(int i=hub+7;i<=hub+22;++i)if(g_set.rows[i].kind!=SR_GROUP)
         assert(g_set.rows[i].enabled && g_set.rows[i].id>=SID_HANDOFF && g_set.rows[i].id<SID_HANDOFF_END);
     for(int i=hub;i<afterHub;++i)if(g_set.rows[i].id)
         for(int j=0;j<i;++j)assert(g_set.rows[i].id!=g_set.rows[j].id);
@@ -129,6 +199,7 @@ int main() {
         drawSettings(g,g_set.w,h,g_set.scale);
     }
     CLSID png={0x557cf406,0x1a04,0x11d3,{0x9a,0x73,0,0,0xf8,0x1e,0xf3,0x2e}};
+    testDesk(png);
     assert(canvas.Save(L"settings.png",&png,NULL)==Ok);
     g_set.tab=STAB_HUB;
     g_set.tabPosition=STAB_HUB;
@@ -141,37 +212,42 @@ int main() {
     }
     assert(last==afterHub-1 && nextFocus(g_set.n,-1)==last);
     assert(g_set.h==h && g_set.maxOffset>0);
-    assert(g_set.rowDip[hub+9].bottom==g_set.rowDip[hub+10].top);
-    assert(S(g_set.rowDip[hub+13].bottom)<=h); // First mode is visible without scrolling.
+    assert(g_set.rowDip[hub+13].bottom==g_set.rowDip[hub+14].top);
+    assert(S(g_set.rowDip[hub+12].bottom)<=h); // Both model pickers are visible.
     assert(hitRow(NULL,S(500),S(TITLE_H-1))==-1);
     {
         Graphics g(&canvas);
         drawSettings(g,g_set.w,h,g_set.scale);
     }
     assert(canvas.Save(L"settings-hub.png",&png,NULL)==Ok);
-    assert(hubRows({1,1,2,3,L"检测中…",1,3,3,0,L"鼠标侧键",L"F8"})==afterHub-hub);
-    assert(g_set.rows[hub+7].on && !wcscmp(g_set.rows[hub+8].value,L"MX Master 3"));
-    assert(!wcscmp(g_set.rows[hub+9].value,L"本机 1 → 对端 2"));
-    assert(!wcscmp(g_set.rows[hub+10].value,L"本机 2 → 对端 1"));
-    assert(wcsstr(g_set.rows[hub+13].value,L"左边缘") && wcsstr(g_set.rows[hub+15].value,L"上边缘"));
-    assert(!wcscmp(g_set.rows[hub+14].value,L"500 毫秒") && !wcscmp(g_set.rows[hub+16].value,L"鼠标侧键"));
-    assert(!g_set.rows[hub+17].on && g_set.rows[hub+18].enabled && !wcscmp(g_set.rows[hub+18].value,L"F8"));
+    assert(hubRows({1,3,L"检测中…",1,3,3,0,L"鼠标侧键",L"F8",4,2,0,2,
+        L"2 台在线",L"本机 1 → 对端 2",L"本机 2 → 对端 1"})==afterHub-hub);
+    assert(!wcscmp(g_set.rows[hub+12].value,L"MX Keys"));
+    assert(g_set.rows[hub+10].on && !wcscmp(g_set.rows[hub+11].value,L"MX Master 3"));
+    assert(!wcscmp(g_set.rows[hub+13].value,L"本机 1 → 对端 2"));
+    assert(!wcscmp(g_set.rows[hub+14].value,L"本机 2 → 对端 1"));
+    assert(wcsstr(g_set.rows[hub+17].value,L"左边缘") && wcsstr(g_set.rows[hub+19].value,L"上边缘"));
+    assert(!wcscmp(g_set.rows[hub+18].value,L"500 毫秒") && !wcscmp(g_set.rows[hub+20].value,L"鼠标侧键"));
+    assert(!g_set.rows[hub+21].on && g_set.rows[hub+22].enabled && !wcscmp(g_set.rows[hub+22].value,L"F8"));
     assert(handoffDwellIndex(0)==0 && handoffDwellIndex(2)==2 && handoffDwellIndex(4)==1);
     assert(handoffEdgeIndex(-1)==0 && handoffEdgeIndex(5)==0);
+    auto mapped=modes;mapped.mapped=1;
+    assert(hubRows(mapped)==afterHub-hub);
+    assert(!wcscmp(g_set.rows[hub+17].value,L"按屏幕摆放") && !wcscmp(g_set.rows[hub+19].value,L"按屏幕摆放"));
     assert(hubRows(modes)==afterHub-hub);
-    assert(!wcscmp(g_set.rows[hub+9].value,L"本机 2 → 对端 1"));
-    assert(!wcscmp(g_set.rows[hub+10].value,L"本机 1 → 对端 2"));
-    assert(!wcscmp(g_set.rows[hub+11].value,ready));
-    assert(wcsstr(g_set.rows[hub+13].value,L"下边缘") && wcsstr(g_set.rows[hub+15].value,L"右边缘"));
-    assert(!wcscmp(g_set.rows[hub+16].value,L"Ctrl") && !wcscmp(g_set.rows[hub+18].value,L"鼠标中键"));
+    assert(!wcscmp(g_set.rows[hub+13].value,L"本机 2 → 对端 1"));
+    assert(!wcscmp(g_set.rows[hub+14].value,L"本机 1 → 对端 2"));
+    assert(!wcscmp(g_set.rows[hub+15].value,ready));
+    assert(wcsstr(g_set.rows[hub+17].value,L"下边缘") && wcsstr(g_set.rows[hub+19].value,L"右边缘"));
+    assert(!wcscmp(g_set.rows[hub+20].value,L"Ctrl") && !wcscmp(g_set.rows[hub+22].value,L"鼠标中键"));
     computeSize();
     auto renderModes=[&](Bitmap &view,const WCHAR *path) {
-        movePage(NULL,float(g_set.rowDip[hub+6].top-TITLE_H-PAD_TOP));
+        movePage(NULL,float(g_set.rowDip[hub+11].top-TITLE_H-PAD_TOP));
         const float offset=g_set.offset,scale=scOf(NULL);
         assert(offset>0 && offset<g_set.maxOffset);
         computeSize(); // A settings refresh must preserve the visible mode rows.
         assert(g_set.offset==offset && g_set.targetOffset==offset);
-        for(int i=hub+7;i<=hub+18;++i) {
+        for(int i=hub+11;i<=hub+22;++i) {
             const RECT r=g_set.rowDip[i];
             assert(r.top-offset>=TITLE_H && r.bottom-offset<=TITLE_H+g_set.viewportHeight);
             const int y=int(((r.top+r.bottom)/2-offset)*scale);

@@ -121,15 +121,8 @@ void enumeratePorts(MIHandoff *s,std::map<DEVINST,Device> &devices) {
         const int n=caps.OutputReportByteLength;
         if((caps.UsagePage!=0xff00 && caps.UsagePage!=0xff43) || caps.InputReportByteLength!=n ||
            !(((caps.Usage&255)==1 && n==7) || ((caps.Usage&255)==2 && n==20)))continue;
-        int hint=0;
-        switch(attr.ProductID){
-            case 0xb342: hint=MI_K380;break;
-            case 0xb020: hint=MI_VERTICAL;break;
-            case 0xb023: hint=MI_MASTER3;break;
-            case 0xc52b: case 0xc532: break;
-            default:continue;
-        }
-        if(!mi_handoff_accepts(s,hint))continue;
+        const int hint=mi_handoff_model(attr.ProductID);
+        if(hint<0 || !mi_handoff_accepts(s,hint))continue;
         DEVINST parent;
         if(CM_Get_Parent(&parent,item.DevInst,0)!=CR_SUCCESS)continue;
         auto &d=devices[parent];
@@ -148,7 +141,7 @@ void enumeratePorts(MIHandoff *s,std::map<DEVINST,Device> &devices) {
 void discover(MIHandoff *s,std::map<DEVINST,Device> &devices,bool keyboard) {
     for(auto &entry:devices){
         auto &d=entry.second;
-        if((d.hint==MI_K380)!=keyboard)continue;
+        if((d.hint==s->keyboard)!=keyboard)continue;
         int n=d.ports[1].length?20:d.ports[0].length;
         if(!n)continue;
         if(d.hint){

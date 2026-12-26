@@ -1026,6 +1026,7 @@ static LRESULT CALLBACK pickProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
 }
 
 int PickBox(HWND owner, const WCHAR *title, const WCHAR *const *items, int n, int sel) {
+    if (g_pick.used) return -1;
     if (!g_pickClassReady) {
         GdiplusStartupInput gsi;
         ULONG_PTR token = 0;
@@ -1076,7 +1077,7 @@ int PickBox(HWND owner, const WCHAR *title, const WCHAR *const *items, int n, in
     HWND h = CreateWindowExW(WS_EX_TOOLWINDOW, PICK_CLASS, L"",
                              WS_POPUP, x, y, g_pick.w, g_pick.h,
                              owner, NULL, GetModuleHandleW(NULL), NULL);
-    if (!h) return -1;
+    if (!h) {g_pick.used=FALSE; return -1;}
 
     {
         HMODULE dw = LoadLibraryW(L"dwmapi.dll");
@@ -1096,15 +1097,18 @@ int PickBox(HWND owner, const WCHAR *title, const WCHAR *const *items, int n, in
     SetForegroundWindow(h);
 
     MSG msg;
-    while (!g_pick.done && GetMessageW(&msg, NULL, 0, 0) > 0) {
+    while (!g_pick.done && IsWindow(h)) {
+        int result=GetMessageW(&msg,NULL,0,0);
+        if(result<=0){if(!result)PostQuitMessage((int)msg.wParam);break;}
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
     if (IsWindow(h)) DestroyWindow(h);
 
-    int r = g_pick.sel;
+    int r = g_pick.done ? g_pick.sel : -1;
     g_pick.used = FALSE;
     return r;
 }
 
 #include "handoff_record.h"
+#include "desk_editor.h"

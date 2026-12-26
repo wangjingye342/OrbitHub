@@ -24,6 +24,11 @@ static DWORD limit;
 static int online, enabled, changed, choice, listenerReady, registered;
 static int cleanupCount,hudResetCount;
 static uint64_t sequence=123;
+static int desired=MI_CLIP_IMAGE|MI_CLIP_TEXT|MI_CLIP_FILES;
+int mi_desk_clip(int authorized){return desired & authorized;}
+void mi_desk_clip_toggle(int kind,int on){
+    if(on)desired|=kind;else desired&=~kind;
+}
 
 // Only clipboard preferences survive a simulated restart. The current
 // relationship is supplied by the test, independent of the stored consent.
@@ -66,7 +71,7 @@ void ClipHud_Reset(void){assert(!enabled);hudResetCount++;}
 void mi_clip_changed(uint64_t s){assert(enabled && s==sequence);changed++;}
 void mi_clip_configure_content(const char *code,const char *peer,int port,int mb,int mask,
                                MIClipSequence seq,MIClipReadAny read,MIClipWriteAny write){
-    assert(g_linkOn && online && registered && mask && mask==grants());
+    assert(g_linkOn && online && registered && mask && mask==(grants()&desired));
     assert(!strcmp(code,pairingCode) && !strcmp(peer,ip) && port==g_linkPort && mb==(int)limit);
     assert(seq==ImageClip_Sequence && read==ImageClip_ReadAny && write==ImageClip_WriteAny);
     enabled=mask;
@@ -90,7 +95,8 @@ static void checkRows(int mask,int ready){
         assert(r->on==!!(mask&(1<<i)) && r->enabled==(r->on || ready));
     }
     assert(rows[4].id==SID_CLIP_LIMIT && !rows[5].enabled && rows[5].value[0]);
-    assert(wcsstr(rows[3].value,L"合计 50 MB 以内自动发送，超出需确认"));
+    if((grants()&~mask)&MI_CLIP_FILES)assert(wcsstr(rows[3].value,L"暂停"));
+    else assert(wcsstr(rows[3].value,L"合计 50 MB 以内自动发送，超出需确认"));
     assert(!wcscmp(rows[4].label,L"单张图片上限"));
 }
 static void restart(void){
@@ -130,6 +136,19 @@ int main(void){
     click(SID_FILES_SYNC);assert(!enabled && !registered && !grants());
     click(SID_TEXT_SYNC);restart();assert(enabled==MI_CLIP_TEXT);
     click(SID_IMAGE_SYNC);click(SID_FILES_SYNC);restart();checkRows(all,1);
+
+    // A remote pause arriving just before a local copy must stop the old
+    // transport immediately. The local consent survives and one click resumes.
+    desired&=~MI_CLIP_FILES;sequence++;clipChanged();
+    assert(!enabled && grants()==all && changed==1);
+    clipTick();checkRows(all&~MI_CLIP_FILES,1);
+    click(SID_FILES_SYNC);assert(desired==all && enabled==all);
+    desired&=~MI_CLIP_TEXT;clipTick();checkRows(all&~MI_CLIP_TEXT,1);
+    desired|=MI_CLIP_TEXT;clipTick();checkRows(all,1);
+    // An explicit local disable revokes consent even across a restart.
+    click(SID_TEXT_SYNC);assert(!(grants()&MI_CLIP_TEXT));
+    desired|=MI_CLIP_TEXT;restart();assert(enabled==(all&~MI_CLIP_TEXT));
+    click(SID_TEXT_SYNC);assert(enabled==all);
 
     // Dormant or preexisting contents must not be replayed on connection.
     online=0;sequence++;clipChanged();assert(!enabled && !registered && grants()==all);

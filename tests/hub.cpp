@@ -44,6 +44,19 @@ static const char *fakeKey="0123456789abcdef0123456789abcdef";
 static bool online=true;
 static string configured,hint;
 extern "C" {
+int HandoffLocal(){return 2;}
+int HandoffKeyboardLocal(){return 1;}
+int HandoffMouse(){return 1;}
+int HandoffDwell(){return 1;}
+void HandoffDeskDwell(int){}
+void HandoffDeskTick(){}
+void HandoffDeskPrompt(HWND){assert(false);}
+void mi_desk_configure(const char*,const char*,const char*,const char*,int,int,int){}
+void mi_desk_screens(const MIDeskRect*,int){}
+void mi_desk_stop(){}
+int mi_desk_prompt(){return 0;}
+int mi_desk_prefs(MIDeskPrefs*){return 0;}
+int mi_desk_hover(int v){return v;}
 BOOL PopupIsOpen(void){return FALSE;}
 void PopupDismiss(void){}
 void PopupGetTheme(UiTheme *t){t->dark=TRUE;}

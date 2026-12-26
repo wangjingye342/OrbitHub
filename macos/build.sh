@@ -30,7 +30,7 @@ xcrun clang -O2 -target "$ARCH-apple-macos12.0" -c ../shared/clipboard.c -o "$ob
 xcrun clang -O2 -target "$ARCH-apple-macos12.0" -c ../shared/pair.c -o "$obj/pair.o"
 xcrun clang -O2 -target "$ARCH-apple-macos12.0" -c ../shared/monocypher/monocypher.c -o "$obj/monocypher.o"
 xcrun clang -O2 -fobjc-arc -target "$ARCH-apple-macos12.0" -c Sources/HDR.m -o "$obj/HDR.o"
-for file in shelf shelf_sync shelf_store; do
+for file in shelf shelf_sync shelf_store desk; do
     xcrun clang++ -std=c++17 -O2 -target "$ARCH-apple-macos12.0" -c "../shared/$file.cpp" -o "$obj/$file.o"
 done
 swiftc -O -import-objc-header ../shared/wire.h "$obj"/*.o \

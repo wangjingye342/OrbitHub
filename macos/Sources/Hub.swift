@@ -163,7 +163,7 @@ final class HubHotKey {
         guard let key = shortcut.key else { return }
         register(key:key, identity:1, kind:UInt32(kEventHotKeyPressed))
     }
-    func applyHandoff(_ binding:HandoffBinding) {
+    func applyHandoff(_ binding:HandoffBinding, identity:UInt32 = 2) {
         stop()
         guard binding.validDirect, let key = binding.key else { return }
         var flags: UInt32 = 0
@@ -171,7 +171,7 @@ final class HubHotKey {
         if binding.modifiers.contains(.option) { flags |= UInt32(optionKey) }
         if binding.modifiers.contains(.command) { flags |= UInt32(cmdKey) }
         if binding.modifiers.contains(.shift) { flags |= UInt32(shiftKey) }
-        register(key:UInt32(key), identity:2, kind:UInt32(kEventHotKeyReleased), flags:flags)
+        register(key:UInt32(key), identity:identity, kind:UInt32(kEventHotKeyReleased), flags:flags)
     }
     private func register(key:UInt32, identity:UInt32, kind:UInt32,
                           flags:UInt32 = UInt32(controlKey | optionKey)) {
@@ -399,6 +399,7 @@ final class HubShelf {
         .appendingPathComponent("cn.monitorinput.switcher/Shelf", isDirectory: true)
     private let root: String
     private var key = ""
+    private let computerName = ProcessInfo.processInfo.hostName
     private var revision: UInt64?
     private(set) var items: [HubFile] = []
     private(set) var mode = HubSharing.local
@@ -474,6 +475,18 @@ final class HubShelf {
             started = true
         }
         mi_shelf_configure(root, key, hint)
+        #if !HUB_PREVIEW
+        // Profiles use a separate scope. Never start sharing files as a side
+        // effect of choosing a profile role.
+        var secret = mode == .group ? key : ""
+        if secret.isEmpty && Store.linkEnabled && !Self.binding.isEmpty {
+            secret = Self.cleanKey(Self.copy(mi_shelf_pair_key(Store.code))) ?? ""
+        }
+        let options = HandoffOptions()
+        let legacy = options.channels
+        mi_desk_configure(root,secret,mode == .group || !Link.online ? "" : Link.peerIp,
+                          computerName,options.mouse.rawValue,legacy.mouse,legacy.keyboard)
+        #endif
         if mi_shelf_pending_imports() == 0 {
             releaseGrants()
             if watchingImports {
@@ -494,7 +507,11 @@ final class HubShelf {
         grantedURLs.removeAll()
     }
     func stop() {
-        if started { mi_shelf_stop(); started = false }
+        if started {
+            mi_desk_stop()
+            mi_shelf_stop()
+            started = false
+        }
         releaseGrants()
         watchingImports = false
     }
@@ -2389,16 +2406,101 @@ final class DesktopHub {
 
     func start() {
         hotKey.action = { [weak self] in self?.toggle() }
-        handoff.excludedScreen = { [weak self] in self?.blockedID }
+        // Display-input hints are advisory. An old peerActive value must
+        // not suppress a real local pointer on an active extended display.
         handoff.panelBusy = { [weak self] in self?.panel != nil || self?.modal == true }
-        handoff.reservedArea = { [weak self] point in
-            guard let self else { return false }
-            return self.targets.contains { $0.anchor.hit(point,mode:self.triggerMode,size:self.triggerSize) }
-        }
         shelf.update()
         applyPreferences()
         handoff.start()
     }
+    // The first connection chooses an initial source. Once joined, edits
+    // from any member flow through the shared per-field merge.
+    private var profileRevision: UInt64?
+    private(set) var profileWarning = ""
+    var profileChanged: (() -> Void)?
+    func syncDesk(allowPrompt:Bool = false) {
+        #if !HUB_PREVIEW
+        guard !modal && !handoff.recording && !handoff.busy && NSApp.modalWindow == nil else { return }
+        if allowPrompt && !Permissions.guideVisible && !visible && mi_desk_prompt() != 0 {
+            modal = true
+            let prompt = NSAlert()
+            prompt.messageText = "选择设置来源"
+            prompt.informativeText = "首次使用请选择「创建配置」，其他电脑选择「加入并同步」。加入后，每台电脑都能调整工具台、屏幕排列、切换方式和自动收拢，也能暂停或恢复已授权的剪贴板类型。剪贴板授权和键鼠总开关由本机控制。"
+            prompt.addButton(withTitle:"创建配置")
+            prompt.addButton(withTitle:"加入并同步")
+            prompt.addButton(withTitle:"仅本机").keyEquivalent = "\u{1b}"
+            NSApp.activate(ignoringOtherApps:true)
+            let result = prompt.runModal()
+            modal = false
+            let role = result == .alertFirstButtonReturn ? MI_DESK_HOST :
+                       result == .alertSecondButtonReturn ? MI_DESK_FOLLOW : MI_DESK_LOCAL
+            _ = mi_desk_set_role(Int32(role))
+        }
+        let options = handoff.options
+        let modules = preferences.modules
+        let delays = HandoffOptions.delays
+        var shared = MIDeskPrefs(order:modules.order,units:modules.shelfUnits,
+                                 size:Int32(preferences.triggerSize.rawValue),
+                                 shortcut:Int32(preferences.shortcut.rawValue),
+                                 dwell:Int32(delays.firstIndex(of:options.delay) ?? 1))
+        var redraw = false, triggersChanged = false, reload = false
+        if mi_desk_prefs(&shared) != 0 {
+            let updated = HubModules(order:shared.order,shelfUnits:shared.units)
+            if updated != modules {
+                preferences.modules = updated
+                if visible && surface?.isDragging != true { closeImmediately() }
+                reload = true
+            }
+            if let size = HubTriggerSize(rawValue:Int(shared.size)), size != preferences.triggerSize {
+                preferences.triggerSize = size
+                redraw = true
+            }
+            if let hot = HubShortcut(rawValue:Int(shared.shortcut)), hot != preferences.shortcut {
+                preferences.shortcut = hot
+                redraw = true
+            }
+            let index = Int(shared.dwell)
+            if delays.indices.contains(index), options.delay != delays[index] {
+                options.delay = delays[index]
+                triggersChanged = true
+            }
+        }
+        let code: Int32 = preferences.hover == .notch ? 2 : preferences.hover == .off ? 1 : 0
+        let hover = mi_desk_hover(code)
+        let mode: HubHover = hover == 1 ? .off : hover == 2 ? .notch : .automatic
+        if mode != preferences.hover {
+            preferences.hover = mode
+            redraw = true
+        }
+        let collapse = mi_desk_collapse(Store.collapseDesktop ? 1 : 0) != 0
+        if collapse != Store.collapseDesktop {
+            Store.collapseDesktop = collapse
+            reload = true
+        }
+        let limit = Int(mi_desk_limit(Int32(ClipboardSync.limitMB)))
+        if ClipboardPreferences.sizes.contains(limit), limit != ClipboardSync.limitMB {
+            ClipboardSync.limitMB = limit
+            reload = true
+        }
+        var keys = options.portable
+        if mi_desk_triggers(&keys) != 0 {
+            let prior = profileWarning
+            profileWarning = options.merge(keys,toolbar:preferences.shortcut)
+            triggersChanged = true
+            if prior != profileWarning { reload = true }
+        }
+        let revision = mi_desk_revision()
+        if profileRevision != revision {
+            profileRevision = revision
+            handoff.invalidateGesture()
+            reload = true
+        }
+        if redraw { applyPreferences() }
+        if triggersChanged { handoff.configure() }
+        if redraw || triggersChanged || reload { profileChanged?() }
+        #endif
+    }
+
     private func startPulse() {
         guard pulse == nil else { return }
         let timer = Timer(timeInterval: 0.055, repeats: true) { [weak self] _ in self?.sample() }
@@ -2442,7 +2544,14 @@ final class DesktopHub {
         triggerMode = preferences.hover
         triggerSize = preferences.triggerSize
         let selected = preferences.triggerScreens
-        handoff.updateScreens(triggerScreens, selected:selected)
+        handoff.updateScreens(triggerScreens, selected:handoff.options.triggerScreens)
+        #if !HUB_PREVIEW
+        let displays = triggerScreens.map { screen -> MIDeskRect in
+            let f = screen.anchor.frame
+            return MIDeskRect(x:Int32(f.minX),y:Int32(-f.maxY),w:Int32(f.width),h:Int32(f.height))
+        }
+        displays.withUnsafeBufferPointer { mi_desk_screens($0.baseAddress,Int32($0.count)) }
+        #endif
         targets = triggerScreens.filter { $0.matches(selected, mode:triggerMode) }
         if hoverActivated && visible { dismiss() }
         updateIcon()
@@ -2543,6 +2652,10 @@ final class DesktopHub {
             return
         }
         guard !suppressUntilLeave else { return }
+        if handoff.ownsTopEdge(point) {
+            cancelDwell()
+            return
+        }
         // Check the live location at the deadline, even if the pointer
         // stopped moving. A drag may enter immediately.
         if NSEvent.pressedMouseButtons & 1 != 0 || (dwelled && lastTrigger == screen.anchor.frame) {
@@ -2672,6 +2785,7 @@ final class DesktopHub {
         let editor = HubLayoutEditor(preferences.modules,inputCount:Config.inputs.count)
         if let modules = editor.run() { preferences.modules = modules }
         modal = false
+        syncDesk()
     }
     private func invoke(_ action: HubAction) {
         temporary = false

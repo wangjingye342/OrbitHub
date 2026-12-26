@@ -462,6 +462,183 @@ private final class HandoffRecorder: NSObject, NSWindowDelegate {
     }
 }
 
+// MARK: - 设备与屏幕
+
+// The map uses top-left coordinates on both platforms. Individual displays
+// retain their OS positions, so only a complete computer can move.
+struct DeskComputer {
+    let slot: Int32
+    let name: String
+    let local: Bool
+    let online: Bool
+    let rect: NSRect
+    let screens: [NSRect]
+    let channels: HandoffChannels
+    var short: String { local ? "本机" : "设备 \(slot+1)" }
+    var label: String { local ? "本机" : name.isEmpty ? short : name }
+
+    static func read() -> [DeskComputer] {
+        #if HUB_PREVIEW
+        return [
+            DeskComputer(slot:0,name:"工作室",local:false,online:true,
+                rect:NSRect(x:0,y:0,width:4480,height:1080),
+                screens:[NSRect(x:0,y:0,width:1920,height:1080),NSRect(x:1920,y:0,width:2560,height:1080)],
+                channels:HandoffChannels(mouse:2,keyboard:1)),
+            DeskComputer(slot:1,name:"MacBook",local:true,online:true,
+                rect:NSRect(x:4480,y:0,width:1728,height:1117),
+                screens:[NSRect(x:0,y:0,width:1728,height:1117)],channels:HandoffChannels(mouse:1,keyboard:2)),
+            DeskComputer(slot:2,name:"书房",local:false,online:false,
+                rect:NSRect(x:4480,y:1117,width:1920,height:1080),
+                screens:[NSRect(x:0,y:0,width:1920,height:1080)],channels:HandoffChannels(mouse:3,keyboard:3))
+        ]
+        #else
+        let own = mi_desk_self()
+        func rect(_ value:MIDeskRect) -> NSRect {
+            NSRect(x:CGFloat(value.x),y:CGFloat(value.y),width:CGFloat(value.w),height:CGFloat(value.h))
+        }
+        return (0..<mi_desk_count()).map { slot in
+            let desktop = rect(mi_desk_bounds(slot))
+            let screens = (0..<mi_desk_screen_count(slot)).map { rect(mi_desk_screen(slot,$0)) }
+            let name = String(validatingUTF8:mi_desk_name(slot)) ?? ""
+            return DeskComputer(slot:slot,name:name,local:slot == own,online:mi_desk_online(slot) != 0,
+                rect:desktop,screens:screens,channels:HandoffChannels(
+                    mouse:mi_desk_channel(slot,Int32(MI_DESK_MOUSE)),
+                    keyboard:mi_desk_channel(slot,Int32(MI_DESK_KEYBOARD))))
+        }
+        #endif
+    }
+}
+
+final class DeskMapView: NSView {
+    let computers: [DeskComputer]
+    var move: ((Int32,Int32,Int32) -> Void)?
+    var ended: (() -> Void)?
+    var selection: Int32? { didSet { needsDisplay = true } }
+    private var origin: NSPoint?
+    private var delta = NSPoint.zero
+    var dragging: Bool { origin != nil }
+    override var acceptsFirstResponder: Bool { true }
+    override var isFlipped: Bool { true }
+    private var desktop: NSRect { computers.reduce(NSRect.null) { $0.union($1.rect) } }
+    private var scale: CGFloat {
+        min((bounds.width-48)/max(1,desktop.width),(bounds.height-26)/max(1,desktop.height))
+    }
+
+    init(_ computers:[DeskComputer]) {
+        self.computers = computers
+        super.init(frame:.zero)
+        heightAnchor.constraint(equalToConstant:164).isActive = true
+        setAccessibilityElement(true)
+        setAccessibilityRole(.group)
+        setAccessibilityLabel("屏幕排列。按数字选择设备，方向键移动。")
+        toolTip = "拖动整台电脑，或按数字选择设备，用方向键移动。只改变跨电脑切换位置。"
+    }
+    required init?(coder:NSCoder) { fatalError() }
+
+    func frame(for computer:DeskComputer,screen:NSRect) -> NSRect {
+        let offset = selection == computer.slot ? delta : .zero
+        return NSRect(x:bounds.midX+(computer.rect.minX+screen.minX-desktop.midX)*scale+offset.x,
+                      y:bounds.midY+(computer.rect.minY+screen.minY-desktop.midY)*scale+offset.y,
+                      width:screen.width*scale,height:screen.height*scale)
+    }
+    private func monitors(_ computer:DeskComputer) -> [NSRect] {
+        let screens = computer.screens.isEmpty ? [NSRect(origin:.zero,size:computer.rect.size)] : computer.screens
+        return screens.map { frame(for:computer,screen:$0) }
+    }
+    override func draw(_ dirtyRect:NSRect) {
+        let g = Glass(dark:effectiveAppearance.bestMatch(from:[.aqua,.darkAqua]) == .darkAqua)
+        let area = bounds.insetBy(dx:12,dy:4)
+        g.flat(area,9,g.ink.withAlphaComponent(0.035))
+        NSGraphicsContext.saveGraphicsState()
+        defer { NSGraphicsContext.restoreGraphicsState() }
+        NSBezierPath(roundedRect:area,xRadius:9,yRadius:9).addClip()
+        for computer in computers.sorted(by:{ $0.slot != selection && $1.slot == selection }) {
+            let frames = monitors(computer)
+            let selected = selection == computer.slot
+            let tint = computer.local ? g.accent : g.sub
+            for frame in frames where frame.width > 4 && frame.height > 4 {
+                let box = frame.insetBy(dx:1.8,dy:1.8)
+                let stroke = selected ? g.accent : tint.withAlphaComponent(computer.online ? 0.52 : 0.26)
+                if selected && dragging {
+                    g.floatingSurface(box,radius:7,fill:g.color(g.dark ? 0x36435a : 0xdeeafc),edge:stroke)
+                } else {
+                    g.flat(box,min(7,min(box.width,box.height)/3),
+                           tint.withAlphaComponent(computer.local ? 0.16 : 0.085),stroke)
+                }
+            }
+            guard let screen = frames.max(by:{ $0.width * $0.height < $1.width * $1.height }),
+                  screen.width > 20, screen.height > 15 else { continue }
+            let style = NSMutableParagraphStyle()
+            style.alignment = .center
+            style.lineBreakMode = .byTruncatingTail
+            let ordinal = String(computer.slot+1)
+            let title = computer.label == "电脑 " + ordinal ? computer.label : ordinal + "  " + computer.label
+            let text = screen.width < 65 ? String(computer.slot+1) : title
+            let attrs:[NSAttributedString.Key:Any] = [
+                .font:NSFont.systemFont(ofSize:11.5,weight:.semibold),
+                .foregroundColor:computer.local ? g.accent : g.ink, .paragraphStyle:style]
+            let size = (text as NSString).size(withAttributes:attrs)
+            (text as NSString).draw(in:NSRect(x:screen.minX+6,y:screen.midY-size.height/2,
+                width:screen.width-12,height:size.height+1),withAttributes:attrs)
+        }
+    }
+    override func resetCursorRects() {
+        if move != nil { addCursorRect(bounds.insetBy(dx:12,dy:4),cursor:.openHand) }
+    }
+    override func mouseDown(with event:NSEvent) {
+        guard move != nil else { return }
+        let p = convert(event.locationInWindow,from:nil)
+        guard let device = computers.first(where:{ monitors($0).contains(where:{ $0.contains(p) }) }) else { return }
+        window?.makeFirstResponder(self)
+        origin = p
+        selection = device.slot
+        delta = .zero
+        needsDisplay = true
+    }
+    override func mouseDragged(with event:NSEvent) {
+        guard let origin else { return }
+        let p = convert(event.locationInWindow,from:nil)
+        delta = NSPoint(x:p.x-origin.x,y:p.y-origin.y)
+        NSCursor.closedHand.set()
+        needsDisplay = true
+    }
+    override func mouseUp(with event:NSEvent) {
+        guard origin != nil, let computer = computers.first(where:{ $0.slot == selection }) else { return }
+        defer { ended?() }
+        let offset = delta
+        origin = nil
+        delta = .zero
+        needsDisplay = true
+        NSCursor.arrow.set()
+        guard hypot(offset.x,offset.y) > 3 && scale > 0 else { return }
+        submit(computer,offset.x/scale,offset.y/scale)
+    }
+    override func keyDown(with event:NSEvent) {
+        guard move != nil else { return }
+        if let digit = Int32(event.charactersIgnoringModifiers ?? ""), (1...3).contains(digit),
+           computers.contains(where:{ $0.slot == digit-1 }) {
+            selection = digit-1
+            needsDisplay = true
+            return
+        }
+        if event.keyCode == 53 { origin = nil; delta = .zero; selection = nil; needsDisplay = true; ended?(); return }
+        guard let computer = computers.first(where:{ $0.slot == selection }) else { super.keyDown(with:event); return }
+        let step = event.modifierFlags.contains(.shift) ? CGFloat(64) : max(computer.rect.width,computer.rect.height)
+        switch event.keyCode {
+        case 123: submit(computer,-step,0)
+        case 124: submit(computer,step,0)
+        case 125: submit(computer,0,step)
+        case 126: submit(computer,0,-step)
+        default: super.keyDown(with:event)
+        }
+    }
+    private func submit(_ computer:DeskComputer,_ x:CGFloat,_ y:CGFloat) {
+        let left = computer.rect.minX+x, top = computer.rect.minY+y
+        guard abs(left) <= 1_000_000 && abs(top) <= 1_000_000 else { return }
+        move?(computer.slot,Int32(left.rounded()),Int32(top.rounded()))
+    }
+}
+
 // MARK: - 设置窗口
 
 final class SettingsWindowController: NSObject, NSWindowDelegate {
@@ -487,6 +664,9 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     private var peerDetailLabel: NSTextField?
     private var clipboardToggles: [ClipboardKind: ClosureToggle] = [:]
     private weak var clipboardStatus: NSTextField?
+    private weak var pausedClipboard: NSTextField?
+    private weak var pausedRow: NSView?
+    private weak var collapseControl: ClosureToggle?
     private var mirrorStatusLabel: NSTextField?
     private var mirrorBtn: NSButton?
     private weak var preferredLayout: ClosurePopUp?
@@ -828,6 +1008,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             mirrorCard.addRow(makeSettingRow(title: "切回时开启 HDR", subtitleView: detail, control: hdr))
         }
         let collapseToggle = ClosureToggle(on: Store.collapseDesktop)
+        collapseControl = collapseToggle
         collapseToggle.onToggle = { [weak self] on in
             Store.collapseDesktop = on
             self?.onChanged()
@@ -835,7 +1016,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         }
         mirrorCard.addRow(makeSettingRow(
             title: "切走后自动收拢桌面到内建屏",
-            subtitle: "临时镜像不会改变切回 Mac 时的布局。",
+            subtitle: "可跨端同步。切回时的布局和 HDR 仍按本机偏好恢复。",
             control: collapseToggle
         ))
 
@@ -954,7 +1135,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         addSectionHeader(stack, "剪贴板同步")
         let clipboard = CardView()
         let choicesByType: [(ClipboardKind, String, String)] = [
-            (.image, "同步图片", "两端都需开启对应类型，仅同步新复制的内容。"),
+            (.image, "同步图片", "两端需分别授权，关闭会撤销本机授权并同步暂停。"),
             (.text, "同步文本", "纯文本最多 1 MB，可能包含密码和验证码。"),
             (.files, "同步文件", "合计 50 MB 以内自动发送，超出需确认。暂存 24 小时。")
         ]
@@ -970,6 +1151,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         let sizes = ClipboardPreferences.sizes
         let limit = ClosurePopUp(items: sizes.map { "\($0) MB" },
                                  selected: sizes.firstIndex(of: ClipboardSync.limitMB) ?? 1)
+        imageLimit = limit
         limit.onSelect = { [weak self] index in
             guard sizes.indices.contains(index) else { return }
             ClipboardSync.limitMB = sizes[index]
@@ -982,11 +1164,28 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         clipboardStatus = summary
         clipboard.addRow(makeSettingRow(title: "同步状态", control: summary))
         addFullWidth(stack, clipboard)
+        let hint = NSTextField(wrappingLabelWithString:"")
+        hint.font = .systemFont(ofSize:11)
+        hint.textColor = .secondaryLabelColor
+        hint.preferredMaxLayoutWidth = 280
+        let revoke = NSButton(title:"撤销本机授权",target:self,action:#selector(revokePausedClipboard))
+        revoke.bezelStyle = .rounded
+        revoke.controlSize = .small
+        revoke.toolTip = "仅撤销当前暂停类型的本机授权"
+        let notice = makeSettingRow(title:"共享暂停",subtitleView:hint,control:revoke)
+        pausedRow = notice
+        pausedClipboard = hint
+        addFullWidth(stack,notice)
         updateClipboardUI()
         return stack
     }
 
     @objc private func showPermissions() { Permissions.showGuide() }
+
+    @objc private func revokePausedClipboard() {
+        ClipboardSync.revokePaused()
+        updateClipboardUI()
+    }
 
     func updateClipboardUI() {
         guard selectedTab == .link else { return }
@@ -996,6 +1195,16 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             toggle.isEnabled = enabled || ClipboardSync.canEnable
         }
         clipboardStatus?.stringValue = ClipboardSync.status
+        let names = ClipboardSync.paused.map { kind -> String in
+            switch kind {
+            case .image: return "图片"
+            case .text: return "文本"
+            case .files: return "文件"
+            }
+        }
+        pausedRow?.isHidden = names.isEmpty
+        pausedClipboard?.stringValue = names.isEmpty ? "" :
+            names.joined(separator:"、") + "已暂停，仍获本机授权。其他设备可以恢复这些类型。"
     }
 
     // MARK: 工具台
@@ -1012,20 +1221,106 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         shelfCapacity?.stringValue = String(format: "%d 项 · %.1f MB / 4 GB", Int32(files.count), size / 1048576)
     }
 
+    private weak var deskMap: DeskMapView?
+    private weak var imageLimit: ClosurePopUp?
+    private var deferredDeskRefresh = false
+    func refreshDesk() {
+        guard let window else { return }
+        if selectedTab == .display { collapseControl?.state = Store.collapseDesktop ? .on : .off }
+        if selectedTab == .link, let i = ClipboardPreferences.sizes.firstIndex(of:ClipboardSync.limitMB) {
+            imageLimit?.selectItem(at:i)
+            updateClipboardUI()
+        }
+        guard selectedTab == .hub else { return }
+        // Keep the same page and scroll offset during a remote change. Never
+        // tear down the map while it owns a drag.
+        if deskMap?.dragging == true { deferredDeskRefresh = true; return }
+        deferredDeskRefresh = false
+        let old = (contentHolder?.subviews.first as? NSScrollView)?.contentView.bounds.origin ?? .zero
+        let focus = deskMap != nil && window.firstResponder === deskMap
+        let selection = deskMap?.selection
+        switchTab(.hub)
+        if focus, let map = deskMap {
+            if map.computers.contains(where:{ $0.slot == selection }) { map.selection = selection }
+            window.makeFirstResponder(map)
+        }
+        window.contentView?.layoutSubtreeIfNeeded()
+        if let scroll = contentHolder?.subviews.first as? NSScrollView {
+            scroll.contentView.scroll(to:old)
+            scroll.reflectScrolledClipView(scroll.contentView)
+        }
+    }
+    private func deskChanged(_ success:Int32) {
+        if success == 0 { NSSound.beep() }
+        hub?.handoff.invalidateGesture()
+        refreshDesk()
+    }
+    @objc private func resetDesk() { deskChanged(mi_desk_reset_layout()) }
+
+    private func addDeskSettings(to stack:NSStackView, computers:[DeskComputer]) {
+        let card = CardView()
+        addSectionHeader(stack,"设备与屏幕")
+        let role = ClosurePopUp(items:["未设置","创建配置","加入并同步","仅本机"],selected:Int(mi_desk_role()))
+        role.menu?.autoenablesItems = false
+        role.item(at:0)?.isEnabled = false
+        role.onSelect = { [weak self] i in
+            guard (1...3).contains(i) else { return }
+            self?.deskChanged(mi_desk_set_role(Int32(i)))
+        }
+        let status = String(validatingUTF8:mi_desk_status()) ?? ""
+        card.addRow(makeSettingRow(title:"设置来源",subtitle:status,control:role))
+        let count = ClosurePopUp(items:["2 台","3 台"],selected:computers.count-2)
+        count.onSelect = { [weak self] i in
+            guard (0...1).contains(i) else { return }
+            if mi_desk_set_count(Int32(i+2)) != 0 { self?.deskChanged(1); return }
+            self?.refreshDesk()
+            let alert = NSAlert()
+            alert.messageText = "暂时无法调整设备数量"
+            alert.informativeText = "请先完成同步。如果第三台电脑已加入，需保留它的通道。"
+            if let window = self?.window { alert.beginSheetModal(for:window,completionHandler:nil) }
+        }
+        card.addRow(makeSettingRow(title:"设备数量",subtitle:"加入后每台电脑均可编辑。三台电脑同步设置需加入同一个暂存组。",control:count))
+        let layout = ClosureToggle(on:mi_desk_layout() != 0)
+        layout.onToggle = { [weak self] on in self?.deskChanged(mi_desk_set_layout(on ? 1 : 0)) }
+        card.addRow(makeSettingRow(title:"按屏幕排列切换",
+            subtitle:"启用触边后，从相邻边缘切换。直接快捷键仍按编号循环。",control:layout))
+        let map = DeskMapView(computers)
+        deskMap = map
+        if computers.contains(where:{ $0.local }) {
+            map.move = { [weak self] slot,x,y in self?.deskChanged(mi_desk_move(slot,x,y)) }
+        }
+        map.ended = { [weak self] in
+            if self?.deferredDeskRefresh == true { self?.refreshDesk() }
+        }
+        card.addRow(map,divider:false)
+        let reset = NSButton(title:"重置排列",target:self,action:#selector(resetDesk))
+        reset.bezelStyle = .rounded
+        reset.controlSize = .small
+        count.isEnabled = map.move != nil
+        layout.isEnabled = map.move != nil
+        reset.isEnabled = map.move != nil
+        card.addRow(makeSettingRow(title:"拖动电脑调整位置",
+            subtitle:"同一台电脑的屏幕一起移动，保留系统布局。",control:reset),divider:false)
+        addFullWidth(stack,card)
+    }
+
     private var pinnedMenu = false
     @objc private func chooseTriggerScreens(_ sender:NSButton) {
         guard let hub else { return }
-        let selected = hub.preferences.triggerScreens
+        let handoff = sender.tag == 1
+        let selected = handoff ? hub.handoff.options.triggerScreens : hub.preferences.triggerScreens
         let menu = NSMenu()
         menu.autoenablesItems = false
         let all = menu.addItem(withTitle:"全部显示器", action:#selector(changeTriggerScreen(_:)), keyEquivalent:"")
         all.target = self
+        all.tag = sender.tag
         all.state = selected.isEmpty ? .on : .off
         menu.addItem(.separator())
         func row(_ name:String, key:String?, offline:Bool = false) {
             let item = menu.addItem(withTitle:name + (offline ? " · 未连接" : ""),
                                     action:#selector(changeTriggerScreen(_:)), keyEquivalent:"")
             item.target = self
+            item.tag = sender.tag
             item.isEnabled = key != nil
             item.representedObject = key
             if let key, selected[key] != nil {
@@ -1046,13 +1341,19 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     }
     @objc private func changeTriggerScreen(_ item:NSMenuItem) {
         guard let hub else { return }
-        if let key = item.representedObject as? String {
+        if item.tag == 1 {
+            var selected = hub.handoff.options.triggerScreens
+            if let key = item.representedObject as? String {
+                if selected.removeValue(forKey:key) == nil { selected[key] = item.title }
+            } else { selected.removeAll() }
+            hub.handoff.options.triggerScreens = selected
+        } else if let key = item.representedObject as? String {
             hub.preferences.toggleTrigger(key:key, title:item.title)
         } else {
             hub.preferences.triggerScreens = [:]
         }
         hub.configureTriggers()
-        switchTab(.hub)
+        refreshDesk()
     }
 
     @objc private func probeHandoff() { hub?.handoff.probe() }
@@ -1074,6 +1375,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     private func addHandoffSettings(to stack:NSStackView, hub:DesktopHub, screens:NSButton) {
         let controller = hub.handoff
         let prefs = controller.options
+        let computers = DeskComputer.read()
+        addDeskSettings(to:stack,computers:computers)
         let card = CardView()
         addSectionHeader(stack,"键鼠切换（实验）", action: permissionButton())
         let enabled = ClosureToggle(on:prefs.enabled)
@@ -1083,29 +1386,53 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             prefs.enabled = on
             controller?.configure()
         }
-        let devices = HandoffMouse.allCases
-        let mouse = ClosurePopUp(items:devices.map { $0.label },selected:devices.firstIndex(of:prefs.mouse) ?? 0)
-        mouse.onSelect = { [weak controller] index in
-            guard devices.indices.contains(index) else { return }
-            prefs.mouse = devices[index]
-            controller?.configure()
+        let mouseKind = Int32(MI_DESK_MOUSE), keyboardKind = Int32(MI_DESK_KEYBOARD)
+        let mice = HandoffMouse.allCases, keyboards = HandoffKeyboard.allCases
+        let currentMouse = HandoffMouse(rawValue:mi_desk_model(mouseKind)) ?? prefs.mouse
+        let currentKeyboard = HandoffKeyboard(rawValue:mi_desk_model(keyboardKind)) ?? .k380
+        let mouse = ClosurePopUp(items:mice.map { $0.label },selected:mice.firstIndex(of:currentMouse) ?? 0)
+        mouse.onSelect = { [weak self] index in
+            guard mice.indices.contains(index) else { return }
+            self?.deskChanged(mi_desk_set_model(mouseKind,mice[index].rawValue))
+        }
+        let keyboard = ClosurePopUp(items:keyboards.map { $0.label },
+                                    selected:keyboards.firstIndex(of:currentKeyboard) ?? 0)
+        keyboard.onSelect = { [weak self] index in
+            guard keyboards.indices.contains(index) else { return }
+            self?.deskChanged(mi_desk_set_model(keyboardKind,keyboards[index].rawValue))
         }
         card.addRow(makeSettingRow(title:"联动鼠标",
-            subtitle:"鼠标和 K380 需先配对两台电脑，通道号可不同。",control:mouse))
-        func route(_ device:WritableKeyPath<HandoffChannels,Int32>) -> ClosurePopUp {
-            let choices = ["本机 1 → 对端 2","本机 2 → 对端 1"]
-            let picker = ClosurePopUp(items:choices,selected:Int(prefs.channels[keyPath:device])-1)
-            picker.onSelect = { [weak controller] index in
-                guard choices.indices.contains(index) else { return }
-                var channels = prefs.channels
-                channels[keyPath:device] = Int32(index+1)
-                prefs.channels = channels
-                controller?.configure()
+            subtitle:"请先在每台电脑上完成硬件配对。",control:mouse))
+        card.addRow(makeSettingRow(title:"联动键盘",subtitle:"MX Keys 仅支持原版。",control:keyboard))
+        func route(_ kind:Int32) -> NSStackView {
+            let row = NSStackView()
+            row.orientation = .horizontal
+            row.alignment = .centerY
+            row.spacing = 10
+            for device in computers {
+                let label = NSTextField(labelWithString:device.short)
+                label.font = .systemFont(ofSize:11)
+                label.textColor = .secondaryLabelColor
+                label.toolTip = device.name
+                let value = kind == mouseKind ? device.channels.mouse : device.channels.keyboard
+                let picker = ClosurePopUp(items:["1","2","3"],selected:Int(value)-1)
+                picker.controlSize = .small
+                picker.setAccessibilityLabel(device.label + (kind == mouseKind ? "鼠标通道" : "键盘通道"))
+                picker.toolTip = device.name + " · 选择已占用的通道会互换通道号"
+                picker.onSelect = { [weak self] i in
+                    guard (0...2).contains(i) else { return }
+                    self?.deskChanged(mi_desk_set_channel(device.slot,kind,Int32(i+1)))
+                }
+                let cell = NSStackView(views:[label,picker])
+                cell.orientation = .horizontal
+                cell.alignment = .centerY
+                cell.spacing = 4
+                row.addArrangedSubview(cell)
             }
-            return picker
+            return row
         }
-        let mouseRoute = route(\.mouse)
-        let keyboardRoute = route(\.keyboard)
+        let mouseRoute = route(mouseKind)
+        let keyboardRoute = route(keyboardKind)
         card.addRow(makeSettingRow(title:"鼠标通道",control:mouseRoute))
         card.addRow(makeSettingRow(title:"键盘通道",control:keyboardRoute))
         let status = NSTextField(wrappingLabelWithString:controller.status)
@@ -1122,10 +1449,12 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         addSectionHeader(stack,"键鼠切换方式")
         let methods = CardView()
         func direction(_ value:HandoffEdge, set:@escaping (HandoffEdge) -> Void) -> ClosurePopUp {
-            let picker = ClosurePopUp(items:HandoffEdge.allCases.map { $0.label },selected:value.rawValue)
+            let layout = mi_desk_layout() != 0
+            let picker = ClosurePopUp(items:layout ? ["关闭","按屏幕排列"] : HandoffEdge.allCases.map { $0.label },
+                                      selected:layout && value != .off ? 1 : value.rawValue)
             picker.onSelect = { [weak controller] index in
                 guard let side = HandoffEdge(rawValue:index) else { return }
-                set(side)
+                set(layout && side != .off && value != .off ? value : side)
                 controller?.configure()
             }
             return picker
@@ -1137,6 +1466,20 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             button.toolTip = "点击录制键盘按键、鼠标中键或侧键"
             return button
         }
+        let count = prefs.triggerScreens.count
+        let edgeScreens = NSButton(title:count == 0 ? "全部显示器" : "已选 \(count) 块",
+                                   target:self,action:#selector(chooseTriggerScreens(_:)))
+        edgeScreens.tag = 1
+        edgeScreens.bezelStyle = .rounded
+        edgeScreens.controlSize = .small
+        edgeScreens.setAccessibilityLabel("选择键鼠触边的屏幕")
+        edgeScreens.toolTip = count == 0 ? "仅在整个桌面的外沿生效" :
+            prefs.triggerScreens.values.sorted().joined(separator:"、")
+        let edgeStatus = NSTextField(wrappingLabelWithString:"")
+        edgeStatus.font = .systemFont(ofSize:11)
+        edgeStatus.textColor = .secondaryLabelColor
+        edgeStatus.preferredMaxLayoutWidth = 280
+        methods.addRow(makeSettingRow(title:"触边屏幕",subtitleView:edgeStatus,control:edgeScreens))
         let edge = direction(prefs.edge) { prefs.edge = $0 }
         let delays = HandoffOptions.delays
         let delay = ClosurePopUp(items:delays.map { "\($0) 毫秒" },selected:delays.firstIndex(of:prefs.delay) ?? 1)
@@ -1162,8 +1505,15 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         }
         let direct = recorder(#selector(recordHandoffDirect))
         methods.addRow(makeSettingRow(title:"直接快捷键",
-            subtitle:"按下并松开即可切换，无需触边。",control:directEnabled))
+            subtitle:"松开后按设备编号循环，无需触边。",control:directEnabled))
         methods.addRow(makeSettingRow(title:"切换快捷键",control:direct),divider:false)
+        let alias = ClosureToggle(on:prefs.allowExchanged)
+        alias.onToggle = { [weak controller] on in
+            prefs.allowExchanged = on
+            controller?.configure()
+        }
+        methods.addRow(makeSettingRow(title:"兼容互换键位",
+            subtitle:"本机同时响应 Control 和 Command 互换的组合。也可录制鼠标中键或单独的功能键。",control:alias))
         addFullWidth(stack,methods)
         let feedback = NSTextField(wrappingLabelWithString:"")
         feedback.font = .systemFont(ofSize:11)
@@ -1171,13 +1521,13 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         addFullWidth(stack,feedback)
 
         controller.onChange = { [weak controller, weak feedback, weak enabled, weak mouse,
-                                 weak mouseRoute, weak keyboardRoute, weak edge, weak delay,
+                                 weak keyboard, weak alias, weak mouseRoute, weak keyboardRoute, weak edge, weak delay,
                                  weak chordEdge, weak chord, weak directEnabled, weak direct,
-                                 weak status, weak probe, weak screens, weak hub] in
+                                 weak status, weak probe, weak screens, weak hub, weak edgeStatus, weak edgeScreens] in
             guard let controller, let hub else { return }
             let usesEdge = prefs.edge != .off || prefs.chordEdge != .off
             let noMethod = prefs.enabled && !usesEdge && !prefs.directEnabled
-            let message = controller.conflictText ?? (noMethod ? "请选择至少一种键鼠切换方式。" : "")
+            let message = controller.conflictText ?? (noMethod ? "请选择至少一种键鼠切换方式。" : hub.profileWarning)
             feedback?.stringValue = message
             feedback?.isHidden = message.isEmpty
             status?.stringValue = controller.status
@@ -1187,11 +1537,33 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             chord?.setAccessibilityLabel("录制触边按键，当前为 " + chordLabel)
             direct?.setAccessibilityLabel("录制切换快捷键，当前为 " + directLabel)
             let editable = !controller.busy && !controller.recording
-            let controls: [NSControl?] = [enabled,mouse,mouseRoute,keyboardRoute,probe,
+            let controls: [NSControl?] = [enabled,alias,
                                           edge,chordEdge,chord,directEnabled,direct]
             for control in controls { control?.isEnabled = editable }
+            let ready = editable && computers.contains { $0.local }
+            mouse?.isEnabled = ready
+            keyboard?.isEnabled = ready
+            probe?.isEnabled = ready
+            for row in [mouseRoute,keyboardRoute] {
+                for case let cell as NSStackView in row?.arrangedSubviews ?? [] {
+                    for case let input as ClosurePopUp in cell.arrangedSubviews { input.isEnabled = ready }
+                }
+            }
             delay?.isEnabled = editable && prefs.edge != .off
-            screens?.isEnabled = hub.preferences.hover != .off || (prefs.enabled && usesEdge)
+            screens?.isEnabled = hub.preferences.hover != .off
+            edgeScreens?.isEnabled = editable
+            let mapped = mi_desk_layout() != 0
+            let sides = HandoffEdge.allCases.filter { $0 != .off && ($0 == prefs.edge || $0 == prefs.chordEdge) }
+            let names = sides.map { side -> String in
+                let active = HandoffGate.outer(side,screens:hub.triggerScreens)
+                    .filter { $0.matches(prefs.triggerScreens,mode:.automatic) }.map { $0.name }
+                return side.label + " · " + (active.isEmpty ? "请选中最外侧屏幕" : active.joined(separator:"、"))
+            }
+            var info = mapped || !usesEdge ? "独立于工具台悬停屏幕，屏幕接缝不会切换。" : names.joined(separator:"\n")
+            if usesEdge && (mapped || sides.contains(.top)) {
+                info += "\n顶边优先切换键鼠，稍向下悬停可打开工具台。"
+            }
+            edgeStatus?.stringValue = info
         }
         controller.onChange?()
     }
@@ -1230,10 +1602,10 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         triggers.addRow(makeSettingRow(title:"触发区域", subtitle:"调整顶部区域的宽度和深度，保留完整刘海。", control:extent))
         let count = prefs.triggerScreens.count
         let screens = button(count == 0 ? "全部显示器" : "已选 \(count) 块", #selector(chooseTriggerScreens(_:)))
-        screens.setAccessibilityLabel("选择悬停和键鼠触边的屏幕")
+        screens.setAccessibilityLabel("选择悬停展开的屏幕")
         screens.isEnabled = prefs.hover != .off
         screens.toolTip = count == 0 ? "包括之后连接的显示器" : prefs.triggerScreens.values.sorted().joined(separator:"、")
-        triggers.addRow(makeSettingRow(title:"触发屏幕", subtitle:"可多选。适用于悬停展开和键鼠触边，快捷键不受限制。", control:screens))
+        triggers.addRow(makeSettingRow(title:"触发屏幕", subtitle:"仅控制工具台悬停，键鼠触边屏幕可单独设置。", control:screens))
 
         let hot = ClosurePopUp(items: HubShortcut.allCases.map { $0.label }, selected: prefs.shortcut.rawValue)
         hot.onSelect = { [weak self, weak hub] index in

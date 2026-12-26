@@ -18,7 +18,12 @@ const WCHAR *HandoffBindingName(int direct);
 void HandoffTriggers(HWND owner,int dwell,int chordEdge,int direct);
 void HandoffRecord(HWND owner,int direct);
 const WCHAR *HandoffStatus(void);
-void HandoffConfigure(HWND owner,int enabled,int local,int edge,int mouse,int keyboardLocal);
+void HandoffConfigure(HWND owner,int enabled,int edge);
+void HandoffDeskPrompt(HWND owner);
+void HandoffDeskRefresh(void);
+void HandoffDeskDwell(int index);
+void HandoffDeskTick(void);
+void HandoffDeskOpen(HWND owner,int kind);
 void HandoffProbe(void);
 #ifdef __cplusplus
 }

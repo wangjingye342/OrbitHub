@@ -5,16 +5,17 @@ struct Gate {
     HMONITOR monitor=nullptr;
     ULONGLONG began=0,previous=0;
     bool armed=false;
+    int destination=-1;
     // Parked at the edge on wake or after a switch? Re-enter the desktop
     // before another crossing. A drag must never hand off a held button.
-    bool sample(HMONITOR at,int distance,int corner,bool blocked,ULONGLONG now,int dwell=180) {
+    bool sample(HMONITOR at,int distance,int corner,bool blocked,ULONGLONG now,int dwell=180,int slot=-1) {
         if(!at || at!=monitor || (previous && now-previous>500)){*this={}; monitor=at;}
         previous=now;
         if(!at)return false;
         if(distance>=16){armed=true;began=0;return false;}
         if(distance>0){began=0;return false;}
         if(!armed || blocked || corner<30){*this={};return false;}
-        if(!began){began=now;return false;}
+        if(!began || destination!=slot){began=now;destination=slot;return false;}
         if(now-began<ULONGLONG(dwell))return false;
         *this={};return true;
     }
@@ -33,7 +34,17 @@ struct EdgeCheck {
     RECT current;
     int side;
     bool neighbor=false;
+    bool mapped=false;
+    POINT point={};
     bool beyond(const RECT &other) const {
+        if(mapped){
+            POINT test=point;
+            if(side==Left)test.x=current.left-1;
+            if(side==Right)test.x=current.right;
+            if(side==Top)test.y=current.top-1;
+            if(side==Bottom)test.y=current.bottom;
+            return !!PtInRect(&other,test);
+        }
         switch(side) {
             case Left:return other.left<current.left;
             case Right:return other.right>current.right;
@@ -57,7 +68,8 @@ struct Options {
         constexpr int times[]={100,180,300,500};
         return times[dwell];
     }
-    // Store all three activation modes and the routing atomically. v3 uses
+    // Keep the v3 registry format for local consent and triggers. Legacy
+    // routing fields are used only to seed the desk at first launch. v3 uses
     // 16 bits for the version, two 13-bit bindings, then the mode flags.
     ULONGLONG packed() const {
         return 0x4830000000000000ull|(ULONGLONG(chordKey.packed())<<31)|

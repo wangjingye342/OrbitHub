@@ -127,7 +127,17 @@ do {
         precondition(HandoffEdge.allCases == [.off,.left,.right,.top,.bottom])
         precondition(HandoffOptions.delays == [100,180,300,500])
         let local = HandoffChannels(mouse:1,keyboard:2)
-        precondition(options.channels == local && local.peer == HandoffChannels(mouse:2,keyboard:1))
+        precondition(options.channels == local)
+        precondition(HandoffKeyboard.allCases.map { $0.label } == ["K380","MX Keys"])
+        precondition(HandoffKeyboard.mxKeys.rawValue == 4)
+        precondition(!options.allowExchanged && options.direct.usage == 14 && options.direct.modifierCode == 3)
+        precondition(HandoffBinding(usage:0x1002,mods:0) == HandoffBinding(button:2))
+        precondition(HandoffBinding(usage:0x1001,mods:0) == nil)
+        precondition(HandoffBinding(usage:0,mods:1) == .defaultChord)
+        precondition(HandoffBinding(usage:14,mods:10) == HandoffBinding.defaultDirect.exchanged)
+        precondition(HandoffBinding(usage:69,mods:0)?.label == "F12")
+        precondition(HandoffBinding(usage:104,mods:0)?.label == "F13")
+        precondition(HandoffBinding(usage:14,mods:16) == nil)
         precondition(ephemeral.object(forKey:"Handoff.Channels") == nil)
         // Preserve both explicit and implicit same-slot settings on upgrade.
         ephemeral.set(true,forKey:"Handoff.Enabled")
@@ -146,15 +156,15 @@ do {
         options.mouse = .master3
         let reloaded = HandoffOptions(UserDefaults(suiteName:suite)!)
         precondition(reloaded.enabled && reloaded.channels == local)
-        for m:Int32 in [1,2] {
-            for k:Int32 in [1,2] {
+        for m:Int32 in [1,2,3] {
+            for k:Int32 in [1,2,3] {
                 let pair = HandoffChannels(mouse:m,keyboard:k)
                 options.channels = pair
-                precondition(reloaded.channels == pair && reloaded.channels.peer.peer == pair)
+                precondition(reloaded.channels == pair)
             }
         }
         options.channels = local
-        options.channels = HandoffChannels(mouse:3,keyboard:1)
+        options.channels = HandoffChannels(mouse:4,keyboard:1)
         options.channels = HandoffChannels(mouse:2,keyboard:0)
         precondition(reloaded.channels == local)
         precondition(reloaded.edge == .left && reloaded.mouse == .master3)
@@ -190,6 +200,24 @@ do {
         func plan(_ allowed:Bool = true) -> HandoffPlan {
             HandoffPlan(reloaded,toolbar:.space,canCheckKey:allowed)
         }
+        let original = options.portable
+        var synced = MIDeskTriggers(edge:4,chordEdge:3,direct:1,chordKey:0,chordMods:1,directKey:14,directMods:3)
+        precondition(options.merge(synced,toolbar:.space).isEmpty)
+        precondition(reloaded.edge == .bottom && reloaded.direct == .defaultDirect)
+        precondition(plan().extraDirect == nil && plan().extraChord == nil)
+        options.allowExchanged = true
+        precondition(plan().extraDirect == HandoffBinding.defaultDirect.exchanged)
+        precondition(plan().extraChord == HandoffBinding(modifiers:.command))
+        synced.directKey = 44
+        synced.directMods = 10
+        precondition(options.merge(synced,toolbar:.space).isEmpty)
+        precondition(plan().extraDirect == nil && !plan().warnings.isEmpty)
+        synced.directKey = 999
+        synced.edge = 2
+        precondition(!options.merge(synced,toolbar:.space).isEmpty)
+        precondition(reloaded.edge == .right && reloaded.direct.usage == 44)
+        options.allowExchanged = false
+        precondition(options.merge(original,toolbar:.space).isEmpty)
         precondition(plan().warnings.isEmpty && plan().delay == 0.5 && plan().direct == side)
         precondition(plan(false).chordEdge == .off && !plan(false).warnings.isEmpty)
         precondition(plan(false).edge == .left && plan(false).direct == side)
@@ -260,6 +288,48 @@ do {
         precondition(!sample(200,19.4,900,edge:.top))
         precondition(!sample(200,19.5,982,edge:.top,dwell:HandoffGate.heldDwell))
         precondition(sample(200,19.6,982,edge:.top,dwell:HandoffGate.heldDwell))
+        // A 4K external desktop above the built-in display. Top-centre
+        // belongs to the keyboard/mouse gesture even though the toolbar
+        // also recognises it. Coordinates are AppKit points at both scales.
+        for factor:CGFloat in [1,2] {
+            let width = 3840/factor, height = 2160/factor
+            let desktop = HubAnchor(frame:NSRect(x:756-width/2,y:982,width:width,height:height),
+                                    camera:nil,backingScale:factor)
+            let stacked = [screens[1],HubTriggerScreen(id:3,key:"T",name:"Titan",anchor:desktop)]
+            let edge = desktop.frame.maxY
+            let p = NSPoint(x:756,y:edge)
+            precondition(desktop.hit(p,mode:.automatic))
+            precondition(HandoffGate.outer(.top,screens:stacked).map { $0.name } == ["Titan"])
+            precondition(HandoffGate.outer(.bottom,screens:stacked).map { $0.key } == ["R"])
+            let before = prefs.triggerScreens
+            prefs.triggerScreens = ["R":"Built-in"]
+            precondition(options.triggerScreens.isEmpty)
+            precondition(HandoffGate.eligibleFrame(p,edge:.top,screens:stacked,
+                selected:options.triggerScreens,excluded:nil) == desktop.frame)
+            precondition(HandoffGate.eligibleFrame(p,edge:.top,screens:stacked,
+                selected:prefs.triggerScreens,excluded:nil) == nil)
+            prefs.triggerScreens = before
+            var vertical = HandoffGate()
+            func top(_ y:CGFloat,_ t:TimeInterval) -> Bool {
+                vertical.sample(NSPoint(x:756,y:y),at:t,edge:.top,screens:stacked,
+                                selected:[:],excluded:nil,busy:false)
+            }
+            precondition(!top(edge,1) && !top(edge,1.3)) // wake/arrival
+            precondition(!top(500,2) && !top(981.5,2.05) && !top(982,2.3) && !top(982.5,2.6))
+            precondition(!top(edge-200,3) && !top(edge-0.5,3.02) && top(edge,3.24))
+            precondition(!top(edge,3.55)) // one gesture, one send
+            precondition(!top(700,4) && !top(edge,4.02) && top(edge,4.25)) // single-poll flick
+            precondition(!top(700,5) && !top(edge,5.7) && !top(edge,5.95)) // stale sample
+            precondition(!top(edge-200,6) && !top(edge-2,6.2) && !top(edge-2,6.4)) // hover strip
+            precondition(!top(edge+0.25,6.42) && top(edge,6.64))
+            let overshoot = HandoffGate.desktopPoint(NSPoint(x:756,y:edge+0.25),in:desktop.frame)
+            precondition(overshoot.x == 756 && overshoot.y == Int32(-edge))
+            var bottomGate = HandoffGate()
+            for (i,y) in [edge-80,982.5,982,982,981].enumerated() {
+                precondition(!bottomGate.sample(NSPoint(x:756,y:y),at:Double(i)*0.25,
+                    edge:.bottom,screens:stacked,selected:[:],excluded:nil,busy:false))
+            }
+        }
         let matching = HubAnchor(frame:NSRect(x:-1000,y:0,width:1000,height:982),camera:nil)
         let tied = [screens[1], HubTriggerScreen(id:3,key:"T",name:"T",anchor:matching)]
         for x:CGFloat in [-500,500] {
@@ -285,7 +355,8 @@ do {
                                 atEdge:true,newKeyPress:true) == .cancelled)
         func notice(_ code:Int32, _ send:Bool, _ m:Int32, _ k:Int32) -> String {
             let result = MIHandoffResult(code:code,mouse_host:m,keyboard_host:k)
-            return HubHandoff.message(result,local:local,sending:send,mouse:.master3)
+            return HubHandoff.message(result,local:local,target:HandoffChannels(mouse:2,keyboard:1),
+                                      sending:send,mouse:.master3,keyboard:.k380)
         }
         precondition(notice(0,false,1,2) == "鼠标 1 · 键盘 2 已就绪")
         precondition(notice(0,true,1,2) == "已发送 · 鼠标 2 · 键盘 1")
@@ -293,6 +364,11 @@ do {
         precondition(notice(4,true,0,1) == "实测 鼠标 未知 · 键盘 1")
         precondition(notice(7,true,1,2) == "请手动切回鼠标 1、键盘 2")
         precondition(notice(1,false,0,2).contains("MX Master 3"))
+        let third = HandoffChannels(mouse:3,keyboard:3)
+        precondition(HubHandoff.message(MIHandoffResult(code:0,mouse_host:1,keyboard_host:2),
+            local:local,target:third,sending:true,mouse:.vertical,keyboard:.mxKeys) == "已发送 · 鼠标 3 · 键盘 3")
+        precondition(HubHandoff.message(MIHandoffResult(code:2,mouse_host:1,keyboard_host:0),
+            local:local,target:third,sending:false,mouse:.vertical,keyboard:.mxKeys).contains("MX Keys"))
         precondition(options.channels == local) // Diagnostics do not rewrite the user's routing.
         options.enabled = false
     }

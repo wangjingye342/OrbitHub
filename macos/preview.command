@@ -28,7 +28,7 @@ xcrun clang++ -std=c++17 -DMI_SHELF_TEST -O2 tests/shelf-sync.cpp shared/{shelf,
 for unit in wire pair clipboard handoff; do
     xcrun clang -c "shared/$unit.c" -o "$work/$unit.o"
 done
-for unit in shelf shelf_store shelf_sync; do
+for unit in shelf shelf_store shelf_sync desk; do
     xcrun clang++ -std=c++17 -c "shared/$unit.cpp" -o "$work/$unit.o"
 done
 xcrun clang -fobjc-arc -c macos/Sources/HDR.m -o "$work/HDR.o"
