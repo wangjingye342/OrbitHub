@@ -174,7 +174,7 @@ jobs:
           cmp OrbitHub.app/Contents/Info.plist "$dst/current/OrbitHub.app/Contents/Info.plist"
           cmp "OrbitHub-${VER}-macOS.zip" "$dst/compat/MonitorInput.app/Contents/Resources/OrbitHub.zip"
 
-      - name: Verify upgrades from v3.0.0 and v3.0.1, collision protection and rollback
+      - name: Exercise earlier stable and beta upgrades, collision protection and rollback
         run: bash tests/mac-legacy-update.sh "$(python3 tests/release-version.py)"
 
       - uses: actions/upload-artifact@v4
@@ -194,6 +194,8 @@ jobs:
         shell: msys2 {0}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: msys2/setup-msys2@v2
         with:
@@ -279,6 +281,8 @@ jobs:
           python tests/monitor-selection.py
           if ($LASTEXITCODE) { exit 1 }
           python tests/display-config.py
+          if ($LASTEXITCODE) { exit 1 }
+          python tests/windows-legacy-update.py
 
       - name: Build
         run: |

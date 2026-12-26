@@ -1,4 +1,4 @@
-// OrbitHub Beta 更新。只从仓库中的单行版本文件读取标签，并校验发布包。
+// OrbitHub 更新。只从仓库中的单行版本文件读取标签，并校验发布包。
 // 保留原有的本地 MonitorInput.exe 就地替换入口和安装身份。
 #pragma once
 #include <windows.h>
@@ -15,7 +15,7 @@ typedef struct {
 // 按 X.Y.Z[-beta.N] 比较版本号，同版本正式版高于 Beta：a > b 返回 1，a < b 返回 -1，相等返回 0
 int Update_CompareVersion(const char *a, const char *b);
 
-// 联网检查 OrbitHub Beta 通道；请求成功返回 TRUE（结果看 out->hasUpdate），网络失败返回 FALSE
+// 联网检查 OrbitHub 通道；请求成功返回 TRUE（结果看 out->hasUpdate），网络失败返回 FALSE
 BOOL Update_CheckOnline(const char *currentVersion, UpdateOnlineInfo *out);
 
 // 下载更新文件到本地；成功返回 TRUE 并写入 outPath

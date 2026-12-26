@@ -116,6 +116,16 @@ standard="$TEST_DEST"
 test ! -e "$standard/Contents/Resources/OrbitHub.zip"
 test ! -e "$standard/Contents/MacOS/MonitorInput"
 
+# Exercise both the last public release and the beta on the same core.
+# The previous clients must accept the final tag and unpack the same app.
+for previous in 3.0.2 3.1.0-beta.1; do
+    if [[ "$previous" == "$version" ]]; then continue; fi
+    exercise_update "$previous" STANDARD_UPDATE OrbitHub
+    cmp "$standard/Contents/MacOS/OrbitHub" "$TEST_DEST/Contents/MacOS/OrbitHub"
+    cmp "$standard/Contents/Info.plist" "$TEST_DEST/Contents/Info.plist"
+    echo "v$previous → v$version passed ($mode). No app launched."
+done
+
 exercise_update 3.0.0 LEGACY_UPDATE MonitorInput
 embedded="$TEST_DEST/Contents/Resources/OrbitHub.zip"
 test -f "$embedded"

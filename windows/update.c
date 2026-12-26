@@ -29,9 +29,9 @@
 
 // exe 所在目录，带结尾反斜杠
 static void exeDir(WCHAR *out, int cap) {
-    GetModuleFileNameW(NULL, out, cap);
-    WCHAR *s = wcsrchr(out, L'\\');
-    if (s) s[1] = 0; else wcscat(out, L"\\");
+    DWORD n=GetModuleFileNameW(NULL,out,cap);
+    WCHAR *s=n && n<(DWORD)cap ? wcsrchr(out,L'\\') : NULL;
+    if(s)s[1]=0;else out[0]=0;
 }
 
 // 当前进程的 exe 文件名（不含路径）
@@ -438,14 +438,18 @@ static BOOL isCandidate(const WCHAR *name) {
 
 BOOL Update_FindNew(WCHAR *out, int cap) {
     WCHAR dir[MAX_PATH];
+    if(!out || cap<2 || _wcsicmp(selfName(),APP_EXE_NAME))return FALSE;
+    out[0]=0;
     exeDir(dir, MAX_PATH);
+    if(!dir[0] || wcslen(dir)+_countof(APP_NEW_NAME)>MAX_PATH)return FALSE;
 
     // 优先认约定名
     WCHAR preferred[MAX_PATH];
     swprintf(preferred, MAX_PATH, L"%ls%ls", dir, APP_NEW_NAME);
-    if (GetFileAttributesW(preferred) != INVALID_FILE_ATTRIBUTES) {
-        wcsncpy(out, preferred, cap - 1);
-        out[cap - 1] = 0;
+    DWORD attrs=GetFileAttributesW(preferred);
+    if (attrs!=INVALID_FILE_ATTRIBUTES && !(attrs&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))
+        && isCandidate(APP_NEW_NAME) && wcslen(preferred)<(size_t)cap) {
+        wcscpy(out,preferred);
         return TRUE;
     }
 
@@ -459,9 +463,9 @@ BOOL Update_FindNew(WCHAR *out, int cap) {
 
     BOOL found = FALSE;
     do {
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-        if (!isCandidate(fd.cFileName)) continue;
-        swprintf(out, cap, L"%ls%ls", dir, fd.cFileName);
+        if(fd.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))continue;
+        if(!isCandidate(fd.cFileName) || wcslen(dir)+wcslen(fd.cFileName)>=(size_t)cap)continue;
+        swprintf(out,cap,L"%ls%ls",dir,fd.cFileName);
         found = TRUE;
         break;
     } while (FindNextFileW(h, &fd));
@@ -495,37 +499,33 @@ BOOL Update_Launch(const WCHAR *newPath) {
     return TRUE;
 }
 
+// The hand-delivered update is a sibling of the running application.
+// Never remove the existing executable before a replacement has succeeded.
+static BOOL replaceLocalBuild(const WCHAR *incoming,const WCHAR *target) {
+    const WCHAR *a=wcsrchr(incoming,L'\\'),*b=wcsrchr(target,L'\\');
+    if(!a || !b || a-incoming!=b-target || _wcsnicmp(incoming,target,a-incoming) ||
+       !_wcsicmp(incoming,target) || _wcsicmp(b+1,APP_EXE_NAME))return FALSE;
+    return MoveFileExW(incoming,target,MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH);
+}
+
 int Update_ApplySelf(int argc, LPWSTR *argv) {
-    if (argc < 4) return 1;
-
-    DWORD pid = (DWORD)wcstoul(argv[2], NULL, 10);
-    const WCHAR *target = argv[3];
-
-    // 等旧进程退出。它退出后文件锁才会放掉
-    HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, pid);
-    if (h) {
-        WaitForSingleObject(h, 20000);
+    if(argc!=4)return 1;
+    WCHAR *end=NULL;
+    DWORD pid=wcstoul(argv[2],&end,10);
+    if(!pid || !end || *end || pid==GetCurrentProcessId())return 1;
+    const WCHAR *target=argv[3];
+    HANDLE h=OpenProcess(SYNCHRONIZE,FALSE,pid);
+    if(h) {
+        DWORD wait=WaitForSingleObject(h,20000);
         CloseHandle(h);
+        if(wait!=WAIT_OBJECT_0)return 1;
     }
-    Sleep(400);
-
     WCHAR self[MAX_PATH];
-    GetModuleFileNameW(NULL, self, MAX_PATH);
-
-    BOOL ok = FALSE;
-    for (int i = 0; i < 25 && !ok; i++) {
-        // 旧文件已经不在了也无所谓
-        DeleteFileW(target);
-
-        // 纯改名：对运行中的 exe 也允许，所以助手进程能把自己挪过去
-        if (MoveFileW(self, target)) { ok = TRUE; break; }
-
-        // 退路：先拷一份过去，自己留给重启后删
-        if (CopyFileW(self, target, FALSE)) {
-            MoveFileExW(self, NULL, MOVEFILE_DELAY_UNTIL_REBOOT);
-            ok = TRUE;
-            break;
-        }
+    DWORD len=GetModuleFileNameW(NULL,self,MAX_PATH);
+    if(!len || len>=MAX_PATH)return 1;
+    BOOL ok=FALSE;
+    for(int i=0;i<25;i++) {
+        if(replaceLocalBuild(self,target)){ok=TRUE;break;}
         Sleep(200);
     }
 
@@ -549,6 +549,8 @@ int Update_ApplySelf(int argc, LPWSTR *argv) {
     if (CreateProcessW(target, NULL, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
+        return 0;
     }
-    return 0;
+    MessageBoxW(NULL,L"已完成更新。请从开始菜单重新打开 OrbitHub。",L"OrbitHub",MB_ICONINFORMATION);
+    return 1;
 }

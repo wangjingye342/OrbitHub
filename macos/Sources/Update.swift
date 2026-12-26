@@ -1,5 +1,5 @@
 // GitHub's latest-release endpoint omits prereleases. Read a single
-// validated tag from the beta channel, never an arbitrary download URL.
+// validated tag from the update channel, never an arbitrary download URL.
 import Foundation
 import CryptoKit
 import Darwin

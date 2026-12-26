@@ -24,6 +24,9 @@ struct UpdateTests {
     }
 
     static func testVersions() throws {
+        let stable31 = Update.Info(tag: "v3.1.0")!
+        precondition(stable31.newer(than:"3.0.2") && stable31.newer(than:"3.1.0-beta.1"))
+        precondition(!stable31.newer(than:"3.1.0") && stable31.filename == "OrbitHub-3.1.0-macOS.zip")
         let stable = Update.Info(tag: "v3.0.0")!
         precondition(stable.newer(than: info.version))
         precondition(!info.newer(than: stable.version))

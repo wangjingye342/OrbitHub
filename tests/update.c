@@ -160,6 +160,28 @@ static void downloads(void) {
     puts("OrbitHub Windows: beta/stable, channel fallback, cooldown, pinned redirects and verified downloads passed.");
 }
 
+static void replaceBuildTest(void) {
+    WCHAR dir[MAX_PATH],root[MAX_PATH],app[MAX_PATH],next[MAX_PATH];
+    DWORD n=GetTempPathW(MAX_PATH,dir);
+    assert(n && n<MAX_PATH-55);
+    swprintf(root,MAX_PATH,L"%lsOrbitUpgrade-%lu-%lu",dir,GetCurrentProcessId(),GetTickCount());
+    assert(CreateDirectoryW(root,NULL));
+    swprintf(app,MAX_PATH,L"%ls\\MonitorInput.exe",root);
+    swprintf(next,MAX_PATH,L"%ls\\MonitorInput.new.exe",root);
+    FILE *old=_wfopen(app,L"wb");assert(old);fputc(1,old);fclose(old);
+    assert(!replaceLocalBuild(next,app));
+    old=_wfopen(app,L"rb");assert(old && fgetc(old)==1);fclose(old);
+    FILE *fresh=_wfopen(next,L"wb");assert(fresh);fputc(2,fresh);fclose(fresh);
+    assert(!replaceLocalBuild(app,next));
+    HANDLE lock=CreateFileW(app,GENERIC_READ,FILE_SHARE_READ,NULL,OPEN_EXISTING,0,NULL);
+    assert(lock!=INVALID_HANDLE_VALUE && !replaceLocalBuild(next,app));
+    CloseHandle(lock);
+    old=_wfopen(app,L"rb");assert(old && fgetc(old)==1);fclose(old);
+    assert(replaceLocalBuild(next,app));
+    FILE *installed=_wfopen(app,L"rb");assert(installed && fgetc(installed)==2);fclose(installed);
+    assert(DeleteFileW(app) && RemoveDirectoryW(root));
+}
+
 static void upgradeOptions(void) {
     WCHAR cmd[MAX_PATH*3];
     assert(setupCommand(L"C:\\下载目录\\更新包.exe",L"D:\\My Apps\\OrbitHub\\MonitorInput.exe",cmd,_countof(cmd)));
@@ -176,7 +198,7 @@ static void limited(enum Endpoint route,const WCHAR *path,Response *r) {
 }
 
 int main(int argc,char **argv) {
-    if (argc==1) { versions();redirects();channels();downloads();upgradeOptions();return 0; }
+    if (argc==1) { versions();redirects();channels();downloads();upgradeOptions();replaceBuildTest();return 0; }
     int fallback=!strcmp(argv[1],"--live");
     if (!fallback && strcmp(argv[1],"--online")) return 1;
     UpdateOnlineInfo info;

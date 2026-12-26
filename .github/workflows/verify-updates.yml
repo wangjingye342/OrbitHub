@@ -37,7 +37,7 @@ jobs:
           swiftc macos/Sources/Update.swift tests/mac-update.swift -o update-test
           ./update-test --online "$tag"
           ./update-test --live "$tag"
-      - name: Check published upgrades from v3.0.0 and v3.0.1 in temporary directories
+      - name: Check published upgrades from earlier stable and beta versions in temporary directories
         run: |
           ver="$(python3 tests/release-version.py)"
           if [[ "$ver" == *-beta.* ]]; then
@@ -52,6 +52,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: msys2/setup-msys2@v2
         with:
           msystem: UCRT64
@@ -71,6 +73,13 @@ jobs:
             grep -F "  $name" SHA256SUMS.txt | sha256sum -c -
             exit 0
           fi
+          echo "GCC_DIR=$(cygpath -w /ucrt64/bin)" >> "$GITHUB_ENV"
           gcc -O2 -static tests/update.c -o update-test.exe -lwinhttp -lbcrypt -lshell32 -ladvapi32
           ./update-test.exe --online "$tag"
           ./update-test.exe --live "$tag"
+      - name: Verify public downloads with earlier Windows clients
+        if: env.GCC_DIR != ''
+        shell: pwsh
+        run: |
+          $env:Path = "$env:GCC_DIR;" + $env:Path
+          python tests/windows-legacy-update.py --live
