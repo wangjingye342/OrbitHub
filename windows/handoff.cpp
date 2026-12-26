@@ -40,10 +40,13 @@ struct Controller {
     bool registered=false,rawMouse=false,recording=false;
     ULONGLONG releaseBy=0,cooldown=0;
     HANDLE worker=nullptr;
+    bool probed=false;
+    MIDeskRoute tested{};
     WCHAR status[96]={};
 } ctl;
 
 void status(const WCHAR *text) {
+    ctl.probed=false;
     lstrcpynW(ctl.status,text,int(sizeof(ctl.status)/sizeof(*ctl.status)));
     if(ctl.target)PostMessageW(ctl.target,ctl.statusMessage,0,0);
 }
@@ -68,7 +71,11 @@ unsigned __stdcall dispatch(void *context){
 void run(bool probe,MIDeskRoute route) {
     if(!ctl.receiver || ctl.recording || ctl.worker || (!probe && !ctl.options.enabled))return;
     ctl.gate={};ctl.chord={};ctl.releaseBy=0;timer();
-    if(route.slot<0) { status(L"没有可用的目标设备，请检查设备与屏幕");return; }
+    if(route.slot<0) {
+        status(mi_desk_self()<0 ? L"请先在「设备与同步」载入配置" : L"请检查设置来源和屏幕排列");
+        if(!probe)ClipHud_Handoff(ctl.status,TRUE);
+        return;
+    }
     work={ctl.receiver,route,probe,{MI_HANDOFF_FAILED,0,0}};
     ctl.worker=reinterpret_cast<HANDLE>(_beginthreadex(nullptr,0,dispatch,&work,0,nullptr));
     if(!ctl.worker){status(L"无法启动设备检测");return;}
@@ -108,6 +115,7 @@ void finish() {
         case MI_HANDOFF_OTHER_MOUSE:message=o.mouse==MI_VERTICAL?L"仅发现 MX Master 3，未切换":L"仅发现 MX Vertical，未切换";break;
     }
     status(message);
+    if(work.probe){ctl.tested=o;ctl.probed=true;}
     if(!work.probe)ClipHud_Handoff(message,code!=MI_HANDOFF_OK);
 }
 bool available(ULONGLONG now) {
@@ -354,7 +362,14 @@ int HandoffMouse(){
     int n=mi_desk_model(MI_DESK_MOUSE);
     return n?n:ctl.options.mouse;
 }
-const WCHAR *HandoffStatus(){return *ctl.status?ctl.status:idle;}
+const WCHAR *HandoffStatus(){
+    // A successful check describes this mouse, keyboard and route only.
+    if(ctl.probed && !sameRoute(ctl.tested,mi_desk_route(0,0,0))) {
+        ctl.probed=false;
+        ctl.status[0]=0;
+    }
+    return *ctl.status?ctl.status:idle;
+}
 void HandoffProbe(){run(true,mi_desk_route(0,0,0));}
 void HandoffConfigure(HWND owner,int enabled,int edge) {
     Options next=ctl.options;

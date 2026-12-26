@@ -26,10 +26,11 @@ struct Editor {
     const WCHAR* state(int i)const{
         if(i==self)return L"本机";
         if(!sharing)return L"对端";
-        return online[i]?L"在线":joined[i]?L"离线":L"待加入";
+        return !joined[i]?L"待加入":online[i]?L"在线":L"离线";
     }
     const WCHAR* mapName(int i)const{
-        if(i==self || (!joined[i] && (sharing || count==2)))return state(i);
+        if(i==self || (!joined[i] && !sharing && count==2))return state(i);
+        if(!joined[i] && sharing)return i==0 ? L"电脑 A" : i==1 ? L"电脑 B" : L"电脑 C";
         return names[i];
     }
     static int channelId(int slot,int kind,int value){return Channel+slot*6+(kind-1)*3+value-1;}
@@ -216,7 +217,8 @@ struct Editor {
         }else label(L"设备与屏幕",title,{20,9,200,40},text,StringAlignmentNear);
         Glass::flat(g,area,12,surface);
         if(waiting){
-            label(L"正在等待创建配置的电脑",body,area,muted);
+            label(L"正在等待共享配置",title,{area.X,area.Y+78,area.Width,32},text);
+            label(L"请在第一台电脑的「设备与同步」中创建配置。",note,{area.X,area.Y+110,area.Width,26},muted);
         }else if(!keys){
             MIDeskRect proposed[3]{};
             bool dropping=preview(proposed);
@@ -229,7 +231,7 @@ struct Editor {
             if(!dragging() && hover>=Group && hover<Group+count){
                 int i=hover-Group;
                 swprintf(info,160,L"%lc  ·  %ls  ·  %ls",WCHAR('A'+i),names[i],state(i));
-                guide=info;
+                guide=sharing && !joined[i] ? L"在另一台电脑的「设备与同步」中选择「加入并同步」" : info;
             }
             label(guide,note,{34,64,398,32},muted,StringAlignmentNear);
             if(active(Reset))Glass::flat(g,region(Reset),7,hoverFill);
@@ -256,7 +258,8 @@ struct Editor {
                         auto center=r.Y+r.Height/2;
                         auto name=mapName(i);
                         WCHAR detail[32]={};
-                        swprintf(detail,32,away?L"%ls · 离线":L"%ls",tag);
+                        if(sharing && !joined[i] && i!=self)wcscpy(detail,L"待加入");
+                        else swprintf(detail,32,away?L"%ls · 离线":L"%ls",tag);
                         auto clip=g.Save();
                         g.SetClip(r,CombineModeIntersect);
                         label(name,r.Width<109?note:badge,{r.X+2,center-20,r.Width-4,22},away?muted:rgb(color));

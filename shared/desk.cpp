@@ -277,15 +277,15 @@ const char* mi_desk_status(){
     Guard g;
     auto& m=g.m;
     if(g.e.saveError)return "无法保存配置，请检查应用目录权限";
-    if(m.conflict)return "存在多个配置来源，请选定一台，其余加入同步";
+    if(m.conflict)return "多台电脑创建了配置，请在其余电脑选择「加入并同步」";
     if(m.role==MI_DESK_UNSET)return "选择创建、加入或仅在本机使用";
     if(m.role==MI_DESK_LOCAL)return "仅本机 · 键鼠仍可独立切换";
-    if(g.e.key.empty())return "等待联动配对或加入同一暂存组";
+    if(g.e.key.empty())return "请开启局域网联动或加入同一共享组";
     if(!g.e.bound)return "正在连接 · 若无响应请检查端口 47825";
-    if(m.waiting())return "等待创建配置的电脑上线";
+    if(m.waiting())return "请在第一台电脑选择「创建配置」并保持在线";
     int count=0;
     for(int i=0;i<m.get(Count);i++)if(m.online(i))++count;
-    if(count==1)return "等待其他电脑加入 · 本机配置已保留";
+    if(count==1)return m.cfg.ids[1].empty() ? "请在其他电脑选择「加入并同步」" : "其他电脑离线 · 重连后自动同步";
     return copyText(std::to_string(count)+" 台在线 · 任意设备均可编辑");
 }
 int mi_desk_member(int i){Guard g;return range(i,0,2)&&!g.m.cfg.ids[i].empty();}

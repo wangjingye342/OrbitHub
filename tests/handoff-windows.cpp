@@ -107,6 +107,10 @@ int main(){
     assert(!ctl.releaseBy && !calls);
     HandoffProbe();HandoffProbe();drain();
     assert(calls==1 && !sendMode && !tips && !wcscmp(HandoffStatus(),L"鼠标 2 · 键盘 1 已就绪"));
+    route.keyboard=MI_MX_KEYS;
+    assert(!wcscmp(HandoffStatus(),L"尚未检测"));
+    route.keyboard=MI_K380;
+    assert(!wcscmp(HandoffStatus(),L"尚未检测"));
     HandoffConfigure(win,1,0);assert(bound);
     assert(raw==ctl.options.packed() && HandoffDirect() && HandoffDwell()==1);
     HandoffShutdown();assert(!bound);

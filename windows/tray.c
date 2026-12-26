@@ -2470,6 +2470,7 @@ static void onSettingsClick(int id,int index,const WCHAR *expectedKey) {
         HandoffProbe();
         refreshSettings();
         break;
+    case SID_GROUP:
     case SID_SHELF:
         Hub_ManageShelf(SettingsHandle());
         refreshSettings();

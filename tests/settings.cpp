@@ -100,7 +100,10 @@ static void testDesk(const CLSID &png){
     render(L"settings-desk-stack.png",true,1.5f);
     role=MI_DESK_LOCAL;e.load();
     assert(!wcscmp(e.mapName(1),L"对端") && !wcscmp(e.state(1),L"对端"));
-    role=MI_DESK_FOLLOW;me=-1;e.load();e.perform(Three);assert(members==2);
+    role=MI_DESK_FOLLOW;me=0;e.load();
+    assert(!wcscmp(e.mapName(1),L"电脑 B") && !wcscmp(e.state(1),L"待加入"));
+    me=-1;e.load();e.perform(Three);assert(members==2);
+    render(L"settings-desk-waiting.png",true,1);
     e.advanceFocus(1);assert(e.focus==Done);
     e.advanceFocus(-1);assert(e.focus==Done);
     e.perform(Mapping);assert(!spatial);
@@ -171,7 +174,8 @@ static void runSettingsTests() {
     assert(SID_LAYOUT==424 && SID_HUB_OPEN==422 && !wcscmp(row(SID_TRIGGER_SIZE).value,L"标准 · 240 × 7"));
     assert(!wcscmp(row(SID_TRIGGER_SCREENS).value,L"全部屏幕"));
     assert(row(SID_HANDOFF_ROLE).tab==STAB_LINK && !wcscmp(row(SID_HANDOFF_ROLE).value,L"创建配置"));
-    assert(row(SID_SHELF).tab==STAB_CLIP);
+    assert(row(SID_SHELF).tab==STAB_CLIP && row(SID_GROUP).tab==STAB_LINK);
+    assert(wcsstr(row(SID_HANDOFF_DESK).detail,L"自动触边"));
     for(int id:{SID_HANDOFF_DESK,SID_HANDOFF_SCREENS,SID_HANDOFF_MOUSE,SID_HANDOFF_KEYBOARD,
                 SID_HANDOFF_PROBE,SID_HANDOFF_EDGE,SID_HANDOFF_DWELL,SID_HANDOFF_CHORD_EDGE,
                 SID_HANDOFF_CHORD_KEY,SID_HANDOFF_DIRECT,SID_HANDOFF_DIRECT_KEY,SID_HANDOFF})
@@ -298,7 +302,7 @@ static void runSettingsTests() {
     assert(handoffDwellIndex(0)==0 && handoffDwellIndex(2)==2 && handoffDwellIndex(4)==1);
     assert(handoffEdgeIndex(-1)==0 && handoffEdgeIndex(5)==0);
     auto mapped=modes;mapped.mapped=1;
-    assert(hubRows(mapped)==afterHub-hub);
+    assert(hubRows(mapped)==afterHub-hub && !row(SID_HANDOFF_DESK).detail[0]);
     assert(!wcscmp(row(SID_HANDOFF_EDGE).value,L"按屏幕摆放") && !wcscmp(row(SID_HANDOFF_CHORD_EDGE).value,L"按屏幕摆放"));
     assert(hubRows(modes)==afterHub-hub);
     assert(wcsstr(row(SID_HANDOFF_EDGE).value,L"下边缘") && wcsstr(row(SID_HANDOFF_CHORD_EDGE).value,L"右边缘"));

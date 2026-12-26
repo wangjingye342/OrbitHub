@@ -1557,7 +1557,7 @@ final class HubSurface: NSView, NSDraggingSource {
         menu.font = NSFont.menuFont(ofSize:12)
         let originalDisplay = snapshot.model
         for (index,command) in commands.enumerated() {
-            if index > 0, index == monitors.count, case .monitor = commands[0].action {
+            if index > 0, index == originalDisplay.monitors.count, case .monitor = commands[0].action {
                 menu.addItem(.separator())
             }
             let item = menu.addItem(withTitle:command.title,action:#selector(chooseCommand(_:)),keyEquivalent:"")

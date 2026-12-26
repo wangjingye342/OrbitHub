@@ -507,9 +507,9 @@ struct DeskComputer {
     func caption(_ index:Int, in frame:NSRect) -> (name:String?,detail:String) {
         let code = screens.count > 1 ? letter + String(index+1) : letter
         guard frame.width >= 58, frame.height >= 40 else { return (nil,code) }
-        let title = !member && !local && sharing ? "待加入" : label
+        if !member && !local && sharing { return ("电脑 " + letter,"待加入") }
         let offline = sharing && member && !local && !online
-        return (title,offline && frame.width >= 66 ? code + " · 离线" : code)
+        return (label,offline && frame.width >= 66 ? code + " · 离线" : code)
     }
 
     static func desktopRect(_ value:MIDeskRect) -> NSRect {
@@ -1554,7 +1554,12 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         }
     }
     private func deskChanged(_ success:Int32) {
-        if success == 0 { NSSound.beep() }
+        if success == 0, let window, window.attachedSheet == nil {
+            let alert = NSAlert()
+            alert.messageText = "暂时无法更改设置"
+            alert.informativeText = String(validatingUTF8:mi_desk_status()) ?? "请检查设备连接，再试一次。"
+            alert.beginSheetModal(for:window,completionHandler:nil)
+        }
         hub?.handoff.invalidateGesture()
         refreshDesk()
     }
@@ -1610,7 +1615,11 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         count.isEnabled = map.move != nil
         layout.isEnabled = map.move != nil
         reset.isEnabled = map.move != nil
-        let hint = map.move == nil ? "等待主设备同步屏幕" : "拖动屏幕调整位置，同一台电脑的屏幕一起移动。"
+        let hint: String
+        if map.move == nil { hint = "请在第一台电脑的「设备与同步」中创建配置。" }
+        else if computers.contains(where:{ $0.sharing && !$0.member && !$0.local }) {
+            hint = "在其他电脑的「设备与同步」中选择「加入并同步」。"
+        } else { hint = "拖动电脑调整位置，同一台电脑的屏幕一起移动。" }
         let caption = NSTextField(labelWithString:hint)
         caption.font = .systemFont(ofSize:11)
         caption.textColor = .secondaryLabelColor
@@ -1899,7 +1908,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
                     .filter { $0.matches(prefs.triggerScreens,mode:.automatic) }.map { $0.name }
                 return side.label + " · " + (active.isEmpty ? "请选中最外侧屏幕" : active.joined(separator:"、"))
             }
-            var info = mapped || !usesEdge ? "独立于工具台悬停屏幕，屏幕接缝不会切换。" : names.joined(separator:"\n")
+            var info = mapped && !usesEdge ? "要按排列切换，请开启自动触边或按键触边。"
+                : mapped || !usesEdge ? "独立于工具台悬停屏幕，屏幕接缝不会切换。" : names.joined(separator:"\n")
             if usesEdge && (mapped || sides.contains(.top)) {
                 info += "\n顶边优先切换键鼠，稍向下悬停可打开工具台。"
             }

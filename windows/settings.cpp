@@ -152,7 +152,7 @@ static RectF closeBtnDip(void) {
 }
 
 static int rowHeight(const SetRow &row) {
-    if (row.member) return 40;
+    if (row.member) return 36;
     if (row.detail[0]) return 58;
     if (row.kind==SR_SWITCH && row.value[0]) return 54;
     return H_ROW;

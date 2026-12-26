@@ -542,6 +542,8 @@ final class HubHandoff {
     private var previousButtons: Int?
     private var nextSwitch: TimeInterval = 0
     private(set) var busy = false
+    private static let unchecked = "仅检测本机键鼠和通道，不会切换。"
+    private var probed: HandoffDestination?
     private(set) var status = "仅检测本机键鼠和通道，不会切换。"
     var conflict: Bool { !plan.warnings.isEmpty }
     var conflictText: String? { conflict ? plan.warnings.joined() : nil }
@@ -574,7 +576,7 @@ final class HubHandoff {
         guard running else { return }
         shortcut.stop()
         alternate.stop()
-        if !busy { status = "仅检测本机键鼠和通道，不会切换。" }
+        if !busy { status = Self.unchecked; probed = nil }
         plan = HandoffPlan()
         inputAccess = nil
         #if !HUB_PREVIEW
@@ -603,7 +605,13 @@ final class HubHandoff {
         resetTimer()
     }
 
-    func invalidateGesture() { resetGestures() }
+    func invalidateGesture() {
+        resetGestures()
+        if let probed, probed != HandoffDestination(mi_desk_route(0,0,0)) {
+            self.probed = nil
+            status = Self.unchecked
+        }
+    }
     private func resetGestures() {
         for i in gates.indices {
             gates[i] = HandoffGate()
@@ -778,12 +786,13 @@ final class HubHandoff {
         guard running, !busy, !recording, test || options.enabled else { return }
         let route = self.route(side:side,point:point)
         resetGestures()
+        probed = nil
         if let expected, expected != HandoffDestination(route) { return }
         guard route.slot >= 0,
               let mouse = HandoffMouse(rawValue:route.mouse),
               let keyboard = HandoffKeyboard(rawValue:route.keyboard) else {
             if side == .off {
-                status = "请先在「设备与屏幕」确认本机和对端通道。"
+                status = mi_desk_self() < 0 ? "请先在「设备与同步」载入配置。" : "请检查设置来源和屏幕排列。"
                 onChange?()
                 if !test { ClipboardHUD.shared.showHandoff(status,warning:true) }
             } else { missingTarget(side) }
@@ -807,6 +816,15 @@ final class HubHandoff {
                 self.busy = false
                 guard self.running else { return }
                 self.nextSwitch = self.now + 0.85
+                if test {
+                    let tested = HandoffDestination(route)
+                    guard tested == HandoffDestination(mi_desk_route(0,0,0)) else {
+                        self.status = Self.unchecked
+                        self.onChange?()
+                        return
+                    }
+                    self.probed = tested
+                }
                 let summary = Self.message(result,local:local,target:target,sending:!test,mouse:mouse,keyboard:keyboard)
                 switch result.code {
                 case Int32(MI_HANDOFF_WRONG_HOST): self.status = "\(summary)。通道不符，请核对上方设置。"

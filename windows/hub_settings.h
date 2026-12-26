@@ -8,7 +8,7 @@ enum { SID_HOTKEY = 419, SID_EDGE, SID_SHELF, SID_HUB_OPEN, SID_LAYOUT=424,  // 
        SID_HANDOFF_EDGE, SID_HANDOFF_PROBE, SID_HANDOFF_MOUSE, SID_HANDOFF_KEYBOARD_CHANNEL,
        SID_HANDOFF_DWELL, SID_HANDOFF_CHORD_EDGE, SID_HANDOFF_CHORD_KEY,
        SID_HANDOFF_DIRECT, SID_HANDOFF_DIRECT_KEY, SID_HANDOFF_KEYBOARD,
-       SID_HANDOFF_ROLE, SID_HANDOFF_DESK, SID_HANDOFF_SCREENS, SID_HANDOFF_END };
+       SID_HANDOFF_ROLE, SID_HANDOFF_DESK, SID_HANDOFF_SCREENS, SID_GROUP, SID_HANDOFF_END };
 
 static const WCHAR *const handoffMapping[] = {L"关闭",L"按屏幕摆放"};
 static const WCHAR *const handoffRoles[] = {L"未设置",L"创建配置",L"加入并同步",L"仅本机"};
@@ -59,7 +59,8 @@ static inline int buildHubRows(SetRow *rows, const WCHAR *hotkey, const WCHAR *e
         {STAB_HANDOFF, SID_HANDOFF_KEYBOARD, L"联动键盘", handoffKeyboards[h->keyboard==4], h->keyboardRoute},
         {STAB_HANDOFF, SID_HANDOFF_DESK, L"屏幕排列与通道", h->devices==3
           ? (h->mapped ? L"3 台电脑 · 按屏幕摆放" : L"3 台电脑 · 自定方向")
-          : (h->mapped ? L"2 台电脑 · 按屏幕摆放" : L"2 台电脑 · 自定方向"), NULL},
+          : (h->mapped ? L"2 台电脑 · 按屏幕摆放" : L"2 台电脑 · 自定方向"),
+          h->mapped && !h->edge && !h->chordEdge ? L"需开启「自动触边」或「按键触边」" : NULL},
         {STAB_HANDOFF, SID_HANDOFF_PROBE, L"检测设备", h->status && *h->status ? h->status : L"尚未检测", NULL},
         {STAB_HANDOFF, 0, L"快捷键", NULL, NULL},
         {STAB_HANDOFF, SID_HANDOFF_DIRECT, L"启用直接切换",
@@ -82,6 +83,7 @@ static inline int buildHubRows(SetRow *rows, const WCHAR *hotkey, const WCHAR *e
         {STAB_LINK, 0, L"设置同步", NULL, h->deskStatus},
         {STAB_LINK, SID_HANDOFF_ROLE, L"设置来源", handoffRoles[h->role>=1 && h->role<=3 ? h->role : 0],
          h->role==0 ? L"一台创建配置，其他电脑选择加入" : NULL},
+        {STAB_LINK, SID_GROUP, L"管理共享组", scope, NULL},
 
     };
     int n = 0;
