@@ -73,7 +73,7 @@ inline int count(const HubSnapshot &m){
 }
 inline Description identify(const HubSnapshot &m,int index){
     if(index<0||index>=count(m))return {};
-    const PopupItem &p=m.ports[index];
+    const HubPort &p=m.ports[index];
     return identify(int(p.code),p.label,p.shortName,m.key);
 }
 } // namespace detail

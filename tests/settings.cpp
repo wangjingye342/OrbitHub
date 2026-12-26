@@ -6,6 +6,8 @@
 static int members=3,me=0,spatial=1;
 static MIDeskRect desktop[]={{0,0,4480,1080},{4480,0,1920,1080},{2560,-1080,1920,1080}};
 static int channels[][2]={{2,1},{1,2},{3,3}};
+static int role=MI_DESK_HOST;
+int mi_desk_role(){return role;}
 int mi_desk_count(){return members;}
 int mi_desk_self(){return me;}
 int mi_desk_set_count(int n){members=n;return 1;}
@@ -13,7 +15,7 @@ const char* mi_desk_name(int slot){
     const char *names[]={"Studio-PC","MacBook Pro","办公室"};
     return names[slot];
 }
-int mi_desk_member(int i){return i>=0 && i<3;}
+int mi_desk_member(int i){return i==me || (role==MI_DESK_HOST && i>=0 && i<3);}
 int mi_desk_online(int slot){return slot<2;}
 int mi_desk_channel(int slot,int kind){return channels[slot][kind-1];}
 int mi_desk_set_channel(int slot,int kind,int value){
@@ -25,9 +27,17 @@ int mi_desk_set_channel(int slot,int kind,int value){
 int mi_desk_layout(){return spatial;}
 int mi_desk_set_layout(int value){spatial=value;return 1;}
 MIDeskRect mi_desk_bounds(int slot){return desktop[slot];}
-int mi_desk_screen_count(int slot){return slot==0 ? 2 : slot==1 ? 1 : 0;}
+static bool stacked=false;
+int mi_desk_screen_count(int slot){if(stacked)return slot+1;return slot==0 ? 2 : slot==1 ? 1 : 0;}
 MIDeskRect mi_desk_screen(int slot,int index){
+    if(stacked)return index?MIDeskRect{240,1080,1440,900}:MIDeskRect{0,0,1920,1080};
     return {index==1?2560:0,0,slot==0 && !index?2560:1920,1080};
+}
+int mi_desk_preview_layout(int slot,int x,int y,MIDeskRect* out,int capacity){
+    if(capacity<members)return 0;
+    std::copy_n(desktop,members,out);
+    out[slot].x=x;out[slot].y=y;
+    return members;
 }
 int mi_desk_move(int slot,int x,int y){desktop[slot].x=x;desktop[slot].y=y;return 1;}
 int mi_desk_reset_layout(){return 1;}
@@ -41,34 +51,62 @@ static void testDesk(const CLSID &png){
         Bitmap view(int(e.width*scale),int(e.height*scale),PixelFormat32bppPARGB);
         {Graphics g(&view);e.paint(g);}
         assert(view.Save(file,&png,NULL)==Ok);
-        for(int i=0;i<Channel+6*members;++i){
-            if(i>=Group+members && i<Channel)continue;
+        if(e.dragging())return;
+        e.focus=-1;
+        for(int i=0;i<=Done;++i){
+            if(!e.visible(i))continue;
+            e.advanceFocus(1);
+            assert(e.focus==i);
             auto r=e.region(i);
+            if(i>=Group && i<Mapping)r=e.monitor(r,e.zoom,i-Group,0);
             auto point=e.point(MAKELPARAM(int((r.X+r.Width/2)*scale),int((r.Y+r.Height/2)*scale)));
             assert(e.hit(point)==i);
         }
+        e.focus=-1;e.advanceFocus(-1);assert(e.focus==Done);e.focus=-1;
     };
     render(L"settings-desk.png",true,1);
     render(L"settings-desk-light.png",false,1.5f);
     auto r=e.region(Group+1);
     e.pressed=Group+1;e.origin={r.X,r.Y};
+    e.finish({r.X+1,r.Y+1});assert(desktop[1].x==4480);
+    e.pressed=Group+1;
+    MIDeskRect pending[3]{};
+    e.offset={-1920*e.zoom,1080*e.zoom};
+    assert(e.preview(pending) && pending[1].x==2560 && desktop[1].x==4480);
+    render(L"settings-desk-preview.png",true,1);
     e.finish({r.X-1920*e.zoom,r.Y+1080*e.zoom});
     assert(desktop[1].x==2560 && desktop[1].y==1080);
     e.pressed=Group+1;desktop[0].x=40;
     e.finish({r.X-100,r.Y+5});
     assert(e.warning && desktop[1].x==2560);
     e.perform(e.channelId(2,MI_DESK_MOUSE,2));
+    assert(channels[2][0]==3); // Hidden controls cannot change a binding.
+    e.perform(KeysPage);assert(!e.visible(Group));
+    e.perform(Mapping);assert(spatial);
+    render(L"settings-desk-channels.png",true,1);
+    e.perform(e.channelId(2,MI_DESK_MOUSE,2));
     assert(channels[2][0]==2 && channels[0][0]==3 && channels[2][1]==3);
     e.perform(e.channelId(1,MI_DESK_KEYBOARD,3));
     assert(channels[1][1]==3 && channels[2][1]==2 && channels[1][0]==1);
+    e.perform(MapPage);
     e.perform(Mapping);assert(!spatial);
     e.perform(Two);assert(members==2);
+    stacked=true;
+    desktop[0]={0,0,1920,1080};desktop[1]={0,1080,1920,1980};
+    e.load();
+    auto mac=e.region(Group+1);
+    assert(e.hit({mac.X+1,mac.GetBottom()-4})==-1);
     render(L"settings-desk-two.png",false,1);
-    me=-1;e.load();e.perform(Three);assert(members==2);
+    render(L"settings-desk-stack.png",true,1.5f);
+    role=MI_DESK_LOCAL;e.load();
+    assert(!wcscmp(e.mapName(1),L"对端") && !wcscmp(e.state(1),L"对端"));
+    role=MI_DESK_FOLLOW;me=-1;e.load();e.perform(Three);assert(members==2);
+    e.advanceFocus(1);assert(e.focus==Done);
+    e.advanceFocus(-1);assert(e.focus==Done);
     e.perform(Mapping);assert(!spatial);
 }
 
-int main() {
+static void runSettingsTests() {
     // A tab change and a switch travel equally far after the same wall
     // time, irrespective of how many refreshes have elapsed.
     for(int steps:{3,6,12}) {
@@ -81,7 +119,7 @@ int main() {
         assert(advanceSettings(8) && g_set.tabPosition<2*position);
         assert(!advanceSettings(500) && g_set.tabPosition==0 && !g_set.slidingSwitch);
     }
-    PopupGetTheme(&g_set.th);
+    UiGetTheme(&g_set.th);
     g_set.hover=g_set.hoverTab=g_set.focusRow=-1;
     g_set.th.dark=TRUE;
     g_set.scale=1.5f;
@@ -128,9 +166,9 @@ int main() {
         assert(at>=0 && g_set.rows[at].enabled);
         return g_set.rows[at];
     };
-    for(int id:{SID_LAYOUT,SID_EDGE,SID_TRIGGER_SIZE,SID_TRIGGER_SCREENS,SID_HUB_OPEN,SID_HUB_CLASSIC,SID_HOTKEY})
+    for(int id:{SID_LAYOUT,SID_EDGE,SID_TRIGGER_SIZE,SID_TRIGGER_SCREENS,SID_HUB_OPEN,SID_HOTKEY})
         assert(row(id).tab==STAB_HUB);
-    assert(SID_HUB_OPEN==422 && !wcscmp(row(SID_TRIGGER_SIZE).value,L"标准 · 240 × 7"));
+    assert(SID_LAYOUT==424 && SID_HUB_OPEN==422 && !wcscmp(row(SID_TRIGGER_SIZE).value,L"标准 · 240 × 7"));
     assert(!wcscmp(row(SID_TRIGGER_SCREENS).value,L"全部屏幕"));
     assert(row(SID_HANDOFF_ROLE).tab==STAB_LINK && !wcscmp(row(SID_HANDOFF_ROLE).value,L"创建配置"));
     assert(row(SID_SHELF).tab==STAB_CLIP);
@@ -197,7 +235,7 @@ int main() {
     assert(h<=S(720));
     CLSID png={0x557cf406,0x1a04,0x11d3,{0x9a,0x73,0,0,0xf8,0x1e,0xf3,0x2e}};
     testDesk(png);
-    members=3;me=0;
+    members=3;me=0;role=MI_DESK_HOST;
     const WCHAR *slugs[]={L"devices",L"handoff",L"display",L"clip",L"hub",L"general"};
     static_assert(_countof(slugs)==TAB_COUNT);
     for(float scale:{1.f,1.25f,1.5f,2.f}){
@@ -331,4 +369,12 @@ int main() {
         }
         assert(edges.Save(scale==1.f?L"settings-edges.png":L"settings-edges-150.png",&png,NULL)==Ok);
     }
+}
+
+int main(){
+    GdiplusStartupInput input;
+    ULONG_PTR graphicsToken;
+    assert(GdiplusStartup(&graphicsToken,&input,nullptr)==Ok);
+    runSettingsTests();
+    GdiplusShutdown(graphicsToken);
 }

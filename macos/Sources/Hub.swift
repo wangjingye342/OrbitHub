@@ -705,8 +705,39 @@ private extension ClipboardKind {
     }
 }
 
+struct HubDisplayModel {
+    var inputs: [InputSource] = []
+    var currentCode: UInt16?
+    var currentLabel: String = "未响应"
+    var monitors: [String] = []
+    var monIndex: Int = 0
+    // Presentation only. A unique match can label the shared display in
+    // a picker without relaxing the one-monitor DDC routing guard.
+    var sharedMonitorIndex: Int?
+    /// 本机插在哪一路
+    var selfCode: UInt16?
+    /// 配对的那台电脑插在哪一路
+    var peerCode: UInt16?
+    /// 是否同时存在内建屏与外接屏（可收拢/扩展）
+    var canMirror: Bool = false
+    /// 外接屏当前是否已镜像到内建屏
+    var isMirrored: Bool = false
+
+    var headerTitle: String {
+        if monitors.indices.contains(monIndex) { return monitors[monIndex] }
+        return "显示器输入"
+    }
+
+    var selectedSeg: Int? {
+        guard let c = currentCode else { return nil }
+        return inputs.firstIndex { $0.code == c }
+    }
+
+    var shared = false
+}
+
 struct HubSnapshot {
-    var model = PanelModel()
+    var model = HubDisplayModel()
     var online = false
     var peerAddress = ""
     var files = [HubFile]()
@@ -834,7 +865,7 @@ struct HubPort: Equatable {
         default: return (.other,nil)
         }
     }
-    static func resolve(_ model: PanelModel, monitorKey: String = "") -> [HubPort] {
+    static func resolve(_ model: HubDisplayModel, monitorKey: String = "") -> [HubPort] {
         let title = model.headerTitle.uppercased()
         let titan = monitorKey.uppercased() == "LHC907D" || title.contains("LHC907D") || title.contains("泰坦军团")
         let sockets = model.inputs.map { type(of:$0,titan:titan) }
@@ -2367,7 +2398,7 @@ final class DesktopHub {
     let preferences = HubPreferences()
     let handoff = HubHandoff()
     let shelf = HubShelf()
-    var display: () -> PanelModel = { PanelModel() }
+    var display: () -> HubDisplayModel = { HubDisplayModel() }
     var perform: (HubAction) -> Void = { _ in }
     var onPresent: () -> Void = {}
     var onMenuVisibility: (Bool) -> Void = { _ in }
@@ -2394,6 +2425,7 @@ final class DesktopHub {
     private var closing = false
     private var closingDeadline: TimeInterval = 0
     private var modal = false
+    private var trackingStatusMenu = false
     private var nextSample: TimeInterval = 0
     private var feedbackUntil: TimeInterval = 0
     private var temporary = false
@@ -2414,7 +2446,7 @@ final class DesktopHub {
         hotKey.action = { [weak self] in self?.toggle() }
         // Display-input hints are advisory. An old peerActive value must
         // not suppress a real local pointer on an active extended display.
-        handoff.panelBusy = { [weak self] in self?.panel != nil || self?.modal == true }
+        handoff.panelBusy = { [weak self] in self?.panel != nil || self?.modal == true || self?.trackingStatusMenu == true }
         shelf.update()
         applyPreferences()
         handoff.start()
@@ -2426,7 +2458,7 @@ final class DesktopHub {
     var profileChanged: (() -> Void)?
     func syncDesk(allowPrompt:Bool = false) {
         #if !HUB_PREVIEW
-        guard !modal && !handoff.recording && !handoff.busy && NSApp.modalWindow == nil else { return }
+        guard !modal && !trackingStatusMenu && !handoff.recording && !handoff.busy && NSApp.modalWindow == nil else { return }
         if allowPrompt && !Permissions.guideVisible && !visible && mi_desk_prompt() != 0 {
             modal = true
             let prompt = NSAlert()
@@ -2589,6 +2621,28 @@ final class DesktopHub {
         lastBlocked = blockedID
         onMenuVisibility(preferences.needsIcon(hotKeyAvailable:hotKeyActive, hasTrigger:canHover))
     }
+    func statusMenu() -> NSMenu {
+        let menu = NSMenu()
+        menu.addItem(withTitle: "打开工具台", action: #selector(openFromMenu), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "设置…", action: #selector(settingsFromMenu), keyEquivalent: ",").target = self
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "退出 OrbitHub", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q").target = NSApp
+        return menu
+    }
+    @objc private func openFromMenu() { present() }
+    @objc private func settingsFromMenu() { perform(.settings) }
+
+    func showStatusMenu(from button: NSStatusBarButton) {
+        guard !modal, !trackingStatusMenu, NSApp.modalWindow == nil, surface?.isDragging != true else { return }
+        // Menu tracking spins a nested run loop. Keep the edge trigger and
+        // automatic handoff paused until the user has made a selection.
+        trackingStatusMenu = true
+        defer { trackingStatusMenu = false }
+        closeImmediately()
+        let origin = NSPoint(x: button.bounds.minX, y: button.isFlipped ? button.bounds.maxY : button.bounds.minY)
+        statusMenu().popUp(positioning: nil, at: origin, in: button)
+    }
+
     func toggle() {
         if visible { dismiss() }
         else { present() }
@@ -2649,7 +2703,7 @@ final class DesktopHub {
     }
 
     private func checkTrigger(dwelled:Bool = false) {
-        guard panel == nil && !modal && NSApp.modalWindow == nil else { cancelDwell(); return }
+        guard panel == nil && !modal && !trackingStatusMenu && NSApp.modalWindow == nil else { cancelDwell(); return }
         let point = NSEvent.mouseLocation
         guard let screen = targets.first(where:{ $0.anchor.hit(point,mode:triggerMode,size:triggerSize) }),
               screen.id == nil || screen.id != blockedID else {
@@ -2734,7 +2788,7 @@ final class DesktopHub {
         guard !modal, let surface, !surface.isDragging, !surface.trackingMenu else { return }
         dismiss()
     }
-    private func refresh(_ initial: PanelModel? = nil) {
+    private func refresh(_ initial: HubDisplayModel? = nil) {
         guard let surface else { return }
         nextSample = ProcessInfo.processInfo.systemUptime + 0.32
         shelf.refresh()

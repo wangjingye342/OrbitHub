@@ -1,6 +1,6 @@
 // renamebox.c - 自绘重命名小窗
 //   为什么不用 UpdateLayeredWindow 自绘输入框：中文名要能输入，必须靠真实 EDIT 控件走 IME，
-//   所以这里用普通窗口 + 子控件，背景/边框/按钮自己画，外观和弹出面板保持一致。
+//   所以这里用普通窗口 + 子控件，背景/边框/按钮自己画，配色与设置窗口一致。
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
 #include <windowsx.h>
@@ -8,7 +8,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "renamebox.h"
-#include "popup.h"
+#include "ui_theme.h"
 
 #define RB_CLASS   L"MIRenameBoxWnd"
 #define IDC_EDIT   101
@@ -176,7 +176,7 @@ static LRESULT CALLBACK rbProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         if (dpi <= 0) dpi = 96;
         g_rb.scale = dpi / 96.0f;
 
-        PopupGetTheme(&g_rb.th);
+        UiGetTheme(&g_rb.th);
 
         NONCLIENTMETRICSW ncm;
         ZeroMemory(&ncm, sizeof(ncm));
@@ -285,7 +285,7 @@ BOOL RenameBox(HWND owner, const WCHAR *title, const WCHAR *hint,
     g_rb.w = DIP(348);
     g_rb.h = DIP(172);
 
-    // 开在鼠标处：用户刚在面板上点完那一行，光标就在原地，弹窗出现在手边最自然
+    // 在用户点击的位置附近打开
     POINT p;
     GetCursorPos(&p);
     int x = p.x - g_rb.w / 2;

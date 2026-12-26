@@ -313,6 +313,14 @@ MIDeskRect mi_desk_screen(int i,int j){
     return {r.x-base.x,r.y-base.y,r.w,r.h};
 }
 MIDeskRect mi_desk_bounds(int i){Guard g;return range(i,0,2)?g.m.boxes()[i]:Rect{};}
+int mi_desk_preview_layout(int i,int x,int y,MIDeskRect* out,int capacity){
+    Guard g;
+    Model::Layout b{};
+    const int n=g.m.get(Count);
+    if(!out || capacity<n || !g.m.propose(i,x,y,b))return 0;
+    std::copy_n(b.begin(),n,out);
+    return n;
+}
 int mi_desk_move(int i,int x,int y){Guard g;return g.m.move(i,x,y);}
 int mi_desk_reset_layout(){Guard g;return g.m.set(Positions,{});}
 uint64_t mi_desk_revision(){Guard g;return g.m.revision;}

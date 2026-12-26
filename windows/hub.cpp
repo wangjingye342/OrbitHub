@@ -1390,6 +1390,17 @@ void changeFiles(int direction) {
 // A selected row changes the controlled display only. The input action is
 // exclusive to a direct click on a socket. Never infer it from an ordinal.
 constexpr int selectScreenBase=End+1,displaySettingsCommand=selectScreenBase+HUB_MAX_MONITORS;
+HubMenu::Menu trayMenu() {
+    using HubMenu::Icon;
+    HubMenu::Menu menu;
+    menu.title=L"Orbit Hub";
+    menu.width=160;
+    menu.add(HUB_TRAY_OPEN,Icon::Orbit,L"打开工具台");
+    menu.add(HUB_TRAY_SETTINGS,Icon::Gear,L"设置");
+    menu.add(HUB_TRAY_RESCAN,Icon::Screen,L"重新检测显示器");
+    menu.add(HUB_TRAY_EXIT,Icon::Power,L"退出",{},false,true);
+    return menu;
+}
 HubMenu::Menu actionsFor(int id,const HubSnapshot &model) {
     using HubMenu::Icon;
     HubMenu::Menu menu;
@@ -1719,7 +1730,6 @@ void present(HMONITOR monitor,bool hoverMode) {
     ui.pos=place(m,ui.edge,ui.dpi,ui.prefs.order,ui.prefs.shelfUnits,ui.model.count);
     ui.scroll=ui.scrollTarget=0;ui.snapAfter=0;
     if(ui.pos.scale<=0)return;
-    if(PopupIsOpen())PopupDismiss();
     ui.hover=hoverMode;ui.visible=true;ui.animated=motion();ui.autoHide=false;
     if(ui.animated)frames.configure(monitor);
     ui.translucent=transparent();
@@ -1788,7 +1798,7 @@ void deskTick(bool screensChanged=false){
         ui.edge=next;ui.lockout=true;ui.entered=0;ui.recheckTrigger=true;
     }
     HandoffDeskTick();
-    if(!ui.visible && !PopupIsOpen() && mi_desk_prompt()){
+    if(!ui.visible && mi_desk_prompt()){
         inPrompt=true;
         HandoffDeskPrompt(ui.owner);
         inPrompt=false;
@@ -1800,7 +1810,7 @@ void poll() {
     Clock now=GetTickCount64();
     POINT p;if(!GetCursorPos(&p))return;
     if(!ui.visible) {
-        if(!IsWindowEnabled(ui.owner) || PopupIsOpen())return;
+        if(!IsWindowEnabled(ui.owner))return;
         // A stationary pointer away from the edge needs no display/DPI lookup.
         static POINT lastPoint={LONG_MIN,LONG_MIN};
         static Edge lastEdge=Off;
@@ -2010,6 +2020,36 @@ extern "C" void Hub_UpdatePeer(BOOL enabled,const char *pin,const char *code,con
     configureShelf();
 }
 extern "C" void Hub_Dismiss(void) {dismiss(true);}
+extern "C" int Hub_TrayMenu(HWND owner,POINT at,BOOL keyboard) {
+    if(ui.busy || ui.dragging || ui.dropping || !IsWindowEnabled(owner))return 0;
+    ui.busy=true;
+    dismiss(true);
+    const auto menu=trayMenu();
+    HMONITOR mon=MonitorFromPoint(at,MONITOR_DEFAULTTONEAREST);
+    MONITORINFO info={};info.cbSize=sizeof info;
+    int command=-1;
+    if(ui.hwnd && GetMonitorInfoW(mon,&info)) {
+        RECT anchor={at.x,at.y,at.x+1,at.y+1};
+        command=HubMenu::track(owner,menu,anchor,panelScale(info,monitorDpi(mon)),keyboard,true);
+    }
+    // Keep settings and quit accessible even if the renderer failed to start.
+    if(command<0 && IsWindow(owner)) {
+        HMENU fallback=CreatePopupMenu();
+        if(fallback) {
+            for(const auto &item:menu.items) {
+                if(item.separate)AppendMenuW(fallback,MF_SEPARATOR,0,nullptr);
+                AppendMenuW(fallback,MF_STRING,item.command,item.name.c_str());
+            }
+            SetForegroundWindow(owner);
+            command=TrackPopupMenu(fallback,TPM_RETURNCMD|TPM_NONOTIFY|TPM_RIGHTBUTTON,
+                                   at.x,at.y,0,owner,nullptr);
+            DestroyMenu(fallback);
+            PostMessageW(owner,WM_NULL,0,0);
+        }
+    }
+    ui.busy=false;
+    return command;
+}
 extern "C" void Hub_Toggle(void) {
     if(!ui.hwnd || ui.busy || ui.dragging || ui.dropping)return;
     if(ui.visible && ui.opening) {dismiss();return;}
@@ -2047,7 +2087,7 @@ extern "C" const WCHAR *Hub_ScreensName(void) {return trigger.screensName();}
 extern "C" const WCHAR *Hub_HandoffScreensName(void) {return handoffTrigger.screensName();}
 extern "C" BOOL Hub_AllowsHandoff(HMONITOR monitor) {
     if(!ui.hwnd || ui.visible || ui.busy || ui.dragging || ui.dropping ||
-       !IsWindowEnabled(ui.owner) || PopupIsOpen() || !handoffTrigger.allowed(monitor))return FALSE;
+       !IsWindowEnabled(ui.owner) || !handoffTrigger.allowed(monitor))return FALSE;
     POINT p;
     return GetCursorPos(&p) && MonitorFromPoint(p,MONITOR_DEFAULTTONULL)==monitor;
 }

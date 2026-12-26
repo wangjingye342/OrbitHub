@@ -37,6 +37,9 @@ int mi_desk_set_layout(int enabled);
 int mi_desk_screen_count(int slot);
 MIDeskRect mi_desk_screen(int slot,int screen); // relative to device's local desktop origin
 MIDeskRect mi_desk_bounds(int slot); // arranged desktop in map coordinates
+// All snapped group bounds in the current map, before origin normalization.
+// Returns the number of groups or 0 on failure. Does not change preferences.
+int mi_desk_preview_layout(int slot,int x,int y,MIDeskRect *out,int capacity);
 int mi_desk_move(int slot,int x,int y); // snap group to nearest exposed edge
 int mi_desk_reset_layout(void);
 uint64_t mi_desk_revision(void);

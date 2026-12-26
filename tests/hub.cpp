@@ -60,9 +60,7 @@ void mi_desk_stop(){}
 int mi_desk_prompt(){return 0;}
 int mi_desk_prefs(MIDeskPrefs*){return 0;}
 int mi_desk_hover(int v){return v;}
-BOOL PopupIsOpen(void){return FALSE;}
-void PopupDismiss(void){}
-void PopupGetTheme(UiTheme *t){t->dark=TRUE;}
+void UiGetTheme(UiTheme *t){t->dark=TRUE;}
 BOOL RenameBox(HWND,const WCHAR *,const WCHAR *,const WCHAR *,WCHAR *,int){assert(false);return FALSE;}
 void mi_clip_binding(char out[33],const char *pin,const char *) {strcpy(out,pin);}
 const char *mi_shelf_pair_key(const char *){return fakeKey;}
@@ -530,6 +528,32 @@ static void testConnectorAxis() {
         }
     }
 }
+static void previewTrayMenu() {
+    auto menu=trayMenu();
+    assert(menu.width<=170 && menu.height()<=170 && menu.items.size()==4);
+    assert(!menu.selected() && menu.target(12,10)==-1);
+    for(int action:{HUB_TRAY_OPEN,HUB_TRAY_SETTINGS,HUB_TRAY_RESCAN,HUB_TRAY_EXIT}) {
+        menu.move(1);
+        RectF row=menu.row(menu.hot);
+        assert(menu.selected()==action && menu.target(20,row.Y+row.Height*.5f)==menu.hot);
+    }
+    assert(menu.items.back().separate);
+    menu.move(1);assert(menu.selected()==HUB_TRAY_OPEN);
+    for(float scale:{1.f,1.08f,2.f}) {
+        const RECT work={-1920,0,0,1040};
+        auto pos=HubMenu::place(menu,work,{-10,1060,-9,1061},scale);
+        assert(pos.bounds.right<=0 && pos.bounds.bottom<=work.bottom);
+        Bitmap canvas(pos.bounds.right-pos.bounds.left,pos.bounds.bottom-pos.bounds.top,PixelFormat32bppPARGB);
+        {
+            Graphics g(&canvas);
+            g.Clear(rgb(0xe9edf3));g.SetSmoothingMode(SmoothingModeAntiAlias);
+            g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
+            g.ScaleTransform(scale,scale);g.TranslateTransform(menu.margin,menu.margin);
+            menu.draw(g);
+        }
+        if(scale==1)assert(canvas.Save(L"hub-tray-menu.png",&png,nullptr)==Ok);
+    }
+}
 static void previewMenu() {
     const auto &model=ui.model;
     auto menu=actionsFor(DisplayHint,model);
@@ -983,7 +1007,7 @@ int main() {
     wcscpy(ui.model.monitorPeerLabel[0],L"USB-C");
     wcscpy(ui.model.clipStatus,L"已发送图片");
     wcscpy(ui.model.peerAddress,L"192.0.2.7");
-    const PopupItem ports[]={{16,L"DisplayPort",L"DP"},{17,L"HDMI 1",L"HDMI 1"},{18,L"HDMI 2",L"HDMI 2"},
+    const HubPort ports[]={{16,L"DisplayPort",L"DP"},{17,L"HDMI 1",L"HDMI 1"},{18,L"HDMI 2",L"HDMI 2"},
         {15,L"USB-C",L"USB-C"},{1,L"VGA",L"VGA"},{2,L"DVI",L"DVI"},{3,L"自定义",L"自定义"},{4,L"会议室",L"会议室"}};
     memcpy(ui.model.ports,ports,sizeof ports);
     ui.model.count=4;
@@ -1003,7 +1027,7 @@ int main() {
     preview(L"hub-preview.png",2);
     ui.model.current=15;preview(L"hub-peer-active.png",2);
     ui.model.current=16;
-    previewMenu();
+    previewMenu();previewTrayMenu();
     preview(L"hub-default.png",1);
     ui.model.count=3;ui.pos.layout=mi_hub_layout_for_inputs(defaultOrder,2,1920,3);
     preview(L"hub-three.png",1);

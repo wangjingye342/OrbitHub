@@ -3,7 +3,7 @@
 #include "../shared/desk.h"
 #include <wchar.h>
 
-enum { SID_HOTKEY = 419, SID_EDGE, SID_SHELF, SID_HUB_OPEN, SID_HUB_CLASSIC, SID_LAYOUT,
+enum { SID_HOTKEY = 419, SID_EDGE, SID_SHELF, SID_HUB_OPEN, SID_LAYOUT=424,  // 423 is retired. Keep --cmd IDs stable.
        SID_TRIGGER_SIZE, SID_TRIGGER_SCREENS, SID_HANDOFF, SID_HANDOFF_MOUSE_CHANNEL,
        SID_HANDOFF_EDGE, SID_HANDOFF_PROBE, SID_HANDOFF_MOUSE, SID_HANDOFF_KEYBOARD_CHANNEL,
        SID_HANDOFF_DWELL, SID_HANDOFF_CHORD_EDGE, SID_HANDOFF_CHORD_KEY,
@@ -78,7 +78,6 @@ static inline int buildHubRows(SetRow *rows, const WCHAR *hotkey, const WCHAR *e
 
         {STAB_HUB, 0, L"快捷入口", NULL, NULL},
         {STAB_HUB, SID_HUB_OPEN, L"打开工具台", L"左键单击托盘图标", NULL},
-        {STAB_HUB, SID_HUB_CLASSIC, L"经典显示器面板", L"右键单击托盘图标", NULL},
 
         {STAB_LINK, 0, L"设置同步", NULL, h->deskStatus},
         {STAB_LINK, SID_HANDOFF_ROLE, L"设置来源", handoffRoles[h->role>=1 && h->role<=3 ? h->role : 0],

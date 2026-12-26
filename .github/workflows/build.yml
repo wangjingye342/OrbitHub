@@ -69,7 +69,7 @@ jobs:
           chmod +x build.sh
           ./build.sh
 
-      - name: Render AppKit panel with sample data
+      - name: Render AppKit settings and toolbar with sample data
         if: always() && !cancelled()
         run: |
           tmp=$(mktemp -d)
@@ -276,12 +276,10 @@ jobs:
           chmod +x build.sh
           ./build.sh
 
-      - name: Check panel layout and hit areas
+      - name: Check settings layout and hit areas
         run: |
           set -euo pipefail
-          g++ -static tests/panel.cpp -lgdi32 -lgdiplus -o panel-test.exe
-          ./panel-test.exe
-          g++ -static tests/settings.cpp windows/popup.cpp -lgdi32 -lgdiplus -o settings-test.exe
+          g++ -static tests/settings.cpp windows/ui_theme.cpp -lgdi32 -lgdiplus -o settings-test.exe
           ./settings-test.exe
 
       - name: Determine version

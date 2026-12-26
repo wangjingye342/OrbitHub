@@ -6,7 +6,7 @@
 #include <cstdio>
 
 using namespace HubEditor;
-void PopupGetTheme(UiTheme *theme){theme->dark=TRUE;}
+void UiGetTheme(UiTheme *theme){theme->dark=TRUE;}
 
 static void capture(const Draft &draft,const wchar_t *file,float scale) {
     Bitmap image(int(W*scale),int(H*scale),PixelFormat32bppPARGB);

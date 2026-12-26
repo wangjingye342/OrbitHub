@@ -11,7 +11,6 @@
 #include <stdarg.h>
 #include <string.h>
 #include <wchar.h>
-#include "popup.h"
 #include "hub.h"
 #include "renamebox.h"
 #include "display.h"
@@ -57,9 +56,12 @@ static int     g_syncCount = 0;
 #define ID_INPUT_BASE   1000
 #define ID_PREV         2001
 #define ID_RESCAN       2002
-#define ID_AUTOSTART    2003
-#define ID_ABOUT        2004
-
+#define ID_EXIT         2005
+#define ID_RESTORE      2006
+#define ID_SETTINGS     2011
+#define ID_LINK_SETTINGS 2012
+#define ID_MON_BASE     3000
+#define ID_RENAME_BASE  4000
 
 // 设置窗口里的动作 id
 #define SID_RENAME_MON   100   // + 显示器下标
@@ -100,11 +102,11 @@ static HANDLE g_hMon = NULL;
 static int    g_hMonIdx = -1;          // g_hMon 对应 g_mons 的下标
 
 // ---------------- 显示器列表与配置 ----------------
-typedef struct { DWORD code; WCHAR label[48]; WCHAR shortName[24]; } INPUT_ITEM;
+typedef HubPort INPUT_ITEM;
 
 typedef struct {
     WCHAR key[32];      // 型号码：DeviceID "MONITOR\XXXX\{...}\0000" 里的 XXXX
-    WCHAR name[64];     // 面板上显示的名字
+    WCHAR name[64];     // 显示器名称
     WCHAR devName[64];  // \\.\DISPLAYn，显示拓扑操作用
     HMONITOR hmon;
     RECT  rc;
@@ -133,9 +135,8 @@ static WCHAR  g_monDesc[128] = L"";
 static WCHAR  g_devName[64] = L"";
 static WCHAR  g_monitorMatch[64] = L"";
 
-static POINT  g_anchor = {0, 0};       // 面板锚点（首次点击时的光标位置）
 static BOOL   hubAvailable = FALSE;
-static BOOL   g_hasAnchor = FALSE;     // 为 TRUE 时重开面板沿用 g_anchor
+static BOOL   trayVersion4 = FALSE;
 
 static BOOL   g_autoHide = TRUE;       // 是否在对端占用时临时复制桌面
 static int    g_linkPort = LINK_DEFAULT_PORT;   // 联动 UDP 端口
@@ -180,8 +181,6 @@ static char pairingCode[21], autoIdentity[65], peerPin[65];
 static volatile LONG peerActive, restoreRequest, pauseHide, g_idleReports;
 static volatile LONG peerGeneration;
 static volatile LONG awaiting, awaitingAt;
-static WCHAR popupKey[32];
-static DWORD popupCodes[8];
 #define WM_NOTICE (WM_APP+12)
 static void notice(const WCHAR *msg) {
     if(g_hwnd) PostMessageW(g_hwnd,WM_NOTICE,0,(LPARAM)msg);
@@ -213,7 +212,6 @@ static void saveSelfPort(const WCHAR *key, DWORD port);
 static BOOL loadSelfPort(const WCHAR *key, DWORD *out);
 static void loadConfig(void);
 static void nameMonitors(void);
-static void showMenu(void);
 static void refreshSettings(void);
 static void onSettingsAction(int id, int index);
 static void showAbout(void);
@@ -938,7 +936,7 @@ static BOOL addTrayIcon(void) {
     swprintf(nid.szTip, 128, L"%s", APP_TITLE);
     if (!Shell_NotifyIconW(NIM_ADD, &nid)) return FALSE;
     nid.uVersion = NOTIFYICON_VERSION_4;
-    Shell_NotifyIconW(NIM_SETVERSION, &nid);
+    trayVersion4=Shell_NotifyIconW(NIM_SETVERSION, &nid);
     return TRUE;
 }
 
@@ -1095,11 +1093,11 @@ static void writeDefaultConfig(const WCHAR *path) {
         "; DeviceID 里 MONITOR\\XXXX 的 XXXX（本文件已按检测结果生成好）。\r\n"
         ";\r\n"
         "; 每行格式：输入源代码(十六进制)=全名|短名\r\n"
-        ";   全名用在面板顶部，短名显示在输入源按钮上（建议不超过 5 个字符）\r\n"
-        ";   例如把 10 改成 10=Windows 主机|Win，切换时点「Win」就行，不用记端口\r\n"
+        ";   全名用于工具台的端口提示，短名方便识别接口\r\n"
+        ";   例如把 10 改成 10=Windows 主机|DP\r\n"
         ";\r\n"
-        "; name=   给显示器起个名字，会出现在面板的显示器选择条上\r\n"
-        ";         （也可以直接在面板里点「重命名显示器」改）\r\n"
+        "; name=   给显示器起个名字，右键工具台的输入源可选择显示器\r\n"
+        ";         （也可以在「设置 → 显示器」里改）\r\n"
         "; self=   本机接在这块屏的哪一路输入（十六进制）。切到别的输入时，\r\n"
         ";         程序会让共享屏复制本机桌面，避免窗口跑到看不见的地方\r\n"
         ";         留空时会自动识别本机端口\r\n"
@@ -1111,8 +1109,8 @@ static void writeDefaultConfig(const WCHAR *path) {
         ";             收不到就检查 Windows 防火墙有没有放通 UDP 47823\r\n"
         ";\r\n"
         "; 想改端口名（比如把 10 显示成「Windows 主机」）：\r\n"
-        ";   设置里点「输入源名称」，或者直接右键面板上的端口\r\n"
-        ";   也可以手改下面的 10=全名|短名，短名是按钮上显示的字\r\n"
+        ";   在「设置 → 显示器」里点「输入源名称」\r\n"
+        ";   也可以手改下面的 10=全名|短名\r\n"
         ";\r\n"
         "; 改完保存后重启本程序即可生效。\r\n"
         "\r\n[*]\r\n"
@@ -1519,13 +1517,8 @@ static void broadcastMonRename(const WCHAR *monKey, const WCHAR *name) {
     Link_SendSyncMon(k, nv);
 }
 
-static void refreshAfterRename(void) {
-    loadConfig();
-    nameMonitors();
-    refreshIcon();
-}
-
 static void doRenameInput(int idx) {
+    if (g_monSel<0 || g_monSel>=g_monTotal) return;
     INPUT_ITEM *its = NULL;
     int n = itemsFor(g_monSel, &its);
     if (idx < 0 || idx >= n) return;
@@ -1536,13 +1529,15 @@ static void doRenameInput(int idx) {
     }
     DWORD code = its[idx].code;
     WCHAR out[24];
-    if (!RenameBox(g_hwnd, L"重命名输入源",
-                   L"同时用于标题和按钮，改名后自动同步到对端（建议 6 字以内）",
+    WCHAR title[96];
+    swprintf(title, 96, L"重命名「%s」", its[idx].label);
+    if (!RenameBox(g_hwnd, title, L"改名后自动同步到对端",
                    its[idx].shortName, out, 24)) return;
     if (cfgSetItem(g_mons[g_monSel].key, its, n, idx, out)) {
         broadcastInputRename(g_mons[g_monSel].key, code, out, out);
-        refreshAfterRename();
-        showMenu();
+        loadConfig();
+        nameMonitors();
+        refreshIcon();
     } else {
         MessageBoxW(g_hwnd, L"写 inputs.ini 失败，可能文件被占用或是只读。",
                     APP_TITLE, MB_ICONWARNING);
@@ -1669,7 +1664,7 @@ static void promptUpdate(void) {
         L"旧版本会被直接覆盖，inputs.ini 和显示设置都保留。",
         name);
 
-    PopupDismiss();       // 别让面板挡着
+    Hub_Dismiss();
     int r = MessageBoxW(g_hwnd, msg, APP_TITLE,
                         MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND);
     if (r != IDYES) {
@@ -1763,7 +1758,7 @@ static void promptOnlineUpdate(void) {
         L"更新完成后程序会自动重启，配置和设置都会保留。",
         wver, wcur);
 
-    PopupDismiss();
+    Hub_Dismiss();
     int r = MessageBoxW(g_hwnd, msg, APP_TITLE,
                         MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND);
     if (r != IDYES) {
@@ -2239,7 +2234,7 @@ static void refreshSettings(void) {
 }
 
 static void openSettings(int initialTab) {
-    PopupDismiss();
+    Hub_Dismiss();
     SetRow rows[SETTINGS_MAX_ROWS];
     int n = 0;
     buildSettingsRows(rows, &n);
@@ -2258,7 +2253,7 @@ static void onSettingsAction(int id, int index) {
             return;
         }
         WCHAR out[64];
-        if (!RenameBox(g_hwnd, L"重命名显示器", L"显示在面板顶部，改名后自动同步到对端",
+        if (!RenameBox(g_hwnd, L"重命名显示器", L"改名后自动同步到对端",
                        g_mons[i].name, out, 64)) return;
         if (cfgSetName(g_mons[i].key, out)) {
             broadcastMonRename(g_mons[i].key, out);
@@ -2322,21 +2317,7 @@ static void onSettingsAction(int id, int index) {
         int pick = PickBox(g_hwnd, L"给哪一路输入改名？", items, cnt, 0);
         if (pick < 0) return;
 
-        DWORD code = its[pick].code;
-        WCHAR out[24];
-        WCHAR title[96];
-        swprintf(title, 96, L"重命名「%s」", its[pick].label);
-        if (!RenameBox(g_hwnd, title, L"面板标题和按钮上都会用这个名字，改名后自动同步到对端",
-                       its[pick].shortName, out, 24)) return;
-
-        if (cfgSetItem(g_mons[g_monSel].key, its, cnt, pick, out)) {
-            broadcastInputRename(g_mons[g_monSel].key, code, out, out);
-            loadConfig();
-            nameMonitors();
-        } else {
-            MessageBoxW(g_hwnd, L"写 inputs.ini 失败，可能文件被占用或是只读。",
-                        APP_TITLE, MB_ICONWARNING);
-        }
+        doRenameInput(pick);
         refreshSettings();
         return;
     }
@@ -2446,12 +2427,6 @@ static void onSettingsAction(int id, int index) {
         SettingsDismiss();
         Hub_Toggle();
         break;
-    case SID_HUB_CLASSIC:
-        SettingsDismiss();
-        g_hasAnchor = FALSE;
-        showMenu();
-        break;
-
     case SID_AUTOSTART:
         setAutostart(!autostartEnabled());
         refreshSettings();
@@ -2644,63 +2619,6 @@ static BOOL loadSelfPort(const WCHAR *key, DWORD *out) {
     return ok;
 }
 
-static void showMenu(void) {
-    EnterCriticalSection(&g_cs);
-    DWORD cur = g_cur;
-    BOOL ok = g_curOk && g_curMon==g_monSel && g_monSel<g_monTotal;
-    popupKey[0]=0;
-    PopupItem mons[4];
-    int mn = g_monTotal > 4 ? 4 : g_monTotal;
-    for (int i = 0; i < mn; i++) {
-        ZeroMemory(&mons[i], sizeof(mons[i]));
-        mons[i].code = (DWORD)i;
-        wcsncpy(mons[i].label, g_mons[i].name, 47);
-        mons[i].label[47] = 0;
-        wcsncpy(mons[i].shortName, g_mons[i].name, 23);
-        mons[i].shortName[23] = 0;
-    }
-
-    // 当前显示器的输入源
-    INPUT_ITEM *its = NULL;
-    int n = itemsFor(g_monSel, &its);
-    if (n > 8) n = 8;
-    PopupItem items[8];
-    for (int i = 0; i < n; i++) {
-        items[i].code = its[i].code;
-        wcsncpy(items[i].label, its[i].label, 47);
-        items[i].label[47] = 0;
-        wcsncpy(items[i].shortName, its[i].shortName, 23);
-        items[i].shortName[23] = 0;
-    }
-
-    // 锚点只在用户点托盘图标时取一次。换显示器后面板会自动重弹，
-    // 那时桌面拓扑刚变过，系统可能已经把光标挪到别的屏上；
-    // 若重新取 GetCursorPos，面板就会跟着跑到别的屏幕上。
-    POINT pt;
-    if (g_hasAnchor) {
-        pt = g_anchor;
-    } else {
-        GetCursorPos(&pt);
-        g_anchor = pt;
-        g_hasAnchor = TRUE;
-    }
-    BOOL anyHidden = Disp_Pending() && g_monSel<g_monTotal &&
-        (!g_hiddenKey[0] || !_wcsicmp(g_hiddenKey,g_mons[g_monSel].key));
-    BOOL linked=sharedAt(g_monSel) && Link_Online();
-    if(g_monSel>=0 && g_monSel<g_monTotal){
-        wcscpy(popupKey,g_mons[g_monSel].key);
-        for(int i=0;i<n;i++)popupCodes[i]=its[i].code;
-        ok=ok && g_curDev[0] && !_wcsicmp(g_curDev,g_mons[g_monSel].devName);
-    }
-    if(!ok && linked && peerActive && g_peerSelfPort){cur=g_peerSelfPort;ok=TRUE;}
-    int selected=g_monSel;
-    DWORD local=selfPortFor(selected),peer=linked?g_peerSelfPort:0;
-    BOOL shared=sharedAt(selected);
-    LeaveCriticalSection(&g_cs);
-    if(!PopupIsOpen())SetForegroundWindow(g_hwnd);
-    PopupShow(g_hwnd,pt,mons,mn,selected,items,n,cur,ok,anyHidden,local,peer,shared,linked);
-}
-
 static void handleCommand(int id) {
     dbglog("命令 id=%d", id);
 
@@ -2711,7 +2629,6 @@ static void handleCommand(int id) {
             g_curOk=FALSE;
             saveSelected();
             InterlockedExchange(&g_rescan, 1);
-            if(PopupIsOpen())showMenu();
             SetEvent(g_evtWork);
         }
         return;
@@ -2736,7 +2653,6 @@ static void handleCommand(int id) {
         InterlockedExchange(&pauseHide,1);
         doRestore();
     } else if (id >= ID_RENAME_BASE && id < ID_RENAME_BASE + n) {
-        // 右键面板上的端口，直接改名
         doRenameInput(id - ID_RENAME_BASE);
     } else if (id == ID_SETTINGS || id == ID_LINK_SETTINGS) {
         openSettings(STAB_LINK);
@@ -2815,12 +2731,8 @@ static BOOL readHub(HubSnapshot *view,BOOL showClipType) {
         wcscpy(view->name,mon->name);
         INPUT_ITEM *items=NULL;
         view->count=itemsFor(selected,&items);
-        if(view->count>8)view->count=8;
-        for(int i=0;i<view->count;i++) {
-            view->ports[i].code=items[i].code;
-            wcscpy(view->ports[i].label,items[i].label);
-            wcscpy(view->ports[i].shortName,items[i].shortName);
-        }
+        if(view->count>(int)_countof(view->ports))view->count=(int)_countof(view->ports);
+        for(int i=0;i<view->count;i++)view->ports[i]=items[i];
         view->local=selfPortFor(selected);
         view->peer=view->monitorPeer[selected];
         // Prefer the selected physical output's DDC reading. An active peer
@@ -2858,7 +2770,6 @@ static void hubAction(int action,DWORD value,const HubSnapshot *view) {
     case HUB_SETTINGS: openSettings(STAB_LINK);return;
     case HUB_CLIP_SETTINGS: openSettings(STAB_CLIP);return;
     case HUB_DISPLAY_SETTINGS: openSettings(STAB_DISPLAY);return;
-    case HUB_CLASSIC: g_hasAnchor=FALSE;showMenu();return;
     case HUB_CLIP: {
         char binding[33];
         BOOL ready=clipPeerReady(binding);
@@ -2891,6 +2802,20 @@ static void hubAction(int action,DWORD value,const HubSnapshot *view) {
         }
         LeaveCriticalSection(&g_cs);
         return;
+    }
+}
+
+static void toggleHub(void) {
+    if (hubAvailable) Hub_Toggle();
+    else openSettings(STAB_HUB);
+}
+
+static void trayAction(int command) {
+    switch (command) {
+    case HUB_TRAY_OPEN: toggleHub(); break;
+    case HUB_TRAY_SETTINGS: handleCommand(ID_SETTINGS); break;
+    case HUB_TRAY_RESCAN: handleCommand(ID_RESCAN); break;
+    case HUB_TRAY_EXIT: handleCommand(ID_EXIT); break;
     }
 }
 
@@ -2963,22 +2888,24 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_SHOW_EXISTING:
-        // 后台已运行，用户再次点击软件图标：补回托盘图标并直接弹出切换面板
         ensureTrayIcon();
         updateTooltip();
-        g_hasAnchor = FALSE;
-        if(hubAvailable)Hub_Toggle();else showMenu();
+        toggleHub();
         return 0;
 
-    case WM_TRAY:
-        if (LOWORD(lp)==WM_LBUTTONUP && hubAvailable) {
-            Hub_Toggle();
-        } else if (LOWORD(lp) == WM_RBUTTONUP || LOWORD(lp) == WM_CONTEXTMENU || LOWORD(lp) == WM_LBUTTONUP) {
-            Hub_Dismiss();
-            g_hasAnchor = FALSE;   // 用户主动点图标，重新取光标位置作锚点
-            showMenu();
+    case WM_TRAY: {
+        const UINT event=LOWORD(lp);
+        if (event==WM_LBUTTONUP || event==NIN_KEYSELECT) {
+            toggleHub();
+        } else if (event==(trayVersion4 ? WM_CONTEXTMENU : WM_RBUTTONUP)) {
+            POINT at={(short)LOWORD(wp),(short)HIWORD(wp)};
+            const BOOL keyboard=trayVersion4 && at.x==-1 && at.y==-1;
+            if (!trayVersion4 || keyboard) GetCursorPos(&at);
+            const int command=Hub_TrayMenu(hwnd,at,keyboard);
+            if (IsWindow(hwnd)) trayAction(command);
         }
         return 0;
+    }
 
     case WM_UPDATE_READY:
         promptUpdate();
@@ -3112,7 +3039,6 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DONE:
         updateTooltip();
         refreshSettings();
-        if(PopupIsOpen())showMenu();
         return 0;
 
     case WM_NOTICE: {
@@ -3128,17 +3054,6 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         HandoffResetGesture();
         Hub_Dismiss();
         InterlockedExchange(&g_rescan,1);SetEvent(g_evtWork);return TRUE;
-    case WM_POPUP_RESULT:
-        if(wp>=ID_INPUT_BASE && wp<ID_INPUT_BASE+8) {
-            EnterCriticalSection(&g_cs);
-            if(uniqueMonitor(popupKey)==g_monSel)doSet(popupCodes[wp-ID_INPUT_BASE]);
-            else notice(L"显示器发生变化，请重新选择。");
-            LeaveCriticalSection(&g_cs);
-            return 0;
-        }
-        handleCommand((int)wp);
-        return 0;
-
     case WM_CMD:
         handleCommand((int)wp);
         return 0;
@@ -3254,7 +3169,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow) {
     }
     if (argv) LocalFree(argv);
 
-    // 命令行：--cmd <id>  （按动作 id 触发一次，等价于点面板里的那一行）
+    // 命令行：--cmd <id>  （按动作 id 触发一次）
     // 给自动化和热键工具用：MonitorInput.exe --cmd 2011 就是打开设置
     argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (argv && argc >= 3 && !_wcsicmp(argv[1], L"--cmd")) {
@@ -3286,7 +3201,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow) {
 
     HANDLE mutex = CreateMutexW(NULL, TRUE, L"Local\\MonitorInputSwitcher_Instance");
     if (mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
-        // 已有实例在后台运行：唤醒它补回托盘图标并直接弹出切换面板
+        // 已有实例在后台运行：唤醒它补回托盘图标并打开工具台
         HWND existing = FindWindowW(L"MonitorInputSwitcherWnd", NULL);
         if (existing) {
             AllowSetForegroundWindow(ASFW_ANY);

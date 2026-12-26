@@ -1,16 +1,17 @@
 #pragma once
 #include "hub_art.h"
+#include "orbit_mark.h"
 #include <windowsx.h>
 #include <string>
 #include <vector>
 
-// A transient owned surface: the toolbar stays visible and retains keyboard
-// focus. No display or clipboard actions run while the user browses the list.
+// Tool menus retain focus on the toolbar. The tray menu takes focus itself
+// because its owner is a hidden notification window.
 namespace HubMenu {
 using namespace Gdiplus;
 using Glass::rgb;
 using std::wstring;
-enum class Icon { Screen, Gear, Desktop, Layout, Add, Remove, Link };
+enum class Icon { Screen, Gear, Desktop, Layout, Add, Remove, Link, Orbit, Power };
 struct Item {
     int command;
     Icon icon;
@@ -20,7 +21,8 @@ struct Item {
     bool separate=false;
 };
 struct Menu {
-    static constexpr float width=222,margin=8,heading=27,padding=5;
+    static constexpr float margin=8,heading=27,padding=5;
+    float width=222;
     wstring title;
     std::vector<Item> items;
     int hot=-1,pressed=-1;
@@ -80,6 +82,14 @@ struct Menu {
             Color symbol=item.checked?blue:sub;
             using HubArt::Symbol;
             switch(item.icon) {
+                case Icon::Orbit:OrbitMark::draw(g,cx,cy,19,symbol);break;
+                case Icon::Power: {
+                    Pen pen(symbol,1.5f);
+                    pen.SetLineCap(LineCapRound,LineCapRound,DashCapRound);
+                    g.DrawLine(&pen,cx,cy-6.5f,cx,cy-.5f);
+                    g.DrawArc(&pen,cx-6,cy-5,12.f,12.f,-54.f,288.f);
+                    break;
+                }
                 case Icon::Screen:HubArt::monitor(g,cx,cy,symbol);break;
                 case Icon::Gear:HubArt::icon(g,Symbol::Gear,cx,cy,symbol,.94f);break;
                 case Icon::Desktop:HubArt::icon(g,Symbol::Restore,cx,cy,symbol);break;
@@ -146,25 +156,27 @@ inline bool present(HWND window,const Placement &at,const Menu &menu) {
 }
 // Like TrackPopupMenu, close on focus loss or capture cancellation. The
 // caller dispatches the selection only after capture and the window are gone.
-inline int track(HWND owner,Menu menu,RECT anchor,float scale,bool keyboard) {
-    if(menu.items.empty() || !IsWindowVisible(owner))return 0;
+// A tray menu that cannot open reports -1 to request the native fallback.
+inline int track(HWND owner,Menu menu,RECT anchor,float scale,bool keyboard,bool tray=false) {
+    if(menu.items.empty() || !IsWindow(owner) || (!tray && !IsWindowVisible(owner)))return 0;
     MONITORINFO info={};info.cbSize=sizeof info;
-    if(!GetMonitorInfoW(MonitorFromRect(&anchor,MONITOR_DEFAULTTONEAREST),&info))return 0;
+    if(!GetMonitorInfoW(MonitorFromRect(&anchor,MONITOR_DEFAULTTONEAREST),&info))return tray?-1:0;
     const auto at=place(menu,info.rcWork,anchor,scale);
-    HWND w=CreateWindowExW(WS_EX_LAYERED|WS_EX_TOOLWINDOW|WS_EX_TOPMOST|WS_EX_NOACTIVATE,
+    HWND w=CreateWindowExW(WS_EX_LAYERED|WS_EX_TOOLWINDOW|WS_EX_TOPMOST|(tray?0:WS_EX_NOACTIVATE),
         L"STATIC",menu.title.c_str(),WS_POPUP|SS_NOTIFY,0,0,1,1,owner,nullptr,GetModuleHandleW(nullptr),nullptr);
-    if(!w)return 0;
+    if(!w)return tray?-1:0;
     if(keyboard) {
         menu.hot=0;
         for(int i=0;i<int(menu.items.size());i++)if(menu.items[i].checked)menu.hot=i;
     }
-    if(!present(w,at,menu)){DestroyWindow(w);return 0;}
-    SetForegroundWindow(owner);SetFocus(owner);
-    ShowWindow(w,SW_SHOWNOACTIVATE);
+    if(!present(w,at,menu)){DestroyWindow(w);return tray?-1:0;}
+    HWND host=tray?w:owner;
+    ShowWindow(w,tray?SW_SHOW:SW_SHOWNOACTIVATE);
+    SetForegroundWindow(host);SetFocus(host);
     SetCapture(w);
-    int result=0;
+    int result=tray && (GetCapture()!=w || GetForegroundWindow()!=host)?-1:0;
     MSG msg={};
-    while(IsWindow(w)&&GetCapture()==w&&IsWindowVisible(owner)&&GetForegroundWindow()==owner) {
+    while(IsWindow(w)&&GetCapture()==w&&IsWindowVisible(host)&&GetForegroundWindow()==host) {
         const int code=GetMessageW(&msg,nullptr,0,0);
         if(code<=0){if(!code)PostQuitMessage(int(msg.wParam));break;}
         const int hot=menu.hot,pressed=menu.pressed;
@@ -202,6 +214,6 @@ inline int track(HWND owner,Menu menu,RECT anchor,float scale,bool keyboard) {
     }
     if(GetCapture()==w)ReleaseCapture();
     if(IsWindow(w))DestroyWindow(w);
-    return IsWindowVisible(owner)?result:0;
+    return IsWindow(owner)&&(tray || IsWindowVisible(owner))?result:0;
 }
 } // namespace HubMenu

@@ -13,7 +13,7 @@
 #include "glass.h"
 #include "motion_clock.h"
 #include "orbit_mark.h"
-#include "popup.h"     // UiTheme / PopupGetTheme
+#include "ui_theme.h"     // UiTheme / UiGetTheme
 
 using namespace Gdiplus;
 
@@ -786,7 +786,7 @@ static LRESULT CALLBACK setProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_SETTINGCHANGE:
     case WM_THEMECHANGED:
-        PopupGetTheme(&g_set.th);
+        UiGetTheme(&g_set.th);
         InvalidateRect(h,NULL,FALSE);
         return 0;
     case WM_KEYDOWN:
@@ -852,7 +852,7 @@ void SettingsShow(HWND owner, const SetRow *rows, int n, SetActionFn fn, int ini
     g_set.hover = -1;
     g_set.hoverTab = -1;
 
-    PopupGetTheme(&g_set.th);
+    UiGetTheme(&g_set.th);
 
     int x, y;
     g_set.tabPosition=(float)g_set.tab;
@@ -1104,7 +1104,7 @@ int PickBox(HWND owner, const WCHAR *title, const WCHAR *const *items, int n, in
     g_pick.n = n;
     g_pick.sel = sel;
     g_pick.hover = -1;
-    PopupGetTheme(&g_pick.th);
+    UiGetTheme(&g_pick.th);
 
     POINT p;
     GetCursorPos(&p);

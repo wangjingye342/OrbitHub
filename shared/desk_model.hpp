@@ -366,10 +366,19 @@ struct Model {
         if(custom)reconnect(b,get(Count));
         return b;
     }
-    bool move(int i,int x,int y) {
-        if(!range(i,0,2)||i>=get(Count)||!range(x,-1000000,1000000)||!range(y,-1000000,1000000))return false;
-        auto b=boxes();
+    // Keep drag feedback and the committed layout identical, even when
+    // the middle machine moves and its former neighbour must reattach.
+    bool propose(int i,int x,int y,Layout& b)const {
+        if(!editable() || !range(i,0,get(Count)-1) ||
+           !range(x,-1000000,1000000) || !range(y,-1000000,1000000))return false;
+        b=boxes();
         b[i]=snap(b,get(Count),i,x,y);
+        reconnect(b,get(Count));
+        return true;
+    }
+    bool move(int i,int x,int y) {
+        Layout b{};
+        if(!propose(i,x,y,b))return false;
         Value v{};
         for(int j=1;j<get(Count);j++){
             v[2*j]=b[j].x-b[0].x;v[2*j+1]=b[j].y-b[0].y;

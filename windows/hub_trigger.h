@@ -8,7 +8,7 @@
 #include <string>
 #include <vector>
 #include "hub_art.h"
-#include "popup.h"
+#include "ui_theme.h"
 
 // Edge triggers belong to the desktop that contains the pointer. This list
 // includes built-in panels and virtual displays, independently of DDC routing.
@@ -296,7 +296,7 @@ inline bool show(HWND owner,Draft &draft) {
     int w=int(draft.width*scale+.5f),height=int(draft.height()*scale+.5f);
     auto x=std::clamp((parent.left+parent.right-w)/2,r.left,r.right-w);
     auto y=std::clamp((parent.top+parent.bottom-height)/2,r.top,r.bottom-height);
-    UiTheme th={};PopupGetTheme(&th);draft.dark=th.dark!=FALSE;
+    UiTheme th={};UiGetTheme(&th);draft.dark=th.dark!=FALSE;
     HWND h=CreateWindowExW(WS_EX_TOOLWINDOW,wc.lpszClassName,draft.caption(),
                            WS_POPUP,x,y,w,height,owner,nullptr,wc.hInstance,&draft);
     if(!h)return false;

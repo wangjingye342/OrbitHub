@@ -123,6 +123,21 @@ void placement() {
     assert(g.a.route(right,640,-360).slot==-1); // Not near an edge.
     assert(g.a.route(left,0,-360).slot==-1 && g.c.route(right,799,360).slot==-1);
     assert(!g.a.move(-1,0,0) && !g.a.move(g.a.get(Count),0,0) && !g.a.move(1,1000001,0));
+    // Preview every possible drag in the current coordinate system. Moving
+    // A re-centres all origins on commit without changing relative positions.
+    for(int i=0;i<3;i++)for(int x:{-2200,-710,0,470,1980,2980})
+        for(int y:{-1900,-178,0,740,2190}){
+            auto sample=g.a;
+            auto rev=sample.revision;
+            Model::Layout proposed{};
+            assert(sample.propose(i,x,y,proposed) && rev==sample.revision);
+            assert(sample.move(i,x,y));
+            auto result=sample.boxes();
+            for(int k=0;k<3;k++){
+                assert(proposed[k].x-proposed[0].x==result[k].x);
+                assert(proposed[k].y-proposed[0].y==result[k].y);
+            }
+        }
     // Drag B above and C below A. A has two stacked displays with a native
     // desktop origin halfway down the map. The internal seam is never routed.
     assert(g.b.move(1,20,-715) && g.b.move(2,31,1443));

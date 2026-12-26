@@ -480,16 +480,29 @@ struct DeskComputer {
     var short: String { local ? letter + " · 本机" : letter }
     var label: String { local ? "本机" : name.isEmpty ? short : name }
     let member: Bool
+    var sharing = true
 
     func tint(_ g:Glass) -> NSColor {
         let colors = g.dark ? [0x90ccff,0x76e4c5,0xcab2ff] : [0x126bbb,0x097463,0x734abc]
         return g.color(colors[Int(slot)])
     }
-    func monitorLabel(_ index:Int,width:CGFloat) -> String {
-        // Colour and letter always identify the computer. The number
-        // distinguishes its own displays, independent of host channels.
-        if screens.count > 1 { return letter + String(index+1) }
-        return width < 65 || !member ? letter : letter + "  " + label
+    func caption(_ index:Int, in frame:NSRect) -> (name:String?,detail:String) {
+        let code = screens.count > 1 ? letter + String(index+1) : letter
+        guard frame.width >= 58, frame.height >= 40 else { return (nil,code) }
+        let title = !member && !local && sharing ? "待加入" : label
+        let offline = sharing && member && !local && !online
+        return (title,offline && frame.width >= 66 ? code + " · 离线" : code)
+    }
+
+    static func desktopRect(_ value:MIDeskRect) -> NSRect {
+        NSRect(x:CGFloat(value.x),y:CGFloat(value.y),width:CGFloat(value.w),height:CGFloat(value.h))
+    }
+
+    static func preview(_ slot:Int32,_ x:Int32,_ y:Int32) -> [NSRect]? {
+        var boxes = [MIDeskRect](repeating:MIDeskRect(),count:3)
+        let n = mi_desk_preview_layout(slot,x,y,&boxes,3)
+        guard n > 0 else { return nil }
+        return boxes.prefix(Int(n)).map(desktopRect)
     }
 
     static func read() -> [DeskComputer] {
@@ -508,17 +521,16 @@ struct DeskComputer {
         ]
         #else
         let own = mi_desk_self()
-        func rect(_ value:MIDeskRect) -> NSRect {
-            NSRect(x:CGFloat(value.x),y:CGFloat(value.y),width:CGFloat(value.w),height:CGFloat(value.h))
-        }
-        return (0..<mi_desk_count()).map { slot in
-            let desktop = rect(mi_desk_bounds(slot))
-            let screens = (0..<mi_desk_screen_count(slot)).map { rect(mi_desk_screen(slot,$0)) }
-            let name = String(validatingUTF8:mi_desk_name(slot)) ?? ""
+        let role = mi_desk_role(), count = mi_desk_count()
+        let sharing = role == Int32(MI_DESK_HOST) || role == Int32(MI_DESK_FOLLOW)
+        return (0..<count).map { slot in
+            let desktop = desktopRect(mi_desk_bounds(slot))
+            let screens = (0..<mi_desk_screen_count(slot)).map { desktopRect(mi_desk_screen(slot,$0)) }
+            let name = !sharing && slot != own && count == 2 ? "对端" : (String(validatingUTF8:mi_desk_name(slot)) ?? "")
             return DeskComputer(slot:slot,name:name,local:slot == own,online:mi_desk_online(slot) != 0,
                 rect:desktop,screens:screens,channels:HandoffChannels(
                     mouse:mi_desk_channel(slot,Int32(MI_DESK_MOUSE)),
-                    keyboard:mi_desk_channel(slot,Int32(MI_DESK_KEYBOARD))),member:mi_desk_member(slot) != 0)
+                    keyboard:mi_desk_channel(slot,Int32(MI_DESK_KEYBOARD))),member:mi_desk_member(slot) != 0,sharing:sharing)
         }
         #endif
     }
@@ -526,35 +538,54 @@ struct DeskComputer {
 
 final class DeskMapView: NSView {
     let computers: [DeskComputer]
-    var move: ((Int32,Int32,Int32) -> Void)?
+    var move: ((Int32,Int32,Int32) -> Void)? {
+        didSet { updateHelp() }
+    }
+    var preview = DeskComputer.preview
     var ended: (() -> Void)?
     var selection: Int32? { didSet { needsDisplay = true } }
     private var origin: NSPoint?
-    private var delta = NSPoint.zero
+    private var drop: (x:Int32,y:Int32,boxes:[NSRect])?
     var dragging: Bool { origin != nil }
-    override var acceptsFirstResponder: Bool { true }
+    override var acceptsFirstResponder: Bool { move != nil }
     override var isFlipped: Bool { true }
-    private var desktop: NSRect { computers.reduce(NSRect.null) { $0.union($1.rect) } }
-    private var scale: CGFloat {
-        min((bounds.width-48)/max(1,desktop.width),(bounds.height-26)/max(1,desktop.height))
+    private func scale(for desktop:NSRect) -> CGFloat {
+        min((bounds.width-48)/max(1,desktop.width),(bounds.height-32)/max(1,desktop.height))
     }
 
     init(_ computers:[DeskComputer]) {
         self.computers = computers
         super.init(frame:.zero)
-        heightAnchor.constraint(equalToConstant:164).isActive = true
+        heightAnchor.constraint(equalToConstant:202).isActive = true
         setAccessibilityElement(true)
         setAccessibilityRole(.group)
-        setAccessibilityLabel("屏幕排列。按 A、B、C 选择设备，方向键移动。")
-        toolTip = "拖动整台电脑，或按 A、B、C 选择设备，用方向键移动。只改变跨电脑切换位置。"
+        updateHelp()
+    }
+    private func updateHelp() {
+        let keys = computers.map { $0.letter }.joined(separator:"、")
+        let names = computers.map { device -> String in
+            if device.local { return device.short }
+            if !device.sharing { return device.letter + " " + device.label }
+            if !device.member { return device.letter + " 待加入" }
+            let status = device.online ? "在线" : "离线"
+            return "\(device.letter) \(device.label)（\(status)）"
+        }.joined(separator:"，")
+        let help = move == nil ? "等待主设备同步屏幕" : "按 \(keys) 选择电脑，方向键移动，Esc 取消拖动。"
+        setAccessibilityLabel("屏幕排列。\(names)。\(help)")
+        toolTip = "\(names)\n\(help)"
     }
     required init?(coder:NSCoder) { fatalError() }
 
     func frame(for computer:DeskComputer,screen:NSRect) -> NSRect {
-        let offset = selection == computer.slot ? delta : .zero
-        return NSRect(x:bounds.midX+(computer.rect.minX+screen.minX-desktop.midX)*scale+offset.x,
-                      y:bounds.midY+(computer.rect.minY+screen.minY-desktop.midY)*scale+offset.y,
-                      width:screen.width*scale,height:screen.height*scale)
+        // Moving the middle computer can reconnect its neighbour too. Show
+        // the entire proposed layout, including placements outside the old bounds.
+        let boxes = drop?.boxes ?? computers.map { $0.rect }
+        let desktop = boxes.reduce(NSRect.null) { $0.union($1) }
+        let box = boxes[Int(computer.slot)]
+        let zoom = scale(for:desktop)
+        return NSRect(x:bounds.midX+(box.minX+screen.minX-desktop.midX)*zoom,
+                      y:bounds.midY+(box.minY+screen.minY-desktop.midY)*zoom,
+                      width:screen.width*zoom,height:screen.height*zoom)
     }
     private func monitors(_ computer:DeskComputer) -> [NSRect] {
         let screens = computer.screens.isEmpty ? [NSRect(origin:.zero,size:computer.rect.size)] : computer.screens
@@ -571,31 +602,46 @@ final class DeskMapView: NSView {
             let frames = monitors(computer)
             let selected = selection == computer.slot
             let tint = computer.tint(g)
+            // Keep the small identifiers readable over their own tinted fills.
+            let detail = tint.blended(withFraction:g.dark ? 0.10 : 0.18,of:g.ink) ?? tint
+            let live = !computer.sharing || computer.local || computer.online
             for (index,frame) in frames.enumerated() where frame.width > 4 && frame.height > 4 {
-                let box = frame.insetBy(dx:1.8,dy:1.8)
-                let stroke = selected ? tint : tint.withAlphaComponent(computer.online ? 0.65 : 0.34)
-                if selected && dragging {
-                    g.floatingSurface(box,radius:7,fill:g.color(g.dark ? 0x36435a : 0xdeeafc),edge:stroke)
+                let box = frame.insetBy(dx:2,dy:2)
+                let radius = min(7,min(box.width,box.height)/3)
+                let stroke = selected ? tint : tint.withAlphaComponent(live ? 0.54 : 0.30)
+                let fill = tint.withAlphaComponent(selected ? 0.19 : live ? 0.11 : 0.045)
+                if selected && drop != nil && radius > 1 {
+                    g.floatingSurface(box,radius:radius,fill:fill,edge:stroke)
                 } else {
-                    g.flat(box,min(7,min(box.width,box.height)/3),
-                           tint.withAlphaComponent(computer.online ? 0.14 : 0.07),stroke)
+                    g.flat(box,radius,fill,stroke)
                 }
-                guard frame.width > 20, frame.height > 15 else { continue }
+                guard frame.width > 20, frame.height > 16 else { continue }
                 let style = NSMutableParagraphStyle()
                 style.alignment = .center
                 style.lineBreakMode = .byTruncatingTail
-                let text = computer.monitorLabel(index,width:frame.width) as NSString
-                let attrs:[NSAttributedString.Key:Any] = [
-                    .font:NSFont.systemFont(ofSize:frame.width < 35 ? 10 : 11.5,weight:.semibold),
-                    .foregroundColor:tint, .paragraphStyle:style]
-                let height = text.size(withAttributes:attrs).height
-                text.draw(in:NSRect(x:frame.minX+3,y:frame.midY-height/2,
-                                     width:frame.width-6,height:height+1),withAttributes:attrs)
+                let caption = computer.caption(index,in:frame)
+                func line(_ text:String,_ font:NSFont,_ color:NSColor,at y:CGFloat) {
+                    let attrs:[NSAttributedString.Key:Any] = [
+                        .font:font, .foregroundColor:color, .paragraphStyle:style]
+                    let h = ceil((text as NSString).size(withAttributes:attrs).height)
+                    (text as NSString).draw(in:NSRect(x:frame.minX+4,y:y-h/2,width:frame.width-8,height:h+1),
+                                            withAttributes:attrs)
+                }
+                if let name = caption.name {
+                    line(name,.systemFont(ofSize:12.5,weight:.semibold),live || selected ? g.ink : g.sub,at:frame.midY-7.5)
+                    line(caption.detail,.systemFont(ofSize:10.5,weight:.medium),detail,at:frame.midY+8)
+                } else {
+                    line(caption.detail,.systemFont(ofSize:frame.width < 35 ? 10 : 11.5,weight:.semibold),
+                         detail,at:frame.midY)
+                }
             }
         }
     }
     override func resetCursorRects() {
-        if move != nil { addCursorRect(bounds.insetBy(dx:12,dy:4),cursor:.openHand) }
+        guard move != nil else { return }
+        for computer in computers {
+            for screen in monitors(computer) { addCursorRect(screen,cursor:.openHand) }
+        }
     }
     override func mouseDown(with event:NSEvent) {
         guard move != nil else { return }
@@ -604,36 +650,50 @@ final class DeskMapView: NSView {
         window?.makeFirstResponder(self)
         origin = p
         selection = device.slot
-        delta = .zero
-        needsDisplay = true
     }
     override func mouseDragged(with event:NSEvent) {
-        guard let origin else { return }
+        guard let origin, let computer = computers.first(where:{ $0.slot == selection }) else { return }
         let p = convert(event.locationInWindow,from:nil)
-        delta = NSPoint(x:p.x-origin.x,y:p.y-origin.y)
+        let dx = p.x-origin.x, dy = p.y-origin.y
+        // Keep pointer distance in the original scale, even if the preview refits.
+        let zoom = scale(for:computers.reduce(NSRect.null) { $0.union($1.rect) })
         NSCursor.closedHand.set()
         needsDisplay = true
+        guard hypot(dx,dy) > 3, zoom > 0,
+              let target = position(computer,dx/zoom,dy/zoom),
+              let boxes = preview(computer.slot,target.x,target.y), boxes.count == computers.count else {
+            drop = nil
+            return
+        }
+        drop = (target.x,target.y,boxes)
     }
-    override func mouseUp(with event:NSEvent) {
-        guard origin != nil, let computer = computers.first(where:{ $0.slot == selection }) else { return }
-        defer { ended?() }
-        let offset = delta
+    private func finishDrag(commit:Bool) {
+        let target = drop
         origin = nil
-        delta = .zero
+        drop = nil
         needsDisplay = true
         NSCursor.arrow.set()
-        guard hypot(offset.x,offset.y) > 3 && scale > 0 else { return }
-        submit(computer,offset.x/scale,offset.y/scale)
+        window?.invalidateCursorRects(for:self)
+        if commit, let slot = selection, let target { move?(slot,target.x,target.y) }
+        ended?()
+    }
+    override func mouseUp(with event:NSEvent) {
+        if dragging { finishDrag(commit:true) }
     }
     override func keyDown(with event:NSEvent) {
         guard move != nil else { return }
+        if event.keyCode == 53 {
+            selection = nil
+            if dragging { finishDrag(commit:false) }
+            return
+        }
+        guard !dragging else { return }
         let key = event.charactersIgnoringModifiers?.uppercased() ?? ""
         if let choice = computers.first(where:{ key == $0.letter || key == String($0.slot+1) }) {
             selection = choice.slot
             needsDisplay = true
             return
         }
-        if event.keyCode == 53 { origin = nil; delta = .zero; selection = nil; needsDisplay = true; ended?(); return }
         guard let computer = computers.first(where:{ $0.slot == selection }) else { super.keyDown(with:event); return }
         let step = event.modifierFlags.contains(.shift) ? CGFloat(64) : max(computer.rect.width,computer.rect.height)
         switch event.keyCode {
@@ -644,10 +704,14 @@ final class DeskMapView: NSView {
         default: super.keyDown(with:event)
         }
     }
-    private func submit(_ computer:DeskComputer,_ x:CGFloat,_ y:CGFloat) {
+    private func position(_ computer:DeskComputer,_ x:CGFloat,_ y:CGFloat) -> (x:Int32,y:Int32)? {
         let left = computer.rect.minX+x, top = computer.rect.minY+y
-        guard abs(left) <= 1_000_000 && abs(top) <= 1_000_000 else { return }
-        move?(computer.slot,Int32(left.rounded()),Int32(top.rounded()))
+        guard abs(left) <= 1_000_000 && abs(top) <= 1_000_000 else { return nil }
+        return (Int32(left.rounded()),Int32(top.rounded()))
+    }
+    private func submit(_ computer:DeskComputer,_ x:CGFloat,_ y:CGFloat) {
+        guard let target = position(computer,x,y) else { return }
+        move?(computer.slot,target.x,target.y)
     }
 }
 
@@ -662,7 +726,6 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     var onChanged: () -> Void = {}
     var onToggleMirrorNow: (() -> Void)?
     var onAbout: () -> Void = {}
-    var onClassicPanel: () -> Void = {}
 
     private var window: NSWindow?
     private var tabControl: SettingsTabs?
@@ -1370,6 +1433,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     }
 
     private weak var deskMap: DeskMapView?
+    private weak var channelButton: NSButton?
+    private var channelsExpanded = false
     private weak var imageLimit: ClosurePopUp?
     private var deferredDeskRefresh = false
     func refreshDesk() {
@@ -1406,10 +1471,19 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     }
     @objc private func resetDesk() { deskChanged(mi_desk_reset_layout()) }
 
-    private func addDeskSettings(to stack:NSStackView, computers:[DeskComputer]) {
+    @objc private func toggleDeskChannels() {
+        channelsExpanded.toggle()
+        refreshDesk()
+        if let channelButton { window?.makeFirstResponder(channelButton) }
+    }
+
+    private func deskCard(in stack:NSStackView, computers:[DeskComputer]) -> CardView {
         let card = CardView()
-        addSectionHeader(stack,"设备与屏幕")
         let count = ClosurePopUp(items:["2 台","3 台"],selected:computers.count-2)
+        count.controlSize = .small
+        count.setAccessibilityLabel("设备数量")
+        count.toolTip = "同步三台电脑时，请先加入同一个共享组。"
+        addSectionHeader(stack,"设备与屏幕",action:count)
         count.onSelect = { [weak self] i in
             guard (0...1).contains(i) else { return }
             if mi_desk_set_count(Int32(i+2)) != 0 { self?.deskChanged(1); return }
@@ -1419,15 +1493,23 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             alert.informativeText = "请先完成同步。如果第三台电脑已加入，需保留它的通道。"
             if let window = self?.window { alert.beginSheetModal(for:window,completionHandler:nil) }
         }
-        card.addRow(makeSettingRow(title:"设备数量",subtitle:"三台电脑同步时需加入同一个共享组。",control:count))
         let layout = ClosureToggle(on:mi_desk_layout() != 0)
         layout.onToggle = { [weak self] on in self?.deskChanged(mi_desk_set_layout(on ? 1 : 0)) }
-        card.addRow(makeSettingRow(title:"按屏幕排列切换",
-            subtitle:"触边时切到相邻电脑。",control:layout))
+        layout.toolTip = "开启后，触边时切换到相邻电脑。"
+        card.addRow(makeSettingRow(title:"按屏幕排列切换",control:layout))
         let map = DeskMapView(computers)
         deskMap = map
         if computers.contains(where:{ $0.local }) {
-            map.move = { [weak self] slot,x,y in self?.deskChanged(mi_desk_move(slot,x,y)) }
+            map.move = { [weak self] slot,x,y in
+                guard let self else { return }
+                // Don't apply a drag to different devices after a remote update.
+                let now = DeskComputer.read()
+                guard computers.elementsEqual(now,by:{ old,new in
+                    old.slot == new.slot && old.local == new.local && old.name == new.name &&
+                    old.rect == new.rect && old.screens == new.screens
+                }) else { self.deskChanged(0); return }
+                self.deskChanged(mi_desk_move(slot,x,y))
+            }
         }
         map.ended = { [weak self] in
             if self?.deferredDeskRefresh == true { self?.refreshDesk() }
@@ -1439,8 +1521,32 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         count.isEnabled = map.move != nil
         layout.isEnabled = map.move != nil
         reset.isEnabled = map.move != nil
-        card.addRow(makeSettingRow(title:"拖动电脑调整位置",control:reset),divider:false)
-        addFullWidth(stack,card)
+        let hint = map.move == nil ? "等待主设备同步屏幕" : "拖动屏幕调整位置，同一台电脑的屏幕一起移动。"
+        let caption = NSTextField(labelWithString:hint)
+        caption.font = .systemFont(ofSize:11)
+        caption.textColor = .secondaryLabelColor
+        caption.lineBreakMode = .byTruncatingTail
+        caption.setContentCompressionResistancePriority(.defaultLow,for:.horizontal)
+        caption.setContentHuggingPriority(.defaultLow,for:.horizontal)
+        reset.setContentHuggingPriority(.required,for:.horizontal)
+        let footer = NSStackView(views:[caption,reset])
+        footer.orientation = .horizontal
+        footer.distribution = .fill
+        footer.alignment = .centerY
+        footer.edgeInsets = NSEdgeInsets(top:3,left:14,bottom:10,right:14)
+        card.addRow(footer,divider:false)
+
+        let toggle = NSButton(title:channelsExpanded ? "收起" : "展开",target:self,action:#selector(toggleDeskChannels))
+        toggle.controlSize = .small
+        toggle.bezelStyle = .rounded
+        toggle.identifier = NSUserInterfaceItemIdentifier("deskChannels")
+        toggle.setAccessibilityLabel(toggle.title + "键鼠通道")
+        channelButton = toggle
+        let local = computers.first { $0.local }
+        let summary = local.map { "本机 \($0.letter) · \($0.channels.label)" }
+        card.addRow(makeSettingRow(title:"键鼠通道",
+            subtitle:channelsExpanded ? "选择已占用的通道时，两台电脑会互换通道。" : summary,control:toggle))
+        return card
     }
 
     private var pinnedMenu = false
@@ -1545,9 +1651,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         card.addRow(makeSettingRow(title:"联动键盘",
             subtitle:currentKeyboard == .mxKeys ? "仅支持原版 MX Keys。" : nil,control:keyboard))
         addFullWidth(stack,card)
-        addDeskSettings(to:stack,computers:computers)
-        addSectionHeader(stack,"配对通道")
-        let channels = CardView()
+        let channels = deskCard(in:stack,computers:computers)
         func route(_ kind:Int32) -> NSStackView {
             let row = NSStackView()
             row.orientation = .horizontal
@@ -1555,8 +1659,10 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             row.spacing = 10
             for device in computers {
                 let label = NSTextField(labelWithString:device.short)
-                label.font = .systemFont(ofSize:11)
-                label.textColor = .secondaryLabelColor
+                label.font = .systemFont(ofSize:11,weight:.medium)
+                label.textColor = NSColor(name:nil) { appearance in
+                    device.tint(Glass(dark:appearance.bestMatch(from:[.aqua,.darkAqua]) == .darkAqua))
+                }
                 label.toolTip = device.name
                 let value = kind == mouseKind ? device.channels.mouse : device.channels.keyboard
                 let picker = ClosurePopUp(items:["1","2","3"],selected:Int(value)-1)
@@ -1575,10 +1681,12 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             }
             return row
         }
-        let mouseRoute = route(mouseKind)
-        let keyboardRoute = route(keyboardKind)
-        channels.addRow(makeSettingRow(title:"鼠标通道",control:mouseRoute))
-        channels.addRow(makeSettingRow(title:"键盘通道",control:keyboardRoute))
+        let mouseRoute = channelsExpanded ? route(mouseKind) : nil
+        let keyboardRoute = channelsExpanded ? route(keyboardKind) : nil
+        if let mouseRoute, let keyboardRoute {
+            channels.addRow(makeSettingRow(title:"鼠标通道",control:mouseRoute))
+            channels.addRow(makeSettingRow(title:"键盘通道",control:keyboardRoute))
+        }
         let status = NSTextField(wrappingLabelWithString:controller.status)
         status.font = .systemFont(ofSize:11)
         status.textColor = .secondaryLabelColor
@@ -1780,9 +1888,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             hub?.updateIcon()
         }
         menu.addRow(makeSettingRow(title: "显示菜单栏图标", subtitle: hub.mustKeepMenu ?
-            "没有其他可用入口，已保留图标。" : "左键打开工具台，右键切换输入。", control: icon))
-        menu.addRow(makeSettingRow(title: "经典显示器面板",
-            control: button("打开面板", #selector(openClassic))))
+            "没有其他可用入口，已保留图标。" : "左键打开工具台，右键显示菜单。", control: icon))
         addFullWidth(stack, menu)
         return stack
     }
@@ -1815,7 +1921,9 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         genCard.addRow(makeSettingRow(title: "开机自动启动", control: autoToggle))
         genCard.addRow(makeSettingRow(title:"系统权限",subtitle:"查看各项功能的授权状态。",control:permissionButton()))
         addFullWidth(stack,genCard)
-        addSectionHeader(stack,"应用与更新")
+        let quit = button("退出 OrbitHub", #selector(NSApplication.terminate(_:)))
+        quit.target = NSApp
+        addSectionHeader(stack, "应用与更新", action: quit)
         let updates = CardView()
 
         let cfgBtn = NSButton(title: "打开配置目录", target: self, action: #selector(openConfigDir))
@@ -2142,7 +2250,6 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         hub?.shelf.manage()
         updateShelfUI()
     }
-    @objc private func openClassic() { onClassicPanel() }
 
     @objc private func doAbout() {
         onAbout()

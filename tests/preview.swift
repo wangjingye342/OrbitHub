@@ -55,7 +55,7 @@ do {
 }
 print("First-launch persistence, legacy upgrade, five settings routes and permission states passed.")
 
-var sample = PanelModel()
+var sample = HubDisplayModel()
 sample.inputs = [InputSource(code: 16, title: "DisplayPort", short: "DP"),
                  InputSource(code: 17, title: "HDMI 1"),
                  InputSource(code: 18, title: "HDMI 2"),
@@ -64,7 +64,6 @@ sample.currentCode = 15
 sample.currentLabel = "USB-C"
 sample.monitors = ["工作室"]
 sample.shared = true
-sample.peerIp = "192.0.2.1"
 sample.selfCode = 15
 sample.peerCode = 16
 sample.canMirror = true
@@ -74,84 +73,26 @@ for (width, height, scale, expected) in [(2560,1080,1,true), (3840,1080,1,true),
     precondition(PopupSizing.compactUltrawide(NSSize(width: CGFloat(width), height: CGFloat(height)),
                                               backingScale: CGFloat(scale)) == expected)
 }
-for enlarged in [false,true] {
-    for dark in [false,true] {
-        let panel = PanelView(model: sample, enlarged: enlarged)
-        panel.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
-        let size = panel.bounds.size
-        precondition(panel.surface.width == (enlarged ? 400 : 368))
-        for scale in [1,2] {
-            let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(size.width)*scale,
-                                       pixelsHigh: Int(size.height)*scale, bitsPerSample: 8, samplesPerPixel: 4,
-                                       hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
-                                       bytesPerRow: 0, bitsPerPixel: 0)!
-            rep.size = size
-            NSGraphicsContext.saveGraphicsState()
-            let ctx = NSGraphicsContext(bitmapImageRep: rep)!
-            NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx.cgContext, flipped: true)
-            let transform = NSAffineTransform()
-            transform.translateX(by: 0, yBy: size.height)
-            transform.scaleX(by: 1, yBy: -1)
-            transform.concat()
-            // Start with white corners to catch stale rectangular pixels.
-            NSColor.white.setFill()
-            panel.bounds.fill()
-            panel.draw(panel.bounds)
-            NSGraphicsContext.restoreGraphicsState()
-            let pad = Int(PopupSizing.gutter)
-            for x in [pad+1, Int(size.width)-pad-2] {
-                for y in [pad+1, Int(size.height)-pad-2] {
-                    let pixel = rep.colorAt(x: x*scale, y: y*scale)!.usingColorSpace(.deviceRGB)!
-                    // Only a faint black shadow is allowed outside the curve.
-                    precondition(pixel.alphaComponent < 0.4)
-                    precondition(pixel.alphaComponent < 0.01 ||
-                                 max(pixel.redComponent, pixel.greenComponent, pixel.blueComponent) < 0.20)
-                }
-            }
-            precondition(rep.colorAt(x: rep.pixelsWide/2, y: rep.pixelsHigh/2)!.alphaComponent > 0.9)
-            if (scale == 2 && !enlarged) || scale == 1 {
-                let suffix = scale == 2 ? "" : enlarged ? "-wide" : "-1x"
-                let theme = dark ? "dark" : "light"
-                try rep.representation(using: .png, properties: [:])!.write(
-                    to: URL(fileURLWithPath: "mac-\(theme)\(suffix).png"))
-            }
-        }
-        // Construct the real borderless window too. A rectangular backdrop
-        // behind the custom view cannot be detected by draw(_:) alone.
-        let popup = PopupPanel(view: panel, surfaceOrigin: NSPoint(x: 120, y: 120))
-        panel.stopMotion()
-        precondition(popup.contentView === panel && !popup.hasShadow && !popup.isOpaque)
-        precondition(!panel.isOpaque && popup.backgroundColor.alphaComponent == 0)
-        precondition(panel.surface.size == NSSize(width: enlarged ? 400 : 368, height: enlarged ? 305 : 281))
-        var selected: UInt16?
-        panel.onPickInput = { selected = $0 }
-        let point = NSPoint(x: panel.surface.minX + 210 * panel.drawScale,
-                            y: panel.surface.minY + (sample.gridY + 20) * panel.drawScale)
-        let location = panel.convert(point, to: nil)
-        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
-            let event = NSEvent.mouseEvent(with: type, location: location, modifierFlags: [], timestamp: 1,
-                                           windowNumber: popup.windowNumber, context: nil,
-                                           eventNumber: 1, clickCount: 1, pressure: 1)!
-            if type == .leftMouseDown { panel.mouseDown(with: event) } else { panel.mouseUp(with: event) }
-        }
-        precondition(selected == 17)
-        let top = popup.frame.maxY
-        var expanded = sample
-        expanded.monitors = ["第一块", "第二块"]
-        panel.refresh(model: expanded)
-        precondition(popup.frame.maxY == top && panel.frame.size == PanelView.windowSize(expanded, scale: panel.drawScale))
-        panel.stopMotion()
-        popup.close()
-    }
-}
-print("Panel alpha at all four corners, both themes, display sizing and input hit areas passed.")
-
 // Capture every settings page with sample names, addresses and permissions.
 UserDefaults.standard.register(defaults:["SharedDisplay":"LHC907D","LinkEnabled":true])
 if let info = NSDictionary(contentsOfFile:"macos/Info.plist"),
    let version = info["OrbitHubReleaseVersion"] as? String { Link.version = version }
 let settings = SettingsWindowController()
 let previewHub = DesktopHub() // not started, no network listener or hotkey registration
+do {
+    let menu = previewHub.statusMenu()
+    precondition(menu.items.count == 4 && menu.items[2].action == nil)
+    let commands = menu.items.filter { $0.action != nil }
+    precondition(commands.map(\.title) == ["打开工具台", "设置…", "退出 OrbitHub"])
+    precondition(commands[0].target === previewHub && commands[0].action != nil)
+    precondition(commands[1].target === previewHub && commands[1].keyEquivalent == ",")
+    precondition(commands[2].target === app && commands[2].action == #selector(NSApplication.terminate(_:)))
+    var selected: HubAction?
+    previewHub.perform = { selected = $0 }
+    menu.performActionForItem(at: 1)
+    precondition(selected == .settings)
+    previewHub.perform = { _ in }
+}
 settings.hub = previewHub
 settings.displayCount = { 1 }
 settings.displayKey = { _ in "LHC907D" }
@@ -193,11 +134,11 @@ precondition(SettingsSection.allCases.map { $0.title } == ["设备与同步","�
 let settingPages: [(SettingsSection,String,[String])] = [
     (.link,"pairing",["当前连接","对端电脑","设置来源","同步状态","连接诊断","移除配对"]),
     (.handoff,"handoff-settings",["本机键鼠","设备与屏幕","按屏幕排列切换","联动键盘","联动鼠标",
-                                  "鼠标通道","键盘通道","兼容互换键位","触边屏幕"]),
+                                  "键鼠通道","兼容互换键位","触边屏幕"]),
     (.display,"settings",["显示器与本机端口","桌面与 HDR","切走后自动收拢桌面到内建屏"]),
     (.files,"files-settings",["剪贴板同步","同步图片","同步文本","同步文件","单张图片上限","同步状态",
                                "文件暂存区","同步范围","保留时间","暂存容量"]),
-    (.hub,"hub-settings",["呼出方式","全局快捷键","悬停展开","模块布局","显示与排序","快捷入口","经典显示器面板"]),
+    (.hub,"hub-settings",["呼出方式","全局快捷键","悬停展开","模块布局","显示与排序","快捷入口","显示菜单栏图标"]),
     (.general,"general-settings",["启动与权限","开机自动启动","系统权限","应用与更新","诊断与日志"])
 ]
 precondition(settingPages.map { $0.0 } == SettingsSection.allCases)
@@ -210,6 +151,11 @@ for dark in [false,true] {
         let labels = visibleLabels(content)
         precondition(required.allSatisfy(labels.contains), "Incomplete settings page \(section.title)")
         if section == .hub { precondition(!labels.contains("设备与屏幕") && !labels.contains("剪贴板同步")) }
+        if section == .general {
+            // Keep a direct way to quit even with the status item hidden.
+            let quit = allButtons(content).first { $0.title == "退出 OrbitHub" }
+            precondition(quit?.target === app && quit?.action == #selector(NSApplication.terminate(_:)))
+        }
         if section == .link { precondition(!labels.contains("文件暂存区") && !labels.contains("启用键鼠切换")) }
         if section == .files || section == .handoff || section == .general || section == .link {
             precondition(permissionButton(content) != nil)
@@ -233,15 +179,24 @@ do {
     let map = findDesk(content)!
     precondition(map.computers.count == 3 && map.computers[0].screens.count == 2)
     precondition(map.computers.map { $0.letter } == ["A","B","C"])
-    precondition(map.computers[0].monitorLabel(0,width:120) == "A1")
-    precondition(map.computers[0].monitorLabel(1,width:72) == "A2")
-    precondition(map.computers[1].monitorLabel(0,width:50) == "B")
+    let pair = DeskMapView(Array(map.computers.prefix(2)))
+    precondition(pair.toolTip?.contains("等待主设备同步屏幕") == true)
+    pair.setFrameSize(NSSize(width:360,height:202))
+    let laptop = pair.computers[1]
+    let second = pair.frame(for:laptop,screen:laptop.screens[0])
+    precondition(pair.bounds.contains(second) && laptop.caption(0,in:second).name == "本机")
+    let small = NSRect(x:0,y:0,width:50,height:32)
+    precondition(map.computers[0].caption(1,in:small) == (nil,"A2"))
+    precondition(map.computers[1].caption(0,in:small) == (nil,"B"))
     func box(_ i:Int,_ j:Int) -> NSRect {
         let device = map.computers[i]
         let r = map.frame(for:device,screen:device.screens[j])
         precondition(map.bounds.contains(r))
         return r
     }
+    precondition(map.computers[0].caption(0,in:box(0,0)) == ("工作室","A1"))
+    precondition(map.computers[1].caption(0,in:box(1,0)) == ("本机","B"))
+    precondition(map.computers[2].caption(0,in:box(2,0)) == ("书房","C · 离线"))
     precondition(abs(box(0,1).maxX-box(1,0).minX) < 0.01)
     precondition(abs(box(1,0).maxY-box(2,0).minY) < 0.01)
     let scroll = map.enclosingScrollView!
@@ -251,8 +206,65 @@ do {
     window.displayIfNeeded()
     content.cacheDisplay(in:content.bounds,to:bitmap)
     try bitmap.representation(using:.png,properties:[:])!.write(to:URL(fileURLWithPath:"mac-desk-layout.png"))
-    let oldOffset = scroll.contentView.bounds.origin.y
+    // Drive the real view without writing preferences or sending HID commands.
+    var proposals = [[Int32]](), moves = [[Int32]]()
+    let original = map.computers.map { $0.rect }
+    map.preview = { slot,x,y in
+        proposals.append([slot,x,y])
+        var snapped = original
+        snapped[1].origin = NSPoint(x:0,y:1080)
+        snapped[2].origin = NSPoint(x:1728,y:1080)
+        return snapped
+    }
+    map.move = { moves.append([$0,$1,$2]) }
+    precondition(map.toolTip?.contains("方向键移动") == true)
+    func pointer(_ type:NSEvent.EventType,_ point:NSPoint) {
+        let event = NSEvent.mouseEvent(with:type,location:map.convert(point,to:nil),modifierFlags:[],
+            timestamp:1,windowNumber:window.windowNumber,context:nil,eventNumber:1,clickCount:1,pressure:1)!
+        switch type {
+        case .leftMouseDown: map.mouseDown(with:event)
+        case .leftMouseDragged: map.mouseDragged(with:event)
+        default: map.mouseUp(with:event)
+        }
+    }
+    func deskKey(_ code:UInt16,_ chars:String = "") {
+        let event = NSEvent.keyEvent(with:.keyDown,location:.zero,modifierFlags:[],timestamp:1,
+            windowNumber:window.windowNumber,context:nil,characters:chars,charactersIgnoringModifiers:chars,
+            isARepeat:false,keyCode:code)!
+        map.keyDown(with:event)
+    }
+    let start = NSPoint(x:box(1,0).midX,y:box(1,0).midY)
+    let end = NSPoint(x:start.x-80,y:start.y+40)
+    pointer(.leftMouseDown,start)
+    pointer(.leftMouseDragged,end)
+    precondition(moves.isEmpty && proposals.count == 1 && proposals[0][0] == 1)
+    precondition(abs(box(1,0).minY-box(0,0).maxY) < 0.01)
+    precondition(abs(box(1,0).maxX-box(2,0).minX) < 0.01)
+    deskKey(53)
+    pointer(.leftMouseUp,end)
+    precondition(!map.dragging && moves.isEmpty && abs(box(1,0).midX-start.x) < 0.01)
+    pointer(.leftMouseDown,start)
+    pointer(.leftMouseDragged,end)
+    pointer(.leftMouseUp,end)
+    precondition(moves.count == 1 && moves[0] == proposals.last!)
+    deskKey(0,"a")
+    deskKey(124)
+    precondition(moves.count == 2 && moves[1] == [0,4480,0])
+
+    func channelToggle() -> NSButton {
+        allButtons(content).first { $0.identifier?.rawValue == "deskChannels" }!
+    }
+    let collapsed = visibleLabels(content)
+    precondition(collapsed.contains("本机 B · 鼠标 1 · 键盘 2"))
+    precondition(!collapsed.contains("鼠标通道") && !collapsed.contains("键盘通道"))
+    channelToggle().performClick(nil)
+    let expanded = visibleLabels(content)
+    precondition(expanded.contains("鼠标通道") && expanded.contains("键盘通道"))
+    let oldOffset = findDesk(content)!.enclosingScrollView!.contentView.bounds.origin.y
     settings.refreshDesk()
+    precondition(visibleLabels(content).contains("键盘通道"))
+    channelToggle().performClick(nil)
+    precondition(!visibleLabels(content).contains("键盘通道"))
     let updated = findDesk(content)!.enclosingScrollView!
     precondition(abs(oldOffset-updated.contentView.bounds.origin.y) < 1)
     let bottom = max(0,(updated.documentView?.bounds.height ?? 0)-updated.contentView.bounds.height)

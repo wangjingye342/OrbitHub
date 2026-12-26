@@ -5,7 +5,7 @@
 #include <vector>
 #include <cwchar>
 #include "glass.h"
-#include "popup.h"
+#include "ui_theme.h"
 #include "hub_modules.h"
 
 // A modal draft. The live dashboard and saved preferences change together,
@@ -290,7 +290,7 @@ inline bool show(HWND owner,uint32_t &order,int &shelfUnits,int inputs=4) {
     float scale=std::min({desired,(work.right-work.left-12)/float(W),(work.bottom-work.top-12)/float(H)});
     if(scale<=0)return false;
     int w=int(W*scale+.5f),height=int(H*scale+.5f);
-    UiTheme theme{};PopupGetTheme(&theme);
+    UiTheme theme{};UiGetTheme(&theme);
     Draft draft(order,shelfUnits,theme.dark!=FALSE);
     draft.desktop=(work.right-work.left)/desired;
     draft.inputs=inputs;

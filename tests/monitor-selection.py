@@ -13,7 +13,8 @@ stubs=r'''
 static int alerts, saves, writes, linked=1, bound=1, requestedTab=-1;
 static void notice(const WCHAR *msg) {assert(*msg); alerts++;}
 static void saveSelected(void) {saves++;}
-static void showMenu(void) {assert(0);}
+static int toggles, lastCommand;
+void Hub_Toggle(void){toggles++;}
 static void openSettings(int tab){requestedTab=tab;}
 static void onSettingsAction(int id,int idx){assert(0);}
 static void doSet(DWORD value){writes++;}
@@ -23,7 +24,6 @@ static int clipMask(const char *s){return 0;}
 static const WCHAR *clipStatus(BOOL ready,int enabled){return L"";}
 static struct {int kind,id;} clipOptions[1];
 #define CLIP_OPTION_COUNT 1
-BOOL PopupIsOpen(void){return FALSE;}
 BOOL Link_Online(void){return linked;}
 const char *Link_PeerIp(void){return "192.0.2.13";}
 void mi_clip_binding(char out[33],const char *p,const char *k){strcpy(out,bound?"bound":"");}
@@ -42,12 +42,13 @@ static void fakeEnumeration(void) {
 int ImageClip_CurrentKind(void){return 0;}
 '''
 handle=fn('static void handleCommand(int id) {')
-handle=handle[:handle.index('    INPUT_ITEM *its')]+'    assert(0);\n}\n'
+handle=handle[:handle.index('    INPUT_ITEM *its')]+'    lastCommand=id;\n}\n'
 code=prefix+stubs+handle+''.join(fn(sig) for sig in (
     'static MON_CFG *findCfg(', 'static int itemsFor(int monIdx, INPUT_ITEM **out) {',
     'static int findMonitorByKey(const WCHAR *key) {', 'static int uniqueMonitor(',
     'static BOOL knownInput(', 'static BOOL clipPeerReady(', 'static int monitorAfterRescan(',
     'static void sortMonitors(', 'static void nameMonitors(void) {','static void scanMonitors(void) {',
+    'static void toggleHub(void) {', 'static void trayAction(',
     'static BOOL readHub(', 'static BOOL hubMatchesMonitors(', 'static void hubAction('))
 code+=r'''
 static void rejected(const HubSnapshot *v,DWORD target) {
@@ -58,7 +59,16 @@ static void rejected(const HubSnapshot *v,DWORD target) {
 int main(void) {
     InitializeCriticalSection(&g_cs);
     g_evtWork=CreateEventW(NULL,FALSE,FALSE,NULL);
+    assert(SID_HUB_OPEN==422 && SID_LAYOUT==424 && HUB_INPUT==4 && ID_EXIT==2005);
+    trayAction(HUB_TRAY_OPEN);assert(!toggles && requestedTab==STAB_HUB);
+    hubAvailable=TRUE;
+    trayAction(HUB_TRAY_OPEN);assert(toggles==1);
+    trayAction(HUB_TRAY_RESCAN);assert(lastCommand==ID_RESCAN);
+    trayAction(HUB_TRAY_SETTINGS);assert(lastCommand==ID_SETTINGS);
+    trayAction(HUB_TRAY_EXIT);assert(lastCommand==ID_EXIT);
+    lastCommand=0;trayAction(0);assert(!lastCommand && toggles==1);
     HubSnapshot v={0};
+    hubAction(3,0,&v);assert(!lastCommand && !writes && !alerts);
     g_monTotal=2;
     for(int i=0;i<HUB_MAX_MONITORS;i++){
         swprintf(g_mons[i].name,64,L"Monitor %d",i);

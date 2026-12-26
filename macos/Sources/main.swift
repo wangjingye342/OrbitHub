@@ -1,9 +1,7 @@
-// OrbitHub for macOS — 菜单栏切换显示器输入源（DDC/CI / VCP 0x60）
+// OrbitHub for macOS — 菜单栏工具台、设备联动与显示器输入源控制（DDC/CI / VCP 0x60）
 //
 // 适用于 Apple Silicon（M 系列）。通过 IOKit 的 IOAVService 私有接口
 // 向显示器发送 DDC/CI 指令，无需任何驱动或第三方软件。
-//
-// 界面与 Windows 版保持一致：自绘面板、输入源按钮、淡入与缓动动画、跟随深浅色。
 //
 // 编译：见 build.sh（swiftc，arm64）
 
@@ -11,7 +9,6 @@ import Cocoa
 import IOKit
 import Darwin
 import CoreGraphics
-import QuartzCore
 
 // MARK: - 日志
 //
@@ -748,7 +745,7 @@ enum ClipboardSync {
                 }
             }
             // Only poll when authorized and online. Avoid reloading link
-            // settings or rebuilding the panel on each pasteboard check.
+            // settings on each pasteboard check.
             let timer = Timer(timeInterval: 0.05, repeats: true) { _ in
                 guard Link.online, let active = session, active.generation == Link.generation,
                       active.ip == Link.peerIp else { stop(); return }
@@ -1580,101 +1577,12 @@ enum DisplayMirror {
     }
 }
 
-// MARK: - 主题
-
-enum L {
-    static let width: CGFloat = 368
-    static let radius: CGFloat = 18
-}
-
-struct PanelModel {
-    var inputs: [InputSource] = []
-    var currentCode: UInt16?
-    var currentLabel: String = "未响应"
-    var monitors: [String] = []
-    var monIndex: Int = 0
-    // Presentation only. A unique match can label the shared display in
-    // a picker without relaxing the one-monitor DDC routing guard.
-    var sharedMonitorIndex: Int?
-    /// 本机插在哪一路
-    var selfCode: UInt16?
-    /// 配对的那台电脑插在哪一路
-    var peerCode: UInt16?
-    /// 配对对端 IP（用于简洁状态提示）
-    var peerIp: String = ""
-    /// 是否同时存在内建屏与外接屏（可收拢/扩展）
-    var canMirror: Bool = false
-    /// 外接屏当前是否已镜像到内建屏
-    var isMirrored: Bool = false
-
-    var hasDisplay: Bool { !inputs.isEmpty }
-
-    var headerTitle: String {
-        if monitors.indices.contains(monIndex) { return monitors[monIndex] }
-        return "显示器输入"
-    }
-
-    var selectedSeg: Int? {
-        guard let c = currentCode else { return nil }
-        return inputs.firstIndex { $0.code == c }
-    }
-
-    var shared = false
-    var heroY: CGFloat { monitors.count > 1 ? 93 : 44 }
-    var gridY: CGFloat { heroY + 70 }
-    var footerY: CGFloat { gridY + CGFloat((inputs.count + 1) / 2) * 57 + 11 }
-    static func height(for m: PanelModel) -> CGFloat { m.footerY + 42 }
-}
-
-enum RowKind: Int, CaseIterable {
-    case settings, quit
-
-    var title: String {
-        switch self {
-        case .settings: return "设置…"
-        case .quit:     return "退出"
-        }
-    }
-
-    var symbol: String {
-        switch self {
-        case .settings: return "gearshape"
-        case .quit:     return "power"
-        }
-    }
-}
-
-// MARK: - 自绘面板视图
-
-final class PopupPanel: NSPanel {
-    convenience init(view: PanelView, surfaceOrigin: NSPoint) {
-        let frame = NSRect(origin: NSPoint(x: surfaceOrigin.x - PopupSizing.gutter,
-                                           y: surfaceOrigin.y - PopupSizing.gutter), size: view.frame.size)
-        self.init(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
-        isReleasedWhenClosed = false
-        isOpaque = false
-        backgroundColor = .clear
-        hasShadow = false
-        level = .statusBar
-        isFloatingPanel = true
-        hidesOnDeactivate = false
-        animationBehavior = .none
-        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        contentView = view
-        setFrame(frame, display: false)
-    }
-    override var canBecomeKey: Bool { true }
-    override var canBecomeMain: Bool { false }
-}
-
 // MARK: - App
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private let hub = DesktopHub()
     private var displays: [DDCDisplay] = []
-    private var panel: PopupPanel?
-    private var panelView: PanelView?
     private var lastKnownInput: UInt16?
     private var refreshing = false
     private let ddcQueue = DispatchQueue(label: "OrbitHub.DDC")
@@ -1721,7 +1629,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     /// 区分程序自己改镜像与用户在系统设置里手动改布局
     private var applyingMirror = false
-    private var closingPanel = false
     /// 连续几次读不到 DDC，用来消抖与状态文案判断
     private var darkTicks = 0
     private var discoveryTimer: Timer?
@@ -1763,9 +1670,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             img.accessibilityDescription = "OrbitHub 工具台"
             img.isTemplate = true
             button.image = img
-            button.toolTip = "OrbitHub · 左键打开工具台，右键切换输入"
+            button.toolTip = "OrbitHub · 左键打开工具台，右键显示菜单"
             button.target = self
-            button.action = #selector(togglePanel)
+            button.action = #selector(statusClicked(_:))
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
 
@@ -1796,9 +1703,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             Link.selfPort = Store.effectiveSelfPort(self.currentIndex)
             self.updateSharedPort()
             self.settingsWC?.refreshDynamicLabels()
-            if let v = self.panelView {
-                v.refresh(model: self.buildModel())
-            }
             // Notifications also fire for HDR, refresh-rate and wake changes.
             // They are not evidence of a deliberate mirror choice.
             if !self.applyingMirror { self.refreshCurrentInput() }
@@ -1818,9 +1722,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             ClipboardSync.tick()
             self.hub.shelf.update()
             self.settingsWC?.refreshDynamicLabels()
-            if let v = self.panelView {
-                v.updateStatus(self.buildModel())
-            }
         }
         Link.onSyncInput = { [weak self] key, code, title, short in
             guard let self else { return }
@@ -1837,7 +1738,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             Store.setInput(code, title: title, short: short)
             Store.selectedKey = previous
             Log.w("已同步对端输入源名称：0x\(String(format: "%02X", Int(code))) -> \(title)|\(short)")
-            self.panelView?.refresh(model: self.buildModel())
             self.settingsWC?.reloadForExternalSync()
         }
         Link.onSyncMon = { [weak self] key, name in
@@ -1858,7 +1758,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             Store.setDisplayName(name, i)
             self.displays = DisplayScanner.scan()
             Log.w("已同步对端显示器名称：[\(key)] -> \(name)")
-            self.panelView?.refresh(model: self.buildModel())
             self.settingsWC?.reloadForExternalSync()
         }
         Store.selectedKey = current?.key ?? Store.shared
@@ -1876,11 +1775,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         hub.unavailableDisplay = ClipboardHUD.shared.unavailableDisplay
         hub.menuWindow = { [weak self] in self?.statusItem.button?.window }
         hub.onMenuVisibility = { [weak self] visible in self?.statusItem.isVisible = visible }
-        hub.display = { [weak self] in self?.buildModel() ?? PanelModel() }
-        hub.onPresent = { [weak self] in
-            self?.closePanel()
-            self?.refreshCurrentInput()
-        }
+        hub.display = { [weak self] in self?.displayModel() ?? HubDisplayModel() }
+        hub.onPresent = { [weak self] in self?.refreshCurrentInput() }
         hub.perform = { [weak self] action in
             guard let self else { return }
             switch action {
@@ -1888,7 +1784,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             case .preferences(let section): self.showSettings(section:section)
             case .connection: self.showSettings(section:.link)
             case .monitor(let index): self.selectMonitor(index)
-            case .source(let code): self.commitInput(code)
+            case .source(let code): self.switchDisplay(self.current, code: code, remote: false)
             case .mirror: self.toggleMirrorManual()
             case .toggle: self.settingsWC?.updateClipboardUI()
             default: break
@@ -1912,20 +1808,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         hub.handoff.refreshInputAccess()
     }
 
-    // MARK: 面板
+    // MARK: 菜单栏与工具台
 
-    @objc private func togglePanel() {
-        if NSApp.currentEvent?.type != .rightMouseUp {
+    @objc private func statusClicked(_ sender: NSStatusBarButton) {
+        let event = NSApp.currentEvent
+        if event?.type == .rightMouseUp || event?.modifierFlags.contains(.control) == true {
+            hub.showStatusMenu(from: sender)
+        } else {
             hub.toggle()
-            return
         }
-        hub.closeImmediately()
-        if panel != nil { closePanel(); return }
-        showPanel()
     }
 
-    private func buildModel() -> PanelModel {
-        var m = PanelModel()
+    private func displayModel() -> HubDisplayModel {
+        var m = HubDisplayModel()
         m.inputs = Array(Config.inputs.prefix(8))
         m.shared = Store.linkEnabled && !Store.shared.isEmpty && Store.selectedKey == Store.shared
         m.monitors = displays.map { $0.name }
@@ -1937,7 +1832,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let selfP = Link.selfPort != 0 ? Link.selfPort : Store.effectiveSelfPort(currentIndex)
         m.selfCode = selfP != 0 ? selfP : nil
         m.peerCode = linkedSelection && Link.peerPort != 0 ? Link.peerPort : nil
-        m.peerIp = linkedSelection ? Link.peerIp : ""
         m.canMirror = (DisplayMirror.external != nil && DisplayMirror.builtin != nil)
         m.isMirrored = DisplayMirror.isMirrored(target: current?.displayID)
 
@@ -1950,80 +1844,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             m.currentLabel = "读取中…"
         }
         return m
-    }
-
-    private func showPanel() {
-        let oldDisplay = current?.displayID
-        displays = DisplayScanner.scan()
-        if current?.displayID != oldDisplay { lastKnownInput = nil }
-        Link.selfPort = Store.effectiveSelfPort(currentIndex)
-
-        Store.selectedKey = current?.key ?? Store.shared
-        let model = buildModel()
-        let screen = statusItem.button?.window?.screen ?? NSScreen.main
-        let view = PanelView(model: model, enlarged: PopupSizing.compactUltrawide(screen))
-        view.onPickInput = { [weak self] code in self?.commitInput(code) }
-        view.onPickMonitor = { [weak self] i in self?.selectMonitor(i) }
-        view.onToggleMirror = { [weak self] in self?.toggleMirrorManual() }
-        view.onLink = { [weak self] in
-            self?.closePanel()
-            self?.showSettings(section:.link)
-        }
-        view.onRow = { [weak self] kind in self?.handleRow(kind) }
-
-        let origin = panelOrigin(for: view.surface.size)
-        let p = PopupPanel(view: view, surfaceOrigin: origin)
-        p.delegate = self
-        panel = p
-        panelView = view
-
-        let animate = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        p.alphaValue = animate ? 0 : 1
-        NSApp.activate(ignoringOtherApps: true)
-        p.makeKeyAndOrderFront(nil)
-        p.makeFirstResponder(view)
-
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = animate ? 0.18 : 0
-            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            p.animator().alphaValue = 1
-        }
-
-        refreshCurrentInput()
-    }
-
-    private func panelOrigin(for size: NSSize) -> NSPoint {
-        guard statusItem.isVisible, let button = statusItem.button, let win = button.window else {
-            let frame = (NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) }
-                         ?? NSScreen.main)?.visibleFrame ?? .zero
-            return NSPoint(x: frame.midX - size.width/2, y: frame.maxY - size.height - 6)
-        }
-        let rectInWindow = button.convert(button.bounds, to: nil)
-        let rectOnScreen = win.convertToScreen(rectInWindow)
-
-        var x = rectOnScreen.midX - size.width / 2
-        var y = rectOnScreen.minY - size.height - 6
-
-        if let screen = win.screen ?? NSScreen.main {
-            let vf = screen.visibleFrame
-            x = min(max(x, vf.minX + 6), vf.maxX - size.width - 6)
-            y = max(vf.minY + 6, min(y, vf.maxY - size.height - 6))
-        }
-        let scale = win.backingScaleFactor
-        return NSPoint(x: (x * scale).rounded() / scale, y: (y * scale).rounded() / scale)
-    }
-
-    private func closePanel() {
-        guard !closingPanel else { return }
-        closingPanel = true
-        let view = panelView
-        panel?.delegate = nil
-        panel?.orderOut(nil)
-        panel?.close()
-        panel = nil
-        panelView = nil
-        closingPanel = false
-        view?.stopMotion()
     }
 
     private func refreshCurrentInput() {
@@ -2058,9 +1878,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     if Link.localActive { self.manuallyExtended = false }
                 }
                 self.syncMirror(ddcOK: code != nil, currentCode: code)
-                if let v = self.panelView {
-                    v.updateStatus(self.buildModel())
-                }
             }
         }
     }
@@ -2078,18 +1895,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 }
             }
             Log.w(targetOn ? "手动收拢外接屏到内建屏" : "手动恢复扩展桌面")
-            if let v = panelView {
-                v.model.isMirrored = targetOn
-                v.needsDisplay = true
-            }
             settingsWC?.refreshDynamicLabels()
         }
-    }
-
-    private func commitInput(_ code: UInt16) {
-        let target = current
-        closePanel()
-        switchDisplay(target, code: code, remote: false)
     }
 
     private func switchDisplay(_ target: DDCDisplay?, code: UInt16, remote: Bool) {
@@ -2162,7 +1969,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard changed else { return }
             self.updateSharedPort()
             self.settingsWC?.connectionChanged()
-            self.panelView?.refresh(model: self.buildModel())
         }
         discoveryTimer = timer
         RunLoop.main.add(timer, forMode: .common)
@@ -2186,7 +1992,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         Link.startListening()
         Link.pair()
         settingsWC?.refreshDynamicLabels()
-        if let panelView { panelView.updateStatus(buildModel()) }
         refreshCurrentInput()
     }
 
@@ -2282,24 +2087,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         UserDefaults.standard.set(Store.selectedKey,forKey: "SelectedKey")
         lastKnownInput = nil
         Link.selfPort = Store.effectiveSelfPort(index)
-        guard let view = panelView else { refreshCurrentInput(); return }
-        var m = buildModel()
-        m.monIndex = index
-        m.selfCode = Link.selfPort != 0 ? Link.selfPort : nil
-        m.currentCode = nil
-        m.currentLabel = "读取中…"
-        view.refresh(model: m)
         refreshCurrentInput()
-    }
-
-    private func handleRow(_ kind: RowKind) {
-        switch kind {
-        case .settings:
-            closePanel()
-            showSettings()
-        case .quit:
-            NSApp.terminate(nil)
-        }
     }
 
     // MARK: 设置
@@ -2310,11 +2098,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if settingsWC == nil {
             let c = SettingsWindowController()
             c.hub = hub
-            c.onClassicPanel = { [weak self] in
-                self?.hub.closeImmediately()
-                self?.closePanel()
-                self?.showPanel()
-            }
             c.displayCount = { [weak self] in self?.displays.count ?? 0 }
             c.displayKey = { [weak self] i in
                 guard let self, self.displays.indices.contains(i) else { return "" }
@@ -2328,7 +2111,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 self.updateSharedPort()
                 Link.selfPort = Store.effectiveSelfPort(self.currentIndex)
                 self.refreshCurrentInput()
-                self.panelView?.refresh(model: self.buildModel())
             }
             c.onToggleMirrorNow = { [weak self] in self?.toggleMirrorManual() }
             c.onAbout = { [weak self] in self?.showAbout() }
@@ -2367,12 +2149,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         hub.stop()
         ClipboardSync.stop()
     }
-
-    // MARK: NSWindowDelegate
-
-    func windowDidResignKey(_ notification: Notification) {
-        closePanel()
-    }
 }
 
 let app = NSApplication.shared
@@ -2388,7 +2164,7 @@ if let identifier = Bundle.main.bundleIdentifier,
     app.setActivationPolicy(.accessory)
     let notice = NSAlert()
     notice.messageText = "已有 OrbitHub 正在运行"
-    notice.informativeText = "请在菜单栏中退出正在运行的应用，再打开新安装的 OrbitHub。"
+    notice.informativeText = "请右键点按菜单栏图标，或前往「设置 → 通用」退出正在运行的应用，再打开新安装的 OrbitHub。"
     notice.addButton(withTitle: "好")
     app.activate(ignoringOtherApps: true)
     notice.runModal()
