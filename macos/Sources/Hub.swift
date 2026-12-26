@@ -2125,12 +2125,12 @@ final class HubSurface: NSView, NSDraggingSource {
         case .usbC:
             shell(20,10.6,5.3); move(-4.75,0); line(4.75,0)
         case .vga:
-            move(-10,-5.8); line(10,-5.8); line(7.3,5.8); line(-7.3,5.8); ctx.closePath()
             for row in [-1.85,1.85] {
                 for i in -1...1 {
                     ctx.fillEllipse(in:CGRect(x:CGFloat(i*4)-0.96,y:CGFloat(row)-0.96,width:1.92,height:1.92))
                 }
             }
+            move(-10,-5.8); line(10,-5.8); line(7.3,5.8); line(-7.3,5.8); ctx.closePath()
         case .dvi:
             shell(20,11.6,2.1); move(-6.4,0); line(-3.2,0)
             for i in 0...2 { move(CGFloat(3*i),-1.7); line(CGFloat(3*i),1.7) }
@@ -2191,10 +2191,12 @@ final class HubSurface: NSView, NSDraggingSource {
         }
         switch kind {
         case .image:
+            // fillEllipse clears the current path. Fill the sun before
+            // constructing the frame and mountains for the common stroke.
+            ctx.fillEllipse(in:CGRect(x:-5.7,y:-4.5,width:3.4,height:3.4))
             let photo = CGRect(x:-9.6,y:-8.2,width:19.2,height:16.4)
             ctx.addPath(CGPath(roundedRect:photo,cornerWidth:3.1,cornerHeight:3.1,transform:nil))
             move(-9,5.9); line(-3.9,0.9); line(-0.6,4.1); line(4.3,-1.3); line(9.4,4)
-            ctx.fillEllipse(in:CGRect(x:-5.7,y:-4.5,width:3.4,height:3.4))
         case .text:
             move(-10.35,6.65); line(-5.4,-6.65); line(-4.85,-6.65); line(0.1,6.65)
             move(-8.6,2); line(-1.6,2)

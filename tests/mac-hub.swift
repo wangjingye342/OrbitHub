@@ -531,6 +531,25 @@ do {
         hubView.layoutSubtreeIfNeeded()
         let capture = hubView.bitmapImageRepForCachingDisplay(in: hubView.bounds)!
         hubView.cacheDisplay(in: hubView.bounds, to: capture)
+        if state == "overview" {
+            // Both vertical sides of the photo frame must survive the sun
+            // fill. Check glyph pixels, away from the status LED and slash.
+            let sx = CGFloat(capture.pixelsWide) / builtIn.canvas.width
+            let sy = CGFloat(capture.pixelsHigh) / builtIn.canvas.height
+            let cy = Int((keyTop + HubRail.keyHeight/2)*sy)
+            for side in [-1, 1] {
+                let x0 = Int(CGFloat(clipCenters[0] + side*7)*sx)
+                let x1 = Int(CGFloat(clipCenters[0] + side*11)*sx)
+                var frameSeen = false
+                for x in min(x0,x1)...max(x0,x1) {
+                    for y in [cy,capture.pixelsHigh-1-cy] {
+                        let color = capture.colorAt(x:x,y:y)!.usingColorSpace(.sRGB)!
+                        if color.blueComponent > 0.5 { frameSeen = true }
+                    }
+                }
+                precondition(frameSeen, "Missing photo icon outline")
+            }
+        }
         // Sample both modules away from their icons. Even a pressed or
         // active key must not acquire a lighter/darker individual tile.
         keyColors = keyCenters.map { x in
