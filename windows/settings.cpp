@@ -1,4 +1,4 @@
-// settings.cpp — 分页卡片式设置窗口（与 macOS 端统一）
+// settings.cpp — OrbitHub 侧边导航与分组设置
 //
 // 工具台 / 显示器 / 互联与同步 / 通用。标签顺序见 settings.h。
 #define _WIN32_WINNT 0x0A00
@@ -10,6 +10,8 @@
 #include <stdio.h>
 #include "settings.h"
 #include "glass.h"
+#include "motion_clock.h"
+#include "orbit_mark.h"
 #include "popup.h"     // UiTheme / PopupGetTheme
 
 using namespace Gdiplus;
@@ -26,17 +28,20 @@ using namespace Gdiplus;
 typedef HRESULT (WINAPI *PFN_DwmSet2)(HWND, DWORD, LPCVOID, DWORD);
 
 // ---------------- 布局常量（DIP） ----------------
-static const int SET_W      = 560;
-static const int TITLE_H    = 58;
-static const int TAB_BAR_H  = 48;
-static const int HEAD_H     = TITLE_H + TAB_BAR_H;
-static const int H_GROUP    = 24;
+static const int SET_W      = 724;
+static const int RAIL_W     = 172;
+static const int TITLE_H    = 60;
+static const int H_GROUP    = 22;
 static const int H_ROW      = 44;
 static const int H_SEP      = 10;
 static const int PAD_X      = 22;
-static const int PAD_TOP    = 12;
+static const int CARD_X     = RAIL_W + PAD_X;
+static const int CARD_W     = SET_W - CARD_X - PAD_X;
+static const int PAD_TOP    = 2;
 static const int PAD_BOT    = 22;
-static const int CARD_GAP   = 14;
+static const int CARD_GAP   = 12;
+// Keep the original window size. Longer pages scroll below the fixed title.
+static const int PAGE_H     = 668;
 static const int TAB_COUNT  = STAB_COUNT;
 static const int MAX_ROWS   = SETTINGS_MAX_ROWS;
 
@@ -50,6 +55,8 @@ typedef struct {
     int    n;
     int    tab;            // 当前选中的标签页
     float tabPosition, switchProgress;
+    float offset, targetOffset, maxOffset, viewportHeight, thumbGrab;
+    bool draggingThumb;
     int slidingSwitch;
     int maxWidth, maxHeight;
     SetActionFn cb;
@@ -57,6 +64,7 @@ typedef struct {
     float  scale;
     int    w, h;           // 像素
     int    pressedAction;
+    int    focusRow;       // Tab 键选择的条目，-1 = 侧栏
     int    hover;          // 当前悬停的 rows 下标，-1 = 无
     int    hoverTab;       // 当前悬停的 tab 下标，-1 = 无
     BOOL   hoverClose;
@@ -66,6 +74,9 @@ typedef struct {
 } SET;
 
 static SET g_set;
+static OrbitMotion::FrameClock settingFrames;
+static constexpr UINT settingFrameMessage=WM_APP+0x389;
+static double settingTick=0;
 static BOOL g_setClassReady = FALSE;
 static BOOL g_pickClassReady = FALSE;
 
@@ -90,38 +101,28 @@ static int dpiOfMon(HMONITOR hm) {
     return d;
 }
 
-static void applyDpi(HWND h, int dpi) {
-    if (dpi <= 0) dpi = 96;
-    g_set.scale = dpi / 96.0f;
-    int oldH = g_set.h;
-    int oldW = g_set.w;
-    computeSize();
-    RECT r;
-    GetWindowRect(h, &r);
-    if (g_set.h != oldH || g_set.w != oldW) {
-        SetWindowPos(h, NULL, r.left, r.top, g_set.w, g_set.h, SWP_NOZORDER | SWP_NOACTIVATE);
+static bool measureForMonitor(HMONITOR monitor,int dpi,MONITORINFO &mi) {
+    g_set.scale = dpi>0 ? dpi/96.f : 1.f;
+    g_set.maxWidth=g_set.maxHeight=0;
+    mi.cbSize=sizeof(mi);
+    const bool found=monitor && GetMonitorInfoW(monitor,&mi);
+    if (found) {
+        if (Glass::compactUltrawide(mi.rcMonitor,dpi)) g_set.scale=1.08f;
+        g_set.maxHeight=mi.rcWork.bottom-mi.rcWork.top;
+        g_set.maxWidth=mi.rcWork.right-mi.rcWork.left;
     }
-    InvalidateRect(h, NULL, FALSE);
+    computeSize();
+    return found;
 }
 
-static COLORREF blend(COLORREF a, COLORREF b, float t) {
-    int r = (int)(GetRValue(a) * (1 - t) + GetRValue(b) * t);
-    int g = (int)(GetGValue(a) * (1 - t) + GetGValue(b) * t);
-    int bl = (int)(GetBValue(a) * (1 - t) + GetBValue(b) * t);
-    return RGB(r, g, bl);
-}
-
-static Color C(COLORREF c) { return Color(255, GetRValue(c), GetGValue(c), GetBValue(c)); }
-
-static void RoundRectPath(GraphicsPath *p, RectF r, float rad) {
-    float d = rad * 2;
-    if (d > r.Width) d = r.Width;
-    if (d > r.Height) d = r.Height;
-    p->AddArc(r.X, r.Y, d, d, 180, 90);
-    p->AddArc(r.X + r.Width - d, r.Y, d, d, 270, 90);
-    p->AddArc(r.X + r.Width - d, r.Y + r.Height - d, d, d, 0, 90);
-    p->AddArc(r.X, r.Y + r.Height - d, d, d, 90, 90);
-    p->CloseFigure();
+static void applyDpi(HWND h, int dpi, RECT target) {
+    MONITORINFO mi={};
+    if (measureForMonitor(MonitorFromRect(&target,MONITOR_DEFAULTTONEAREST),dpi,mi)) {
+        target.left=std::max(mi.rcWork.left,std::min(target.left,mi.rcWork.right-g_set.w));
+        target.top=std::max(mi.rcWork.top,std::min(target.top,mi.rcWork.bottom-g_set.h));
+    }
+    SetWindowPos(h,NULL,target.left,target.top,g_set.w,g_set.h,SWP_NOZORDER|SWP_NOACTIVATE);
+    InvalidateRect(h,NULL,FALSE);
 }
 
 static void Text2(Graphics &g, const WCHAR *s, Font *f, RectF rc, Color c, StringAlignment al) {
@@ -131,24 +132,18 @@ static void Text2(Graphics &g, const WCHAR *s, Font *f, RectF rc, Color c, Strin
     sf.SetLineAlignment(StringAlignmentCenter);
     sf.SetFormatFlags(StringFormatFlagsNoWrap | StringFormatFlagsNoClip);
     sf.SetTrimming(StringTrimmingEllipsisCharacter);
+    g.SetPixelOffsetMode(PixelOffsetModeDefault);
     g.DrawString(s, -1, f, rc, &sf, &br);
+    g.SetPixelOffsetMode(PixelOffsetModeHalf);
 }
 
 // ---------------- 分页布局计算 ----------------
-static RectF tabTrackDip(void) {
-    return RectF((REAL)PAD_X, (REAL)(TITLE_H + 4), (REAL)(SET_W - PAD_X * 2), 42.0f);
-}
-
-static RectF tabItemDip(int t) {
-    RectF tr = tabTrackDip();
-    float pad = 4.0f;
-    float gap = 3.0f;
-    float w = (tr.Width - pad * 2 - gap * (TAB_COUNT - 1)) / TAB_COUNT;
-    return RectF(tr.X + pad + t * (w + gap), tr.Y + pad, w, tr.Height - pad * 2);
+static RectF tabItemDip(float t) {
+    return RectF(12, TITLE_H + 3.f + t * 42.f, RAIL_W - 24, 38);
 }
 
 static RectF closeBtnDip(void) {
-    return RectF((REAL)(SET_W - PAD_X - 24), (REAL)(TITLE_H / 2.0f - 12), 24.0f, 24.0f);
+    return RectF(SET_W - PAD_X - 28, TITLE_H / 2 - 15, 30, 30);
 }
 
 static int rowHeight(const SetRow &row) {
@@ -159,7 +154,7 @@ static int rowHeight(const SetRow &row) {
 }
 
 static void computeSize(void) {
-    int y = HEAD_H + PAD_TOP;
+    int y = TITLE_H + PAD_TOP;
     BOOL anyBefore = FALSE;
     BOOL inCard = FALSE;
 
@@ -178,7 +173,7 @@ static void computeSize(void) {
             if (anyBefore) y += CARD_GAP;
             inCard = FALSE;
             g_set.rowVis[i] = TRUE;
-            g_set.rowDip[i].left = PAD_X;
+            g_set.rowDip[i].left = CARD_X;
             g_set.rowDip[i].top = y;
             g_set.rowDip[i].right = SET_W - PAD_X;
             g_set.rowDip[i].bottom = y + H_GROUP;
@@ -190,7 +185,7 @@ static void computeSize(void) {
         // SR_ROW / SR_SWITCH
         inCard = TRUE;
         g_set.rowVis[i] = TRUE;
-        g_set.rowDip[i].left = PAD_X;
+        g_set.rowDip[i].left = CARD_X;
         g_set.rowDip[i].top = y;
         g_set.rowDip[i].right = SET_W - PAD_X;
         y += rowHeight(g_set.rows[i]);
@@ -198,6 +193,7 @@ static void computeSize(void) {
         anyBefore = TRUE;
     }
 
+    const int contentBottom=y;
     // Reserve the tallest page so the window stays still when changing tabs.
     int heights[TAB_COUNT] = {};
     for (int i=0; i<g_set.n; ++i) {
@@ -206,120 +202,172 @@ static void computeSize(void) {
         if (row.kind==SR_GROUP) height += (height ? CARD_GAP : 0) + H_GROUP + 4;
         else height += row.kind==SR_SEP ? H_SEP : rowHeight(row);
     }
-    for (int content:heights) y=std::max(y,HEAD_H+PAD_TOP+content);
-    int hgt = y + PAD_BOT;
+    for (int content:heights) y=std::max(y,TITLE_H+PAD_TOP+content);
+    y=std::max(y,(int)tabItemDip(TAB_COUNT-1).GetBottom());
+    int hgt = std::min(PAGE_H,y + PAD_BOT);
+    g_set.viewportHeight=float(hgt-TITLE_H);
+    g_set.maxOffset=float(std::max(0,contentBottom+PAD_BOT-hgt));
+    g_set.offset=std::min(g_set.offset,g_set.maxOffset);
+    g_set.targetOffset=std::min(g_set.targetOffset,g_set.maxOffset);
     g_set.w = S((float)SET_W);
     if (g_set.maxWidth>0) g_set.w=std::min(g_set.w,g_set.maxWidth);
     if (g_set.maxHeight>0) g_set.w=std::min(g_set.w,g_set.maxHeight*SET_W/hgt);
     g_set.h = (g_set.w*hgt + SET_W/2)/SET_W;
 }
 
+static RectF scrollThumb() {
+    if(g_set.maxOffset<=0)return {};
+    const float view=g_set.viewportHeight;
+    const float h=view*view/(view+g_set.maxOffset);
+    return RectF(SET_W-12.f,TITLE_H+g_set.offset*(view-h)/g_set.maxOffset,4,h);
+}
+
 // ---------------- 绘制 ----------------
 static void drawSwitch(Graphics &g, RECT r, BOOL on,float amount,BOOL enabled) {
     float w = (float)(r.right - r.left), h = (float)(r.bottom - r.top);
     RectF track((REAL)r.left, (REAL)r.top, w, h);
-    GraphicsPath p;
-    RoundRectPath(&p, track, h / 2.0f);
-
-    if (on) Glass::cobalt(g, track, h/2);
-    else {
-        SolidBrush tb(Glass::rgb(enabled ? (g_set.th.dark ? 0x53617e : 0xa4b2c6)
-                                         : (g_set.th.dark ? 0x394252 : 0xd4dbe5)));
-        g.FillPath(&tb, &p);
-    }
-    float pad = 2.5f;
+    bool dark=g_set.th.dark;
+    const unsigned fill=on ? (dark ? 0x108cff : 0x0574dc)
+                           : (dark ? 0x7b8999 : 0x7c8796);
+    Glass::flat(g,track,h/2,Glass::rgb(fill,enabled ? 255 : 132));
+    float pad = 2.f;
     float knob = h - pad * 2;
     float kx = track.X + pad + amount*(w-knob-2*pad);
-    SolidBrush kb(Color(255, 255, 255, 255));
+    SolidBrush shadow(Color(38, 6, 12, 30));
+    g.FillEllipse(&shadow,kx,track.Y+pad+1,knob,knob);
+    SolidBrush kb(Color(enabled ? 255 : 180, 255, 255, 255));
     g.FillEllipse(&kb, kx, track.Y + pad, knob, knob);
 }
 
 static void drawCard(Graphics &g, int topY, int botY) {
     if (botY <= topY) return;
-    RectF card((REAL)PAD_X, (REAL)topY, (REAL)(SET_W - PAD_X * 2), (REAL)(botY - topY));
-    Glass::glass(g,card,12,g_set.th.dark);
+    RectF card(CARD_X, (REAL)topY, CARD_W, (REAL)(botY - topY));
+    Glass::flat(g,card,15,Glass::rgb(0xffffff,g_set.th.dark?16:233),
+                Glass::rgb(0x1a3245,g_set.th.dark?0:16));
 }
 
 static float scOf(HWND h) {
     RECT cr;
-    if (!h || !GetClientRect(h, &cr) || cr.right <= 0) return g_set.scale;
+    if (!h || !GetClientRect(h, &cr) || cr.right <= 0)
+        return g_set.w > 0 ? (float)g_set.w / SET_W : g_set.scale;
     return (float)cr.right / (float)SET_W;
+}
+
+// Four marks on an 18-DIP grid, independent of installed symbol fonts.
+static void drawSectionIcon(Graphics &g,int tab,float x,float y,Color color) {
+    GraphicsState transform=g.Save();
+    g.TranslateTransform(x,y);
+    Pen pen(color,1.55f);
+    pen.SetLineCap(LineCapRound,LineCapRound,DashCapRound);
+    pen.SetLineJoin(LineJoinRound);
+    if(tab==STAB_HUB || tab==STAB_DISPLAY) {
+        GraphicsPath frame;
+        Glass::outline(frame,RectF(1.25f,2.5f,15.5f,tab==STAB_HUB?13.f:10.5f),2.6f);
+        g.DrawPath(&pen,&frame);
+        if(tab==STAB_HUB) {
+            g.DrawLine(&pen,1.5f,7.f,16.5f,7.f);
+            g.DrawLine(&pen,7.f,7.f,7.f,15.5f);
+        } else {
+            g.DrawLine(&pen,9.f,13.f,9.f,16.f);
+            g.DrawLine(&pen,5.7f,16.f,12.3f,16.f);
+        }
+    } else if(tab==STAB_LINK) {
+        g.TranslateTransform(9.f,9.f);
+        g.RotateTransform(-45.f);
+        for(int side=0;side<2;side++) {
+            g.DrawArc(&pen,2.f,-3.4f,6.8f,6.8f,-90.f,180.f);
+            g.DrawLine(&pen,1.4f,-3.4f,5.4f,-3.4f);
+            g.DrawLine(&pen,1.4f,3.4f,5.4f,3.4f);
+            g.RotateTransform(180);
+        }
+        g.DrawLine(&pen,-3.f,0.f,3.f,0.f);
+    } else {
+        PointF pts[24];
+        for(int i=0;i<24;i++) {
+            float angle=i*3.14159265f/12.f;
+            float radius=i%4==0 || i%4==3 ? 7.9f : 6.2f;
+            pts[i]=PointF(9+radius*cosf(angle),9+radius*sinf(angle));
+        }
+        g.DrawPolygon(&pen,pts,24);
+        g.DrawEllipse(&pen,6.2f,6.2f,5.6f,5.6f);
+    }
+    g.Restore(transform);
 }
 
 static void drawSettings(Graphics &g,int W,int H,float sc) {
     g.SetSmoothingMode(SmoothingModeAntiAlias);
     g.SetPixelOffsetMode(PixelOffsetModeHalf);
-    g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
-
-    SolidBrush bg(C(g_set.th.panel));
-    g.FillRectangle(&bg, 0, 0, W, H);
+    g.SetTextRenderingHint(TextRenderingHintAntiAlias);
 
     g.ScaleTransform(sc, sc);
-    Glass::background(g,RectF(.5f,.5f,SET_W-1,H/sc-1),9,g_set.th.dark,false);
-    {
-        GraphicsState mark = g.Save();
-        g.TranslateTransform(PAD_X+11.0f, TITLE_H*.5f);
-        g.RotateTransform(-32);
-        Pen orbit(Glass::accent(g_set.th.dark), 1.9f);
-        SolidBrush core(Glass::accent(g_set.th.dark));
-        g.DrawEllipse(&orbit,-12.f,-7.f,24.f,14.f);
-        g.FillEllipse(&core,-3.f,-3.f,6.f,6.f);
-        g.FillEllipse(&core,6.f,-7.4f,5.f,5.f);
-        g.Restore(mark);
-    }
+    const bool dark=g_set.th.dark;
+    const Color main=Glass::rgb(dark?0xf7faff:0x1c2c3b);
+    const Color sub=Glass::rgb(dark?0xd1dce6:0x45576a);
+    const Color hint=Glass::rgb(dark?0xbdcbd9:0x506274);
+    const Color selected=Glass::rgb(dark?0xa3edff:0x075eaa);
+    const Color hover=Glass::rgb(dark?0xffffff:0x0a315d,dark?14:12);
+    const float height=H/sc;
+    LinearGradientBrush base(PointF(0,-1),PointF(0,height+1),
+                             Glass::rgb(dark?0x202e3b:0xf5f9fd),
+                             Glass::rgb(dark?0x182835:0xecf1f7));
+    g.FillRectangle(&base,0.f,0.f,(REAL)SET_W,height);
+    SolidBrush rail(Glass::rgb(dark?0xa0aec4:0x325381,dark?23:17));
+    g.FillRectangle(&rail,0.f,0.f,(REAL)RAIL_W,height);
+    Pen split(Glass::rgb(0x071828,dark?38:16),1/sc);
+    g.DrawLine(&split,(REAL)RAIL_W,0.f,(REAL)RAIL_W,height);
+    OrbitMark::draw(g,30.f,TITLE_H*.5f,25.f,Glass::rgb(dark?0xe8eff7:0x202630));
 
     const WCHAR *fam = L"Microsoft YaHei UI";
     { FontFamily ff(fam); if (!ff.IsAvailable()) fam = L"Segoe UI"; }
     FontFamily ff(fam);
 
-    Font fTitle(&ff, 16.0f, FontStyleBold, UnitPixel);
-    Font fTab(&ff, 13.0f, FontStyleRegular, UnitPixel);
-    Font fTabSel(&ff, 13.0f, FontStyleBold, UnitPixel);
-    Font fGroup(&ff, 13.0f, FontStyleBold, UnitPixel);
-    Font fRow(&ff, 13.0f, FontStyleRegular, UnitPixel);
+    Font fBrand(L"Segoe UI",17.5f,FontStyleBold,UnitPixel);
+    Font fTitle(&ff, 18.0f, FontStyleBold, UnitPixel);
+    Font fTab(&ff, 13.5f, FontStyleRegular, UnitPixel);
+    Font fTabSel(&ff, 13.5f, FontStyleBold, UnitPixel);
+    Font fGroup(&ff, 12.5f, FontStyleRegular, UnitPixel);
+    Font fRow(&ff, 13.5f, FontStyleRegular, UnitPixel);
     Font fVal(&ff, 13.0f, FontStyleRegular, UnitPixel);
-    Font fHint(&ff, 11.5f, FontStyleRegular, UnitPixel);
+    Font fHint(&ff, 12.5f, FontStyleRegular, UnitPixel);
 
     // ---- 标题栏 ----
-    Text2(g, L"OrbitHub 设置", &fTitle, RectF((REAL)PAD_X + 28, 0, 260, (REAL)TITLE_H),
-          C(g_set.th.textMain), StringAlignmentNear);
+    Text2(g,L"Orbit Hub",&fBrand,RectF(45,-1,RAIL_W-50,TITLE_H),main,StringAlignmentNear);
+    Text2(g,TAB_NAMES[g_set.tab],&fTitle,RectF(CARD_X-1,0,CARD_W-42,TITLE_H),main,StringAlignmentNear);
 
     // 关闭按钮
     {
         RectF crClose = closeBtnDip();
-        if(g_set.hoverClose) Glass::glass(g,crClose,7,g_set.th.dark,1);
+        if(g_set.hoverClose) Glass::flat(g,crClose,10,hover);
         float cx = crClose.X + crClose.Width / 2.0f;
         float cy = crClose.Y + crClose.Height / 2.0f;
-        Pen pen(C(g_set.hoverClose ? g_set.th.textMain : g_set.th.textSub), 1.4f);
+        Pen pen(g_set.hoverClose ? main : sub, 1.5f);
         pen.SetStartCap(LineCapRound);
         pen.SetEndCap(LineCapRound);
         g.DrawLine(&pen, (REAL)(cx - 4), (REAL)(cy - 4), (REAL)(cx + 4), (REAL)(cy + 4));
         g.DrawLine(&pen, (REAL)(cx + 4), (REAL)(cy - 4), (REAL)(cx - 4), (REAL)(cy + 4));
     }
 
-    // ---- 顶部分段标签栏 ----
+    // The selection slides, while all hit targets and labels stay in place.
     {
-        RectF tr = tabTrackDip();
-        Glass::track(g,tr,g_set.th.dark);
-        RectF pill = tabItemDip(0);
-        pill.X += (tabItemDip(1).X-pill.X)*g_set.tabPosition;
-        Glass::slider(g,pill,g_set.th.dark);
-        const WCHAR *icons[]={L"\xe80a",L"\xe7f4",L"\xe701",L"\xe713"};
-        Font symbol(L"Segoe MDL2 Assets",15,FontStyleRegular,UnitPixel);
+        const RectF marker=tabItemDip(g_set.tabPosition);
+        Glass::flat(g,marker,10,Glass::rgb(0xffffff,dark?22:232));
+        SolidBrush dot(selected);
+        g.FillEllipse(&dot,marker.GetRight()-17.f,marker.Y+16.5f,5.f,5.f);
         for (int t = 0; t < TAB_COUNT; t++) {
             RectF ir = tabItemDip(t);
             BOOL sel = (t == g_set.tab);
-            if (!sel && t == g_set.hoverTab) Glass::flat(g,ir,7,Glass::rgb(g_set.th.dark?0xffffff:0x16171a,13));
-            Color c = sel ? C(g_set.th.textMain) : C(g_set.th.textSub);
-            float x = ir.X + (ir.Width - 24 - wcslen(TAB_NAMES[t])*13)/2;
-            Text2(g,icons[t],&symbol,RectF(x-2,ir.Y,20,ir.Height),c,StringAlignmentCenter);
-            Text2(g,TAB_NAMES[t],sel ? &fTabSel : &fTab,RectF(x+23,ir.Y,94,ir.Height),c,StringAlignmentNear);
+            if (!sel && t == g_set.hoverTab) Glass::flat(g,ir,10,hover);
+            Color c = sel ? selected : main;
+            drawSectionIcon(g,t,ir.X+12,ir.Y+10,c);
+            Text2(g,TAB_NAMES[t],sel ? &fTabSel : &fTab,RectF(ir.X+37,ir.Y,ir.Width-58,ir.Height),c,StringAlignmentNear);
         }
     }
 
-    GraphicsState content = g.Save();
-    const float delta = g_set.tab - g_set.tabPosition;
-    g.TranslateTransform(delta * 12.f / (1.f + fabsf(delta)), 0.f);
+    const auto content=g.Save();
+    if(g_set.maxOffset>0) {
+        g.SetClip(RectF(RAIL_W,TITLE_H,SET_W-RAIL_W,g_set.viewportHeight),CombineModeIntersect);
+        g.TranslateTransform(0,-g_set.offset);
+    }
     {
         int i = 0;
         while (i < g_set.n) {
@@ -339,10 +387,10 @@ static void drawSettings(Graphics &g,int W,int H,float sc) {
             drawCard(g, topY, botY);
 
             // 卡片内行间细分割线
-            Pen sep(g_set.th.dark ? Color(20, 255, 255, 255) : Color(16, 0, 0, 0), 1.0f);
+            Pen sep(dark ? Color(24, 255, 255, 255) : Color(24, 26, 49, 70), 1/sc);
             for (int k = start + 1; k <= i; k++) {
                 float ly = (float)g_set.rowDip[k].top + 0.5f;
-                g.DrawLine(&sep, (REAL)(PAD_X + 14), ly, (REAL)(SET_W - PAD_X - 14), ly);
+                g.DrawLine(&sep, (REAL)(CARD_X + 14), ly, (REAL)(SET_W - PAD_X - 14), ly);
             }
             i++;
         }
@@ -358,33 +406,39 @@ static void drawSettings(Graphics &g,int W,int H,float sc) {
 
         if (r->kind == SR_GROUP) {
             Text2(g, r->label, &fGroup,
-                  RectF((REAL)(PAD_X + 4), (REAL)y, (REAL)(SET_W - PAD_X * 2 - 8), (REAL)rh),
-                  C(g_set.th.textSub), StringAlignmentNear);
+                  RectF((REAL)(CARD_X + 3), (REAL)y, (REAL)(CARD_W - 8), (REAL)rh),
+                  sub, StringAlignmentNear);
             if (r->value[0])
-                Text2(g,r->value,&fHint,RectF(PAD_X+180,(REAL)y,SET_W-PAD_X*2-184,(REAL)rh),
-                      C(g_set.th.textSub),StringAlignmentFar);
+                Text2(g,r->value,&fHint,RectF(CARD_X+172,(REAL)y,CARD_W-176,(REAL)rh),
+                      hint,StringAlignmentFar);
             continue;
         }
 
         BOOL hov = (i == g_set.hover) && r->enabled;
         if (hov) {
-            Glass::glass(g,RectF(PAD_X+4,(REAL)y+3,SET_W-PAD_X*2-8,(REAL)rh-6),8,g_set.th.dark,0.55f);
+            Glass::flat(g,RectF(CARD_X+4,(REAL)y+3,CARD_W-8,(REAL)rh-6),11,hover);
+        }
+        if (g_set.focusRow==i && r->enabled) {
+            GraphicsPath focus;
+            Glass::outline(focus,RectF(CARD_X+3,(REAL)y+2,CARD_W-6,(REAL)rh-4),12);
+            Pen ring(selected,1.8f);
+            g.DrawPath(&ring,&focus);
         }
 
-        Color lc = r->primary && r->enabled ? Glass::accent(g_set.th.dark) : C(r->enabled ? g_set.th.textMain : g_set.th.textSub);
-        float textL = (REAL)(PAD_X + 14);
+        Color lc = r->primary && r->enabled ? selected : (r->enabled || !r->id ? main : hint);
+        float textL = (REAL)(CARD_X + 13);
         float textR = (REAL)(SET_W - PAD_X - 14);
 
         if (r->kind == SR_SWITCH) {
             float width = textR - textL - 52;
             if (r->value[0]) {
                 Text2(g,r->label,&fRow,RectF(textL,y+7,width,22),lc,StringAlignmentNear);
-                Text2(g,r->value,&fHint,RectF(textL,y+29,width,19),C(g_set.th.textSub),StringAlignmentNear);
+                Text2(g,r->value,&fHint,RectF(textL,y+29,width,19),hint,StringAlignmentNear);
             } else {
                 Text2(g,r->label,&fRow,RectF(textL,y,width,rh),lc,StringAlignmentNear);
             }
             RECT sw;
-            sw.left = (int)(textR - 38);
+            sw.left = (int)(textR - 36);
             sw.right = (int)textR;
             sw.top = (int)(y + (rh - 22) / 2.0f);
             sw.bottom = (int)(y + (rh + 22) / 2.0f);
@@ -392,22 +446,22 @@ static void drawSettings(Graphics &g,int W,int H,float sc) {
             drawSwitch(g,sw,r->on,r->on ? progress : 1-progress,r->enabled);
         } else {
             float valRight = r->enabled ? (textR - 14) : textR;
-            const float split = textL + (r->detail[0] ? 272.f : 185.f);
+            const float split = textL + (r->detail[0] ? 272.f : 156.f);
             if (r->detail[0]) {
-                Text2(g,r->label,&fRow,RectF(textL,y+8,258,21),C(g_set.th.textMain),StringAlignmentNear);
-                Text2(g,r->detail,&fHint,RectF(textL,y+29,268,20),C(g_set.th.textSub),StringAlignmentNear);
+                Text2(g,r->label,&fRow,RectF(textL,y+8,258,21),main,StringAlignmentNear);
+                Text2(g,r->detail,&fHint,RectF(textL,y+29,268,20),hint,StringAlignmentNear);
             } else {
-                Text2(g,r->label,&fRow,RectF(textL,y,175,rh),lc,StringAlignmentNear);
+                Text2(g,r->label,&fRow,RectF(textL,y,split-textL-5,rh),lc,StringAlignmentNear);
             }
             if (r->value[0]) {
                 Text2(g,r->value,&fVal,RectF(split,y,valRight-split,rh),
-                      C(g_set.th.textSub),StringAlignmentFar);
+                      sub,StringAlignmentFar);
             }
             if (r->enabled) {
                 // 右侧轻提示箭头 ›
                 float cx = textR - 5.0f;
                 float cy = y + rh / 2.0f;
-                Pen cp(C(g_set.th.textSub), 1.3f);
+                Pen cp(hint, 1.3f);
                 cp.SetStartCap(LineCapRound);
                 cp.SetEndCap(LineCapRound);
                 g.DrawLine(&cp, cx - 3.0f, cy - 4.0f, cx + 1.0f, cy);
@@ -416,6 +470,8 @@ static void drawSettings(Graphics &g,int W,int H,float sc) {
         }
     }
     g.Restore(content);
+    if(g_set.maxOffset>0)
+        Glass::flat(g,scrollThumb(),2,Glass::rgb(dark?0xd2dfef:0x293e54,g_set.draggingThumb?134:69));
 }
 
 static void paint(HWND h) {
@@ -468,6 +524,8 @@ static int hitRow(HWND h, int x, int y) {
     float sc = scOf(h);
     if (sc <= 0) sc = 1.0f;
     float dx = x / sc, dy = y / sc;
+    if(dy<TITLE_H || dy>=TITLE_H+g_set.viewportHeight)return -1;
+    dy+=g_set.offset;
     for (int i = 0; i < g_set.n; i++) {
         if (!g_set.rowVis[i]) continue;
         if (g_set.rows[i].kind != SR_ROW && g_set.rows[i].kind != SR_SWITCH) continue;
@@ -477,10 +535,67 @@ static int hitRow(HWND h, int x, int y) {
     return -1;
 }
 
+// The tab rail and toggle share a single wake-up. Use elapsed time so a
+// high-refresh display gets more samples, not a shorter slide.
+static bool queueSettingFrame(HWND h) {
+    return settingFrames.request(h,settingFrameMessage) || SetTimer(h,1,15,NULL)!=0;
+}
+static bool startSettingMotion(HWND h) {
+    if(!Glass::motion())return false;
+    settingFrames.configure(MonitorFromWindow(h,MONITOR_DEFAULTTONEAREST));
+    if(!settingTick)settingTick=OrbitMotion::nowMs();
+    if(queueSettingFrame(h))return true;
+    settingTick=0;
+    return false;
+}
+static bool advanceSettings(float elapsed) {
+    const float step=1-expf(-elapsed/38.f);
+    if(g_set.slidingSwitch) {
+        g_set.switchProgress+=(1-g_set.switchProgress)*step;
+        if(g_set.switchProgress>.99f) {
+            g_set.switchProgress=1;
+            g_set.slidingSwitch=0;
+        }
+    }
+    g_set.tabPosition+=(g_set.tab-g_set.tabPosition)*step;
+    if(fabsf(g_set.tab-g_set.tabPosition)<.009f)g_set.tabPosition=(float)g_set.tab;
+    g_set.offset+=(g_set.targetOffset-g_set.offset)*step;
+    if(fabsf(g_set.targetOffset-g_set.offset)<.25f)g_set.offset=g_set.targetOffset;
+    return g_set.slidingSwitch || g_set.tabPosition!=g_set.tab || g_set.offset!=g_set.targetOffset;
+}
+static void stepSettings(HWND h) {
+    if(!settingTick)return;
+    const double now=OrbitMotion::nowMs();
+    const bool more=advanceSettings(float(now-settingTick));
+    settingTick=now;
+    if(!more || !queueSettingFrame(h)) {
+        g_set.tabPosition=(float)g_set.tab;g_set.slidingSwitch=0;
+        g_set.offset=g_set.targetOffset;
+        settingTick=0;
+        settingFrames.stop();KillTimer(h,1);
+    }
+    InvalidateRect(h,NULL,FALSE);
+}
+static void movePage(HWND h,float offset,bool animate=false) {
+    g_set.targetOffset=std::clamp(offset,0.f,g_set.maxOffset);
+    g_set.hover=g_set.pressedAction=-1;
+    if(g_set.offset!=g_set.targetOffset && (!animate || !startSettingMotion(h)))
+        g_set.offset=g_set.targetOffset;
+    if(h)InvalidateRect(h,NULL,FALSE);
+}
+static void revealFocus(HWND h) {
+    if(g_set.focusRow<0 || !g_set.maxOffset)return;
+    const RECT r=g_set.rowDip[g_set.focusRow];
+    if(r.top-g_set.offset<TITLE_H+PAD_TOP)movePage(h,float(r.top-TITLE_H-PAD_TOP));
+    else if(r.bottom-g_set.offset>TITLE_H+g_set.viewportHeight-PAD_BOT)
+        movePage(h,r.bottom-TITLE_H-g_set.viewportHeight+PAD_BOT);
+}
 static void switchTab(HWND h, int tab) {
     if (tab < 0 || tab >= TAB_COUNT || tab == g_set.tab) return;
     g_set.tab = tab;
-    if (!Glass::motion() || !SetTimer(h,1,16,NULL)) g_set.tabPosition=(float)tab;
+    g_set.offset=g_set.targetOffset=0;
+    g_set.focusRow = -1;
+    if (!startSettingMotion(h)) g_set.tabPosition=(float)tab;
     g_set.hover = -1;
     int oldH = g_set.h;
     computeSize();
@@ -492,6 +607,26 @@ static void switchTab(HWND h, int tab) {
     InvalidateRect(h, NULL, FALSE);
 }
 
+static void activateRow(HWND h,int i) {
+    if (i<0 || i>=g_set.n || !g_set.rowVis[i] || !g_set.rows[i].enabled || !g_set.cb) return;
+    const SetRow &row=g_set.rows[i];
+    if (row.kind!=SR_ROW && row.kind!=SR_SWITCH) return;
+    if(row.kind==SR_SWITCH && startSettingMotion(h)) {
+        g_set.switchProgress=g_set.slidingSwitch==row.id ? 1-g_set.switchProgress : 0;
+        g_set.slidingSwitch=row.id;
+    }
+    g_set.cb(row.id,row.index);
+}
+
+static int nextFocus(int current,int step) {
+    for (int i=current+step; i>=0 && i<g_set.n; i+=step) {
+        const SetRow &row=g_set.rows[i];
+        if (g_set.rowVis[i] && row.enabled && (row.kind==SR_ROW || row.kind==SR_SWITCH))
+            return i;
+    }
+    return -1;
+}
+
 // ---------------- 窗口过程 ----------------
 static LRESULT CALLBACK setProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     switch (m) {
@@ -500,7 +635,18 @@ static LRESULT CALLBACK setProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_ERASEBKGND:
         return 1;
+    case WM_MOUSEWHEEL:
+        if(g_set.maxOffset>0 && !g_set.draggingThumb) {
+            g_set.focusRow=-1;
+            movePage(h,g_set.targetOffset-GET_WHEEL_DELTA_WPARAM(wp)*(2.f*H_ROW/WHEEL_DELTA),true);
+        }
+        return 0;
     case WM_MOUSEMOVE: {
+        if(g_set.draggingThumb && g_set.maxOffset>0) {
+            const float y=GET_Y_LPARAM(lp)/scOf(h)-TITLE_H-g_set.thumbGrab;
+            movePage(h,y*g_set.maxOffset/(g_set.viewportHeight-scrollThumb().Height));
+            return 0;
+        }
         if (!g_set.tracking) {
             TRACKMOUSEEVENT tme;
             tme.cbSize = sizeof(tme);
@@ -533,6 +679,23 @@ static LRESULT CALLBACK setProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_LBUTTONDOWN: {
         int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
+        if(g_set.focusRow>=0) {
+            g_set.focusRow=-1;
+            InvalidateRect(h,NULL,FALSE);
+        }
+        if(g_set.maxOffset>0) {
+            auto thumb=scrollThumb();
+            thumb.Inflate(6.f,0.f);
+            const float sc=scOf(h);
+            if(thumb.Contains(x/sc,y/sc)) {
+                g_set.draggingThumb=true;
+                g_set.thumbGrab=y/sc-thumb.Y;
+                SetCapture(h);
+                movePage(h,g_set.offset);
+                return 0;
+            }
+            if(g_set.offset!=g_set.targetOffset)movePage(h,g_set.offset);
+        }
         int row=hitRow(h,x,y);
         g_set.pressedAction=row>=0 ? g_set.rows[row].id : -1;
         float sc = scOf(h);
@@ -543,39 +706,30 @@ static LRESULT CALLBACK setProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         }
         return 0;
     }
+    case WM_CAPTURECHANGED:
+        g_set.draggingThumb=false;
+        InvalidateRect(h,NULL,FALSE);
+        return 0;
     case WM_LBUTTONUP: {
+        if(g_set.draggingThumb) { ReleaseCapture(); return 0; }
         int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
         if (hitClose(h, x, y)) { SettingsDismiss(); return 0; }
         int t = hitTab(h, x, y);
         if (t >= 0) { switchTab(h, t); return 0; }
         int i = hitRow(h, x, y);
-        if (i >= 0 && g_set.pressedAction==g_set.rows[i].id && g_set.rows[i].enabled && g_set.cb) {
-            if(g_set.rows[i].kind==SR_SWITCH && Glass::motion() && SetTimer(h,2,16,NULL)) {
-                g_set.switchProgress=0;
-                g_set.slidingSwitch=g_set.rows[i].id;
-            }
-            g_set.cb(g_set.rows[i].id, g_set.rows[i].index);
-        }
+        if (i >= 0 && g_set.pressedAction==g_set.rows[i].id) activateRow(h,i);
         return 0;
     }
+    case settingFrameMessage:
+        if(settingFrames.consume(wp))stepSettings(h);
+        return 0;
     case WM_TIMER:
-        if(wp==2){
-            g_set.switchProgress+=(1-g_set.switchProgress)*.32f;
-            if(g_set.switchProgress>.99f){
-                g_set.slidingSwitch=0;
-                KillTimer(h,2);
-            }
-            InvalidateRect(h,NULL,FALSE);
-        }
-        if (wp == 1) {
-            float distance=g_set.tab-g_set.tabPosition;
-            g_set.tabPosition+=distance*.32f;
-            if (fabsf(distance)<.012f) {
-                g_set.tabPosition=(float)g_set.tab;
-                KillTimer(h,1);
-            }
-            InvalidateRect(h,NULL,FALSE);
-        }
+        if(wp==1)stepSettings(h);
+        return 0;
+    case WM_DESTROY:
+        settingTick=0;
+        settingFrames.shutdown();
+        KillTimer(h,1);
         return 0;
     case WM_SETTINGCHANGE:
     case WM_THEMECHANGED:
@@ -583,12 +737,27 @@ static LRESULT CALLBACK setProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         InvalidateRect(h,NULL,FALSE);
         return 0;
     case WM_KEYDOWN:
-        if (wp == VK_LEFT || wp == VK_RIGHT)
-            switchTab(h,(g_set.tab + (wp == VK_LEFT ? TAB_COUNT-1 : 1)) % TAB_COUNT);
+        if(g_set.maxOffset>0 && (wp==VK_PRIOR || wp==VK_NEXT || wp==VK_HOME || wp==VK_END)) {
+            g_set.focusRow=-1;
+            const float page=g_set.viewportHeight-H_ROW;
+            movePage(h,wp==VK_HOME?0:wp==VK_END?g_set.maxOffset:
+                     g_set.targetOffset+(wp==VK_NEXT?page:-page),true);
+            return 0;
+        }
+        if (wp == VK_LEFT || wp == VK_RIGHT || wp==VK_UP || wp==VK_DOWN)
+            switchTab(h,(g_set.tab + (wp == VK_LEFT || wp==VK_UP ? TAB_COUNT-1 : 1)) % TAB_COUNT);
+        if (wp==VK_TAB) {
+            bool back=GetKeyState(VK_SHIFT)<0;
+            int current=back && g_set.focusRow==-1 ? g_set.n : g_set.focusRow;
+            g_set.focusRow=nextFocus(current,back?-1:1);
+            revealFocus(h);
+            InvalidateRect(h,NULL,FALSE);
+        }
+        if ((wp==VK_RETURN || wp==VK_SPACE) && !(lp & (1L<<30))) activateRow(h,g_set.focusRow);
         if (wp == VK_ESCAPE) { SettingsDismiss(); return 0; }
         return 0;
     case WM_DPICHANGED:
-        applyDpi(h, HIWORD(wp));
+        applyDpi(h, HIWORD(wp), *reinterpret_cast<const RECT *>(lp));
         return 0;
     case WM_CLOSE:
         SettingsDismiss();
@@ -616,14 +785,15 @@ static void ensureClass(void) {
 }
 
 // ---------------- 对外接口 ----------------
-void SettingsShow(HWND owner, const SetRow *rows, int n, SetActionFn fn, BOOL openLink) {
+void SettingsShow(HWND owner, const SetRow *rows, int n, SetActionFn fn, int initialTab) {
     ensureClass();
     if (g_set.used) SettingsDismiss();
 
     ZeroMemory(&g_set, sizeof(g_set));
     g_set.used = TRUE;
     g_set.cb = fn;
-    g_set.tab = openLink ? STAB_LINK : STAB_HUB;
+    g_set.focusRow = -1;
+    g_set.tab = initialTab>=0 && initialTab<STAB_COUNT ? initialTab : STAB_HUB;
     g_set.n = (n > MAX_ROWS) ? MAX_ROWS : n;
     for (int i = 0; i < g_set.n; i++) g_set.rows[i] = rows[i];
     g_set.hover = -1;
@@ -636,18 +806,8 @@ void SettingsShow(HWND owner, const SetRow *rows, int n, SetActionFn fn, BOOL op
     POINT pointer = {};
     GetCursorPos(&pointer);
     HMONITOR target = MonitorFromPoint(pointer, MONITOR_DEFAULTTONEAREST);
-    int dpi = dpiOfMon(target);
-    if (dpi <= 0) dpi = 96;
-    g_set.scale = dpi / 96.0f;
-    computeSize();
-
-    if (target) {
-        MONITORINFO mi;
-        mi.cbSize = sizeof(mi);
-        GetMonitorInfoW(target, &mi);
-        g_set.maxHeight = mi.rcWork.bottom-mi.rcWork.top;
-        g_set.maxWidth = mi.rcWork.right-mi.rcWork.left;
-        computeSize();
+    MONITORINFO mi={};
+    if (measureForMonitor(target,dpiOfMon(target),mi)) {
         x = (mi.rcWork.left + mi.rcWork.right - g_set.w) / 2;
         y = (mi.rcWork.top + mi.rcWork.bottom - g_set.h) / 2;
         if (y < mi.rcWork.top) y = mi.rcWork.top;
@@ -688,6 +848,9 @@ void SettingsUpdate(const SetRow *rows, int n) {
     HWND h = SettingsHandle();
     if (!h) return;
 
+    int focus=g_set.focusRow;
+    if (focus>=0 && (focus>=n || g_set.rows[focus].id!=rows[focus].id || !rows[focus].enabled))
+        g_set.focusRow=-1;
     g_set.n = (n > MAX_ROWS) ? MAX_ROWS : n;
     for (int i = 0; i < g_set.n; i++) g_set.rows[i] = rows[i];
     if (g_set.hover >= g_set.n) g_set.hover = -1;
@@ -731,7 +894,6 @@ typedef struct {
     UiTheme th;
     float scale;
     int   w, h;
-    int   rowTop;
 } PICK;
 
 static PICK g_pick;
@@ -744,6 +906,52 @@ static float psc(HWND h) {
     RECT cr;
     if (!h || !GetClientRect(h, &cr) || cr.right <= 0) return g_pick.scale;
     return (float)cr.right / (float)PICK_W;
+}
+
+static int pickRow(int y,float scale) {
+    if(scale<=0 || y<46*scale) return -1;
+    int row=(int)((y-46*scale)/(34*scale));
+    return row<g_pick.n ? row : -1;
+}
+
+static RectF pickClose() { return RectF(PICK_W-40,8,30,30); }
+
+static void drawPicker(Graphics &g,float sc) {
+    g.SetSmoothingMode(SmoothingModeAntiAlias);
+    g.SetPixelOffsetMode(PixelOffsetModeHalf);
+    g.SetTextRenderingHint(TextRenderingHintAntiAlias);
+    const bool dark=g_pick.th.dark;
+    const Color main=Glass::rgb(dark?0xf7faff:0x1c2c3b);
+    const Color accent=Glass::rgb(dark?0xa3edff:0x075eaa);
+    g.Clear(Glass::rgb(dark?0x202e3b:0xf1f6fb));
+    g.ScaleTransform(sc,sc);
+    const WCHAR *fam=L"Microsoft YaHei UI";
+    { FontFamily ff(fam); if (!ff.IsAvailable()) fam=L"Segoe UI"; }
+    FontFamily ff(fam);
+    Font title(&ff,14.f,FontStyleBold,UnitPixel);
+    Font row(&ff,13.5f,FontStyleRegular,UnitPixel);
+    Text2(g,g_pick.title,&title,RectF(16,0,PICK_W-57,46),main,StringAlignmentNear);
+    RectF close=pickClose();
+    float cx=close.X+15,cy=close.Y+15;
+    Pen pen(main,1.5f);
+    pen.SetLineCap(LineCapRound,LineCapRound,DashCapRound);
+    g.DrawLine(&pen,cx-4,cy-4,cx+4,cy+4);
+    g.DrawLine(&pen,cx+4,cy-4,cx-4,cy+4);
+    for(int i=0;i<g_pick.n;i++) {
+        float y=46.f+i*34.f;
+        bool on=i==g_pick.sel;
+        RectF choice(9,y+1,PICK_W-18,32);
+        if(on) Glass::flat(g,choice,10,Glass::rgb(0xffffff,dark?23:255));
+        if(i==g_pick.hover) Glass::flat(g,choice,10,Glass::rgb(dark?0xffffff:0x0a315d,15));
+        Text2(g,g_pick.items[i],&row,RectF(18,y,238,34),on?accent:main,StringAlignmentNear);
+        if(on) {
+            Pen check(accent,1.8f);
+            check.SetLineCap(LineCapRound,LineCapRound,DashCapRound);
+            check.SetLineJoin(LineJoinRound);
+            PointF points[]={{266,y+17},{270,y+21},{278,y+13}};
+            g.DrawLines(&check,points,3);
+        }
+    }
 }
 
 static void pickPaint(HWND h) {
@@ -762,37 +970,7 @@ static void pickPaint(HWND h) {
 
     {
         Graphics g(dc);
-        g.SetSmoothingMode(SmoothingModeAntiAlias);
-        g.SetPixelOffsetMode(PixelOffsetModeHalf);
-        g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
-
-        SolidBrush bg(C(g_pick.th.panel));
-        g.FillRectangle(&bg, 0, 0, W, H);
-        g.ScaleTransform(sc, sc);
-        Glass::background(g,RectF(.5f,.5f,PICK_W-1,H/sc-1),9,g_pick.th.dark,false);
-
-        const WCHAR *fam = L"Microsoft YaHei UI";
-        { FontFamily ff(fam); if (!ff.IsAvailable()) fam = L"Segoe UI"; }
-        FontFamily ff(fam);
-        Font fTitle(&ff, 13.5f, FontStyleBold, UnitPixel);
-        Font fRow(&ff, 13.0f, FontStyleRegular, UnitPixel);
-
-        Text2(g, g_pick.title, &fTitle, RectF(18, 0, 260, 46), C(g_pick.th.textMain),
-              StringAlignmentNear);
-
-        for (int i = 0; i < g_pick.n; i++) {
-            float y = (float)(46 + i * 34);
-            BOOL on = (i == g_pick.sel);
-            RectF choice(7,y+1,PICK_W-14,32);
-            if (on) Glass::cobalt(g,choice,14);
-            else if (i == g_pick.hover) Glass::glass(g,choice,14,g_pick.th.dark,1);
-            Text2(g, g_pick.items[i], &fRow, RectF(20, y, 240, 34),
-                  C(on ? g_pick.th.onAccent : g_pick.th.textMain), StringAlignmentNear);
-            if (on) {
-                SolidBrush db(C(g_pick.th.onAccent));
-                g.FillEllipse(&db, (REAL)(300 - 26), (REAL)(y + 13), (REAL)8, (REAL)8);
-            }
-        }
+        drawPicker(g,sc);
     }
 
     BitBlt(dc0, 0, 0, W, H, dc, 0, 0, SRCCOPY);
@@ -807,19 +985,18 @@ static LRESULT CALLBACK pickProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     case WM_PAINT: pickPaint(h); return 0;
     case WM_ERASEBKGND: return 1;
     case WM_MOUSEMOVE: {
-        int y = GET_Y_LPARAM(lp);
-        float sc = psc(h);
-        if (sc <= 0) sc = 1.0f;
-        int i = (int)((y - 46 * sc) / (34 * sc));
-        if (i < 0 || i >= g_pick.n) i = -1;
+        int i=pickRow(GET_Y_LPARAM(lp),psc(h));
         if (i != g_pick.hover) { g_pick.hover = i; InvalidateRect(h, NULL, FALSE); }
         return 0;
     }
     case WM_LBUTTONUP: {
         int y = GET_Y_LPARAM(lp);
         float sc = psc(h);
-        if (sc <= 0) sc = 1.0f;
-        int i = (int)((y - 46 * sc) / (34 * sc));
+        int i=pickRow(y,sc);
+        if(pickClose().Contains(GET_X_LPARAM(lp)/sc,y/sc)) {
+            SendMessageW(h,WM_CLOSE,0,0);
+            return 0;
+        }
         if (i >= 0 && i < g_pick.n) {
             g_pick.sel = i;
             g_pick.done = TRUE;
@@ -828,9 +1005,19 @@ static LRESULT CALLBACK pickProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_KEYDOWN:
-        if (wp == VK_ESCAPE) { g_pick.done = TRUE; DestroyWindow(h); }
+        if (wp == VK_ESCAPE) SendMessageW(h,WM_CLOSE,0,0);
+        else if(wp==VK_UP || wp==VK_DOWN) {
+            int index=g_pick.hover>=0?g_pick.hover:g_pick.sel;
+            g_pick.hover=(index+(wp==VK_UP?g_pick.n-1:1))%g_pick.n;
+            InvalidateRect(h,NULL,FALSE);
+        } else if ((wp==VK_RETURN || wp==VK_SPACE) && !(lp&(1L<<30))) {
+            if(g_pick.hover>=0) g_pick.sel=g_pick.hover;
+            g_pick.done=TRUE;
+            DestroyWindow(h);
+        }
         return 0;
     case WM_CLOSE:
+        g_pick.sel=-1;
         g_pick.done = TRUE;
         DestroyWindow(h);
         return 0;
@@ -919,3 +1106,5 @@ int PickBox(HWND owner, const WCHAR *title, const WCHAR *const *items, int n, in
     g_pick.used = FALSE;
     return r;
 }
+
+#include "handoff_record.h"

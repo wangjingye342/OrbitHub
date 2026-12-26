@@ -3,9 +3,12 @@
 // 工具台、显示器、互联与同步、通用，按设置对象分组。
 
 import Cocoa
+import Carbon
 import QuartzCore
 
 private final class SettingsBackdrop: NSView {
+    static let railWidth: CGFloat = 164
+    var sidebar = false
     override var isFlipped: Bool { true }
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
@@ -13,10 +16,16 @@ private final class SettingsBackdrop: NSView {
     }
     override func draw(_ dirtyRect: NSRect) {
         let g = Glass(dark: effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua)
-        g.background(bounds, 0)
-        g.brand(NSRect(x: 15, y: 12, width: 32, height: 32))
-        ("OrbitHub 设置" as NSString).draw(at: NSPoint(x: 50, y: 17), withAttributes: [
-            .font: NSFont.systemFont(ofSize: 16, weight: .semibold), .foregroundColor: g.ink])
+        let opacity: CGFloat = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency ? 1 : 0.88
+        g.color(g.dark ? 0x182431 : 0xf3f6fa,opacity).setFill()
+        bounds.fill()
+        if sidebar {
+            g.color(g.dark ? 0xe1eeff : 0x264e78,g.dark ? 0.058 : 0.055).setFill()
+            NSRect(x:0,y:0,width:Self.railWidth,height:bounds.height).fill()
+            g.color(g.dark ? 0xffffff : 0x212530,0.055).setFill()
+            NSRect(x:Self.railWidth-1,y:0,width:1,height:bounds.height).fill()
+        }
+        g.wordmark(at:NSPoint(x:28,y:28),suffix:sidebar ? "" : " 设置")
     }
 }
 
@@ -33,9 +42,9 @@ final class CardView: NSView {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
-        layer?.cornerRadius = 12
+        layer?.cornerRadius = 15
         layer?.cornerCurve = .continuous
-        layer?.borderWidth = 1
+        layer?.borderWidth = 0.5
 
         stack.orientation = .vertical
         stack.alignment = .leading
@@ -61,8 +70,8 @@ final class CardView: NSView {
 
     private func updateColors() {
         let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-        layer?.backgroundColor = NSColor(white: 1, alpha: dark ? 0.06 : 0.88).cgColor
-        layer?.borderColor = NSColor(white: dark ? 1 : 0, alpha: 0.06).cgColor
+        layer?.backgroundColor = NSColor(white:1,alpha:dark ? 0.062 : 0.86).cgColor
+        layer?.borderColor = NSColor(white:dark ? 1 : 0,alpha:dark ? 0.045 : 0.065).cgColor
     }
 
     func addRow(_ row: NSView, divider: Bool = true) {
@@ -167,24 +176,27 @@ final class StatusDotView: NSView {
 
 private final class HubLayoutPreview: NSView {
     var modules = HubModules() { didSet { needsDisplay = true } }
+    var inputCount = 4
     override var isFlipped: Bool { true }
     override func draw(_ dirtyRect: NSRect) {
         let g = Glass(dark: true)
-        let layout = modules.geometry(available: 1920)
-        let cells = CGFloat(max(3, layout.units))
-        let step = (bounds.width-18)/cells
-        let count = layout.count + max(0,3-layout.units)
+        let layout = modules.geometry(available:1920,inputCount:inputCount)
+        let count = layout.count + max(0,Int32(MI_HUB_MIN_UNITS)-layout.units)
+        let extent = CGFloat(mi_hub_x(layout,count,0))-HubRail.leading
+        let scale = (bounds.width-18)/extent
         g.flat(bounds,15,g.color(0x141519))
         for i in 0..<count {
             let item = HubModule(rawValue: mi_hub_id(layout.order,i))
-            let x = (CGFloat(mi_hub_x(layout,i,0))-26)/172
-            let width = CGFloat(mi_hub_width(layout,i))/172
-            let area = NSRect(x: 9+x*step,y: 7,width: step*width,height: bounds.height-14)
+            let x = CGFloat(mi_hub_x(layout,i,0))-HubRail.leading
+            let width = CGFloat(mi_hub_width(layout,i))
+            let area = NSRect(x:9+x*scale,y:7,width:scale*width,height:bounds.height-14)
             if i > 0 {
                 g.color(0xffffff,0.14).setFill()
                 NSRect(x:area.minX,y:14,width:1,height:bounds.height-28).fill()
             }
-            g.symbol(item?.symbol ?? "plus", NSRect(x:area.midX-9,y:11,width:18,height:18),g.accent)
+            let compact = area.width < 38
+            g.symbol(item?.symbol ?? "plus", NSRect(x:area.midX-9,y:compact ? area.midY-9 : 11,width:18,height:18),g.accent)
+            if compact { continue }
             let style = NSMutableParagraphStyle()
             style.alignment = .center
             let title = (item?.label ?? "添加") as NSString
@@ -202,7 +214,7 @@ final class HubLayoutEditor: NSObject, NSWindowDelegate {
     let panel: NSPanel
     private let preview = HubLayoutPreview(frame: .zero)
     private let hint = NSTextField(labelWithString: "")
-    private let widthChoice = NSSegmentedControl(labels: ["1 格","2 格","3 格"],
+    private let widthChoice = NSSegmentedControl(labels: ["1 倍","2 倍","3 倍"],
                                                  trackingMode: .selectOne, target: nil, action: nil)
     private struct Row {
         let view: NSView
@@ -214,13 +226,14 @@ final class HubLayoutEditor: NSObject, NSWindowDelegate {
     }
     private var rows = [HubModule: Row]()
 
-    init(_ modules: HubModules) {
+    init(_ modules: HubModules, inputCount: Int = 4) {
         draft = modules
         let height = 196 + CGFloat(HubModule.allCases.count)*48
         panel = NSPanel(contentRect: NSRect(x:0,y:0,width:468,height:height),
                         styleMask:[.titled,.closable],backing:.buffered,defer:false)
         super.init()
         panel.title = "模块布局"
+        preview.inputCount = inputCount
         panel.isReleasedWhenClosed = false
         panel.delegate = self
         guard let content = panel.contentView else { return }
@@ -289,9 +302,10 @@ final class HubLayoutEditor: NSObject, NSWindowDelegate {
 
     private func update() {
         preview.modules = draft
-        let available = panel.screen.map { HubAnchor($0).configured(draft).layout } ?? draft.geometry(available:1920)
+        let available = panel.screen.map { HubAnchor($0).configured(draft,inputCount:preview.inputCount).layout }
+            ?? draft.geometry(available:1920,inputCount:preview.inputCount)
         let guide = available.maxScroll > 0 ? "滚动鼠标或轻扫触控板，查看其余模块。" : "上下移动可调整顺序。隐藏模块会保留功能设置。"
-        hint.stringValue = "\(available.count) 个模块 · \(available.units) 格     " + guide
+        hint.stringValue = "\(available.count) 个模块     " + guide
         let active = draft.visible
         let ordered = active + HubModule.allCases.filter { !active.contains($0) }
         for (index, module) in ordered.enumerated() {
@@ -336,6 +350,118 @@ final class HubLayoutEditor: NSObject, NSWindowDelegate {
     }
 }
 
+// MARK: - 键鼠切换按键
+
+/// Only the active recorder receives events. Nothing is saved until confirmation.
+private final class HandoffRecorder: NSObject, NSWindowDelegate {
+    private let panel = NSPanel(contentRect:NSRect(x:0,y:0,width:386,height:150),
+                                styleMask:[.titled,.closable],backing:.buffered,defer:false)
+    private let readout = NSTextField(labelWithString:"请按下按键…")
+    private let hint = NSTextField(labelWithString:"")
+    private let save = NSButton(title:"保存",target:nil,action:nil)
+    private let direct: Bool
+    private var candidate: HandoffBinding?
+    private var held: NSEvent.ModifierFlags = []
+    private var hasMainKey = false
+
+    init(direct:Bool) {
+        self.direct = direct
+        super.init()
+        panel.title = direct ? "录制切换快捷键" : "录制触边按键"
+        panel.isReleasedWhenClosed = false
+        panel.delegate = self
+        guard let content = panel.contentView else { return }
+        readout.frame = NSRect(x:16,y:96,width:354,height:30)
+        readout.alignment = .center
+        readout.font = .systemFont(ofSize:20,weight:.medium)
+        readout.textColor = .secondaryLabelColor
+        content.addSubview(readout)
+        hint.frame = NSRect(x:16,y:65,width:354,height:20)
+        hint.alignment = .center
+        hint.font = .systemFont(ofSize:12)
+        hint.textColor = .secondaryLabelColor
+        hint.stringValue = direct ? "按下组合键、功能键，或点按鼠标中键、侧键。"
+                                  : "按下单键或组合键，也可点按鼠标中键、侧键。"
+        content.addSubview(hint)
+        func add(_ button:NSButton, x:CGFloat, width:CGFloat, action:Selector) {
+            button.frame = NSRect(x:x,y:14,width:width,height:32)
+            button.bezelStyle = .rounded
+            button.target = self
+            button.action = action
+            content.addSubview(button)
+        }
+        add(NSButton(title:"恢复默认",target:nil,action:nil),x:12,width:104,action:#selector(reset))
+        add(NSButton(title:"取消",target:nil,action:nil),x:204,width:84,action:#selector(cancel))
+        add(save,x:290,width:84,action:#selector(accept))
+        save.isEnabled = false
+        save.keyEquivalent = "\r"
+    }
+
+    private func preview(_ binding:HandoffBinding) {
+        let valid = direct ? binding.validDirect : binding.validChord
+        candidate = valid ? binding : nil
+        save.isEnabled = valid
+        readout.stringValue = binding.label
+        readout.textColor = .labelColor
+        if valid {
+            hint.stringValue = "按回车保存，按 Esc 取消，或继续录制。"
+        } else if direct && binding.key == nil {
+            hint.stringValue = "继续按下主键，或点按鼠标中键、侧键。"
+        } else {
+            hint.stringValue = direct && binding.validChord
+                ? "请搭配 ⌃、⌥ 或 ⌘，也可使用功能键或鼠标侧键。" : "无法使用此按键，请换一个。"
+        }
+    }
+
+    private func capture(_ event:NSEvent) -> NSEvent? {
+        guard NSApp.modalWindow === panel, panel.isKeyWindow else { return event }
+        let modifiers = event.modifierFlags.intersection(HandoffBinding.supported)
+        switch event.type {
+        case .flagsChanged:
+            // On release, keep the entire combination, including modifier-only chords.
+            if !hasMainKey && !modifiers.subtracting(held).isEmpty {
+                preview(HandoffBinding(modifiers:modifiers))
+            }
+            held = modifiers
+            if held.isEmpty { hasMainKey = false }
+        case .keyDown:
+            guard !event.isARepeat else { return nil }
+            if event.keyCode == UInt16(kVK_Escape) { cancel(); return nil }
+            if event.keyCode == UInt16(kVK_Return) && modifiers.isEmpty && save.isEnabled {
+                accept()
+                return nil
+            }
+            hasMainKey = !modifiers.isEmpty
+            preview(HandoffBinding(key:event.keyCode,modifiers:modifiers))
+        case .otherMouseDown:
+            guard event.window === panel, (2...31).contains(event.buttonNumber) else { return event }
+            hasMainKey = !modifiers.isEmpty
+            preview(HandoffBinding(button:event.buttonNumber,modifiers:modifiers))
+        default: break
+        }
+        return nil
+    }
+
+    @objc private func reset() { preview(direct ? .defaultDirect : .defaultChord) }
+    @objc private func cancel() { NSApp.stopModal(withCode:.cancel) }
+    @objc private func accept() { NSApp.stopModal(withCode:.OK) }
+    func windowShouldClose(_ sender:NSWindow) -> Bool { cancel(); return false }
+    func run() -> HandoffBinding? {
+        panel.center()
+        let monitor = NSEvent.addLocalMonitorForEvents(
+            matching:[.keyDown,.keyUp,.flagsChanged,.otherMouseDown,.otherMouseUp]
+        ) { [weak self] event in
+            guard let self else { return event }
+            return self.capture(event)
+        }
+        defer {
+            if let monitor { NSEvent.removeMonitor(monitor) }
+            panel.orderOut(nil)
+        }
+        return NSApp.runModal(for:panel) == .OK ? candidate : nil
+    }
+}
+
 // MARK: - 设置窗口
 
 final class SettingsWindowController: NSObject, NSWindowDelegate {
@@ -351,6 +477,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 
     private var window: NSWindow?
     private var tabControl: SettingsTabs?
+    private weak var pageTitle: NSTextField?
     private var contentHolder: NSView?
     private var selectedTab = SettingsSection.display
 
@@ -413,9 +540,14 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             return
         }
 
-        let available = NSScreen.main?.visibleFrame.height ?? 760
-        let height = min(700, max(460, available - 60))
-        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 570, height: height),
+        let available = NSScreen.main?.visibleFrame.size ?? NSSize(width:1024,height:760)
+        let height = min(700, max(400, available.height - 60))
+        // Keep the available form width unchanged. Compact displays retain
+        // the single-row picker rather than crushing the input-source fields.
+        let wideWidth = CGFloat(570) + SettingsBackdrop.railWidth
+        let sidebar = available.width >= wideWidth+32
+        let width = sidebar ? wideWidth : min(570,max(480,available.width-24))
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: height),
                          styleMask: [.titled, .closable],
                          backing: .buffered,
                          defer: false)
@@ -424,7 +556,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         w.titleVisibility = .hidden
         w.isReleasedWhenClosed = false
         w.delegate = self
-        w.contentView = buildRoot()
+        w.contentView = buildRoot(sidebar:sidebar)
         w.center()
         window = w
         switchTab(selectedTab)
@@ -437,6 +569,9 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     }
 
     func refreshDynamicLabels() {
+        if selectedTab == .hub, let hub, pinnedMenu != hub.mustKeepMenu {
+            switchTab(.hub)
+        }
         updateShelfUI()
         updateMirrorUI()
         updatePeerUI()
@@ -445,20 +580,20 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         diagView?.string = Log.tail(32)
     }
 
-    // MARK: 根布局与顶部分段导航
+    // MARK: 根布局与自适应导航
 
-    private func buildRoot() -> NSView {
+    private func buildRoot(sidebar: Bool) -> NSView {
         let effect = NSVisualEffectView()
         effect.material = .underWindowBackground
         effect.blendingMode = .behindWindow
         effect.state = .active
         let root = SettingsBackdrop(frame: effect.bounds)
+        root.sidebar = sidebar
         root.autoresizingMask = [.width, .height]
         effect.addSubview(root)
 
-        let seg = SettingsTabs(selected:selectedTab.rawValue)
+        let seg = SettingsTabs(selected:selectedTab.rawValue,sidebar:sidebar)
         seg.translatesAutoresizingMaskIntoConstraints = false
-        seg.heightAnchor.constraint(equalToConstant:42).isActive = true
         seg.onSelect = { [weak self] index in self?.tabChanged(index) }
         tabControl = seg
 
@@ -468,12 +603,34 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         contentHolder = holder
         root.addSubview(seg)
         root.addSubview(holder)
+        if sidebar {
+            let title = NSTextField(labelWithString:selectedTab.title)
+            title.font = .systemFont(ofSize:17,weight:.semibold)
+            title.textColor = .labelColor
+            title.translatesAutoresizingMaskIntoConstraints = false
+            root.addSubview(title)
+            pageTitle = title
+            NSLayoutConstraint.activate([
+                seg.leadingAnchor.constraint(equalTo:root.leadingAnchor,constant:11),
+                seg.topAnchor.constraint(equalTo:root.topAnchor,constant:54),
+                seg.widthAnchor.constraint(equalToConstant:SettingsBackdrop.railWidth-22),
+                seg.heightAnchor.constraint(equalToConstant:42*CGFloat(SettingsSection.allCases.count)),
+                holder.leadingAnchor.constraint(equalTo:root.leadingAnchor,constant:SettingsBackdrop.railWidth),
+                holder.topAnchor.constraint(equalTo:root.topAnchor,constant:43),
+                title.leadingAnchor.constraint(equalTo:holder.leadingAnchor,constant:23),
+                title.centerYAnchor.constraint(equalTo:root.topAnchor,constant:28)
+            ])
+        } else {
+            NSLayoutConstraint.activate([
+                seg.heightAnchor.constraint(equalToConstant:42),
+                seg.topAnchor.constraint(equalTo:root.topAnchor,constant:56),
+                seg.leadingAnchor.constraint(equalTo:root.leadingAnchor,constant:22),
+                seg.trailingAnchor.constraint(equalTo:root.trailingAnchor,constant:-22),
+                holder.topAnchor.constraint(equalTo:seg.bottomAnchor,constant:4),
+                holder.leadingAnchor.constraint(equalTo:root.leadingAnchor)
+            ])
+        }
         NSLayoutConstraint.activate([
-            seg.topAnchor.constraint(equalTo: root.topAnchor, constant: 56),
-            seg.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 22),
-            seg.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -22),
-            holder.topAnchor.constraint(equalTo: seg.bottomAnchor, constant: 4),
-            holder.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             holder.trailingAnchor.constraint(equalTo: root.trailingAnchor),
             holder.bottomAnchor.constraint(equalTo: root.bottomAnchor)
         ])
@@ -494,6 +651,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     private func switchTab(_ index: SettingsSection) {
         selectedTab = index
         tabControl?.select(index.rawValue)
+        pageTitle?.stringValue = index.title
         guard let holder = contentHolder else { return }
         holder.subviews.forEach { $0.removeFromSuperview() }
 
@@ -855,10 +1013,192 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         shelfCapacity?.stringValue = String(format: "%d 项 · %.1f MB / 4 GB", Int32(files.count), size / 1048576)
     }
 
+    private var pinnedMenu = false
+    @objc private func chooseTriggerScreens(_ sender:NSButton) {
+        guard let hub else { return }
+        let selected = hub.preferences.triggerScreens
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        let all = menu.addItem(withTitle:"全部显示器", action:#selector(changeTriggerScreen(_:)), keyEquivalent:"")
+        all.target = self
+        all.state = selected.isEmpty ? .on : .off
+        menu.addItem(.separator())
+        func row(_ name:String, key:String?, offline:Bool = false) {
+            let item = menu.addItem(withTitle:name + (offline ? " · 未连接" : ""),
+                                    action:#selector(changeTriggerScreen(_:)), keyEquivalent:"")
+            item.target = self
+            item.isEnabled = key != nil
+            item.representedObject = key
+            if let key, selected[key] != nil {
+                item.state = .on
+                if selected.count == 1 {
+                    item.isEnabled = false
+                    item.toolTip = "先勾选另一块屏幕，或选择「全部显示器」。"
+                }
+            }
+            if key == nil { item.toolTip = "无法区分此屏幕，请选择全部显示器。" }
+        }
+        for screen in hub.triggerScreens { row(screen.name, key:screen.key) }
+        let connected = Set(hub.triggerScreens.compactMap { $0.key })
+        for key in selected.keys.sorted() where !connected.contains(key) {
+            row(selected[key] ?? "显示器", key:key, offline:true)
+        }
+        menu.popUp(positioning:nil, at:NSPoint(x:0,y:sender.bounds.maxY+3), in:sender)
+    }
+    @objc private func changeTriggerScreen(_ item:NSMenuItem) {
+        guard let hub else { return }
+        if let key = item.representedObject as? String {
+            hub.preferences.toggleTrigger(key:key, title:item.title)
+        } else {
+            hub.preferences.triggerScreens = [:]
+        }
+        hub.configureTriggers()
+        switchTab(.hub)
+    }
+
+    @objc private func probeHandoff() { hub?.handoff.probe() }
+    @objc private func recordHandoffChord() { recordHandoff(direct:false) }
+    @objc private func recordHandoffDirect() { recordHandoff(direct:true) }
+
+    private func recordHandoff(direct:Bool) {
+        guard let controller = hub?.handoff, !controller.busy, !controller.recording else { return }
+        controller.recording = true
+        defer { controller.recording = false }
+        guard let binding = HandoffRecorder(direct:direct).run() else { return }
+        if direct { controller.options.direct = binding }
+        else { controller.options.chord = binding }
+    }
+
+    private func addHandoffSettings(to stack:NSStackView, hub:DesktopHub, screens:NSButton) {
+        let controller = hub.handoff
+        let prefs = controller.options
+        let card = CardView()
+        addSectionHeader(stack,"键鼠切换（实验）")
+        let enabled = ClosureToggle(on:prefs.enabled)
+        card.addRow(makeSettingRow(title:"启用键鼠切换",
+            subtitle:"切换本机键鼠的配对通道，无需局域网。",control:enabled))
+        enabled.onToggle = { [weak controller] on in
+            prefs.enabled = on
+            controller?.configure()
+        }
+        let devices = HandoffMouse.allCases
+        let mouse = ClosurePopUp(items:devices.map { $0.label },selected:devices.firstIndex(of:prefs.mouse) ?? 0)
+        mouse.onSelect = { [weak controller] index in
+            guard devices.indices.contains(index) else { return }
+            prefs.mouse = devices[index]
+            controller?.configure()
+        }
+        card.addRow(makeSettingRow(title:"联动鼠标",
+            subtitle:"鼠标和 K380 需先配对两台电脑，通道号可不同。",control:mouse))
+        func route(_ device:WritableKeyPath<HandoffChannels,Int32>) -> ClosurePopUp {
+            let choices = ["本机 1 → 对端 2","本机 2 → 对端 1"]
+            let picker = ClosurePopUp(items:choices,selected:Int(prefs.channels[keyPath:device])-1)
+            picker.onSelect = { [weak controller] index in
+                guard choices.indices.contains(index) else { return }
+                var channels = prefs.channels
+                channels[keyPath:device] = Int32(index+1)
+                prefs.channels = channels
+                controller?.configure()
+            }
+            return picker
+        }
+        let mouseRoute = route(\.mouse)
+        let keyboardRoute = route(\.keyboard)
+        card.addRow(makeSettingRow(title:"鼠标通道",control:mouseRoute))
+        card.addRow(makeSettingRow(title:"键盘通道",control:keyboardRoute))
+        let status = NSTextField(wrappingLabelWithString:controller.status)
+        status.font = .systemFont(ofSize:11)
+        status.textColor = .secondaryLabelColor
+        status.preferredMaxLayoutWidth = 280
+        let probe = NSButton(title:"检测设备",target:self,action:#selector(probeHandoff))
+        probe.controlSize = .small
+        probe.bezelStyle = .rounded
+        probe.toolTip = "只检测本机通道，不会切换设备"
+        card.addRow(makeSettingRow(title:"设备状态",subtitleView:status,control:probe))
+        addFullWidth(stack,card)
+
+        addSectionHeader(stack,"键鼠切换方式")
+        let methods = CardView()
+        func direction(_ value:HandoffEdge, set:@escaping (HandoffEdge) -> Void) -> ClosurePopUp {
+            let picker = ClosurePopUp(items:HandoffEdge.allCases.map { $0.label },selected:value.rawValue)
+            picker.onSelect = { [weak controller] index in
+                guard let side = HandoffEdge(rawValue:index) else { return }
+                set(side)
+                controller?.configure()
+            }
+            return picker
+        }
+        func recorder(_ action:Selector) -> NSButton {
+            let button = NSButton(title:"",target:self,action:action)
+            button.bezelStyle = .rounded
+            button.controlSize = .small
+            button.toolTip = "点击录制键盘按键、鼠标中键或侧键"
+            return button
+        }
+        let edge = direction(prefs.edge) { prefs.edge = $0 }
+        let delays = HandoffOptions.delays
+        let delay = ClosurePopUp(items:delays.map { "\($0) 毫秒" },selected:delays.firstIndex(of:prefs.delay) ?? 1)
+        delay.onSelect = { [weak controller] index in
+            guard delays.indices.contains(index) else { return }
+            prefs.delay = delays[index]
+            controller?.configure()
+        }
+        methods.addRow(makeSettingRow(title:"自动触边",
+            subtitle:"两种触边仅在桌面最外侧生效，避开四角和屏幕接缝。",control:edge))
+        methods.addRow(makeSettingRow(title:"停留时间",control:delay),divider:false)
+
+        let chordEdge = direction(prefs.chordEdge) { prefs.chordEdge = $0 }
+        let chord = recorder(#selector(recordHandoffChord))
+        methods.addRow(makeSettingRow(title:"按键触边",
+            subtitle:"按住指定按键，将指针移到边缘，松开切换。",control:chordEdge))
+        methods.addRow(makeSettingRow(title:"触边按键",control:chord),divider:false)
+
+        let directEnabled = ClosureToggle(on:prefs.directEnabled)
+        directEnabled.onToggle = { [weak controller] on in
+            prefs.directEnabled = on
+            controller?.configure()
+        }
+        let direct = recorder(#selector(recordHandoffDirect))
+        methods.addRow(makeSettingRow(title:"直接快捷键",
+            subtitle:"按下并松开即可切换，无需触边。",control:directEnabled))
+        methods.addRow(makeSettingRow(title:"切换快捷键",control:direct),divider:false)
+        addFullWidth(stack,methods)
+        let feedback = NSTextField(wrappingLabelWithString:"")
+        feedback.font = .systemFont(ofSize:11)
+        feedback.textColor = .secondaryLabelColor
+        addFullWidth(stack,feedback)
+
+        controller.onChange = { [weak controller, weak feedback, weak enabled, weak mouse,
+                                 weak mouseRoute, weak keyboardRoute, weak edge, weak delay,
+                                 weak chordEdge, weak chord, weak directEnabled, weak direct,
+                                 weak status, weak probe, weak screens, weak hub] in
+            guard let controller, let hub else { return }
+            let usesEdge = prefs.edge != .off || prefs.chordEdge != .off
+            let noMethod = prefs.enabled && !usesEdge && !prefs.directEnabled
+            let message = controller.conflictText ?? (noMethod ? "请选择至少一种键鼠切换方式。" : "")
+            feedback?.stringValue = message
+            feedback?.isHidden = message.isEmpty
+            status?.stringValue = controller.status
+            let chordLabel = prefs.chord.label, directLabel = prefs.direct.label
+            chord?.title = chordLabel + "…"
+            direct?.title = directLabel + "…"
+            chord?.setAccessibilityLabel("录制触边按键，当前为 " + chordLabel)
+            direct?.setAccessibilityLabel("录制切换快捷键，当前为 " + directLabel)
+            let editable = !controller.busy && !controller.recording
+            let controls: [NSControl?] = [enabled,mouse,mouseRoute,keyboardRoute,probe,
+                                          edge,chordEdge,chord,directEnabled,direct]
+            for control in controls { control?.isEnabled = editable }
+            delay?.isEnabled = editable && prefs.edge != .off
+            screens?.isEnabled = hub.preferences.hover != .off || (prefs.enabled && usesEdge)
+        }
+        controller.onChange?()
+    }
+
     private func buildHubTab() -> NSView {
         let stack = makePageStack()
         guard let hub else { return stack }
         let prefs = hub.preferences
+        pinnedMenu = hub.mustKeepMenu
 
         func button(_ title: String, _ action: Selector) -> NSButton {
             let item = NSButton(title: title, target: self, action: action)
@@ -872,11 +1212,26 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         hover.onSelect = { [weak self, weak hub] index in
             guard let mode = HubHover(rawValue: index) else { return }
             prefs.hover = mode
-            hub?.updateIcon()
+            hub?.configureTriggers()
             self?.switchTab(.hub)
         }
         triggers.addRow(makeSettingRow(title: "悬停展开",
-            subtitle: "可拖着文件靠近刘海。移开鼠标后自动收起。", control: hover))
+            subtitle: "拖动文件靠近顶部可直接展开。", control: hover))
+
+        let extent = ClosurePopUp(items:HubTriggerSize.allCases.map { $0.label }, selected:prefs.triggerSize.rawValue)
+        extent.isEnabled = prefs.hover != .off
+        extent.onSelect = { [weak hub] index in
+            guard let size = HubTriggerSize(rawValue:index) else { return }
+            prefs.triggerSize = size
+            hub?.configureTriggers()
+        }
+        triggers.addRow(makeSettingRow(title:"触发区域", subtitle:"调整顶部区域的宽度和深度，保留完整刘海。", control:extent))
+        let count = prefs.triggerScreens.count
+        let screens = button(count == 0 ? "全部显示器" : "已选 \(count) 块", #selector(chooseTriggerScreens(_:)))
+        screens.setAccessibilityLabel("选择悬停和键鼠触边的屏幕")
+        screens.isEnabled = prefs.hover != .off
+        screens.toolTip = count == 0 ? "包括之后连接的显示器" : prefs.triggerScreens.values.sorted().joined(separator:"、")
+        triggers.addRow(makeSettingRow(title:"触发屏幕", subtitle:"可多选。适用于悬停展开和键鼠触边，快捷键不受限制。", control:screens))
 
         let hot = ClosurePopUp(items: HubShortcut.allCases.map { $0.label }, selected: prefs.shortcut.rawValue)
         hot.onSelect = { [weak self, weak hub] index in
@@ -896,6 +1251,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         layout.addRow(makeSettingRow(title: "显示与排序",
             subtitle: "选择模块，调整顺序和暂存区宽度。", control: button("编辑布局", #selector(editLayout))))
         addFullWidth(stack, layout)
+
+        addHandoffSettings(to:stack,hub:hub,screens:screens)
 
         addSectionHeader(stack, "文件暂存区")
         let storage = CardView()
@@ -1046,8 +1403,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 
     private func addSectionHeader(_ stack: NSStackView, _ title: String, action: NSButton? = nil) {
         let l = NSTextField(labelWithString: title)
-        l.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
-        l.textColor = .labelColor
+        l.font = NSFont.systemFont(ofSize:12.5,weight:.medium)
+        l.textColor = .secondaryLabelColor
         if !stack.arrangedSubviews.isEmpty {
             stack.setCustomSpacing(16, after: stack.arrangedSubviews.last!)
         }
@@ -1119,6 +1476,9 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         }
 
         control.translatesAutoresizingMaskIntoConstraints = false
+        if control is NSSwitch || control is NSPopUpButton || control is ClosureField {
+            control.setAccessibilityLabel(title)
+        }
         control.setContentHuggingPriority(.required, for: .horizontal)
         control.setContentCompressionResistancePriority(.required, for: .horizontal)
 

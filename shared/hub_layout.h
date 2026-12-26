@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdint.h>
+#include "hub_icon_fit.h"
 
 // Shared logical geometry for AppKit and Win32. Stable IDs, not display
 // indexes, are saved. Each nibble is one module, first item in the low
@@ -10,8 +11,37 @@ enum {
     MI_HUB_CAPACITY, MI_HUB_LAST = MI_HUB_CAPACITY
 };
 #define MI_HUB_DEFAULT_ORDER 0x321u
-#define MI_HUB_UNIT 172
-#define MI_HUB_MARGIN 26
+// Compact toolbar design tokens, in logical points before per-display scale.
+// Keep Win32 and AppKit in sync. See docs/design/OrbitHub.md.
+#define MI_HUB_BAR_HEIGHT 68
+#define MI_HUB_BAR_RADIUS 14
+#define MI_HUB_KEY_HEIGHT 44
+#define MI_HUB_KEY_RADIUS 10
+#define MI_HUB_KEY_INSET 8
+#define MI_HUB_KEY_GAP 0
+#define MI_HUB_LAMP_INSET 6
+#define MI_HUB_LAMP_WIDTH 12
+#define MI_HUB_CLIP_SCALE 0.90
+#define MI_HUB_CLIP_TINT 0.22
+#define MI_HUB_LEAVE_MS 100
+// Dock controls always use one pitch, regardless of module or monitor.
+// A shelf page keeps three positions; an input group sizes to its ports.
+#define MI_HUB_PITCH 48
+#define MI_HUB_UNIT 160
+#if MI_HUB_UNIT != (3 * MI_HUB_PITCH + 2 * MI_HUB_KEY_INSET)
+#error "Keep three dock positions in a shelf segment"
+#endif
+// The final group supplies 8 of the 12 points on the right. Orbit's ink
+// spans 28 points in its 52-point cell. Screen anchoring is separate.
+#define MI_HUB_MARGIN 12
+#define MI_HUB_MARK_SIZE 32.5
+#define MI_HUB_LEADING 52
+#define MI_HUB_TRAILING 4
+#if MI_HUB_BAR_HEIGHT != MI_HUB_KEY_HEIGHT + 2 * MI_HUB_MARGIN || \
+    MI_HUB_LEADING != 28 + 2 * MI_HUB_MARGIN || MI_HUB_TRAILING + MI_HUB_KEY_INSET != MI_HUB_MARGIN
+#error "Keep equal margins around the Orbit mark and button groups"
+#endif
+#define MI_HUB_FIXED_WIDTH (MI_HUB_LEADING + MI_HUB_TRAILING)
 #define MI_HUB_MIN_UNITS 3
 #define MI_HUB_MAX_UNITS 6
 
@@ -23,8 +53,8 @@ _Static_assert(MI_HUB_LAST <= 8, "Migrate saved layout before adding a ninth mod
 
 typedef struct {
     uint32_t order;
-    int shelfUnits, count, units, visible;
-    double width, maxScroll;
+    int shelfUnits, count, units, visible, inputs;
+    double width, maxScroll, contentWidth, displayWidth;
 } MIHubLayout;
 
 static inline int mi_hub_id(uint32_t order, int index) {
@@ -78,41 +108,77 @@ static inline uint32_t mi_hub_move(uint32_t order, int id, int delta) {
     return order;
 }
 
-// The viewport grows by whole units up to 72% of the available logical
-// width. A very small desktop scales the minimum footprint as a whole.
-// Unused cells are add targets, and never count as saved modules.
-static inline MIHubLayout mi_hub_layout(uint32_t order, int shelfUnits, double available) {
-    MIHubLayout l;
-    l.order = mi_hub_clean(order);
-    l.shelfUnits = (shelfUnits >= 1 && shelfUnits <= 3) ? shelfUnits : 2;
-    l.count = mi_hub_count(l.order);
-    l.units = l.count + (mi_hub_index(l.order, MI_HUB_SHELF) >= 0 ? l.shelfUnits - 1 : 0);
-    l.visible = MI_HUB_MIN_UNITS;
-    while (l.visible < MI_HUB_MAX_UNITS && l.visible < l.units &&
-           2 * MI_HUB_MARGIN + (l.visible + 1) * MI_HUB_UNIT <= available * 0.72)
-        ++l.visible;
-    l.width = 2 * MI_HUB_MARGIN + l.visible * MI_HUB_UNIT;
-    l.maxScroll = l.units > l.visible ? (l.units - l.visible) * MI_HUB_UNIT : 0;
+static inline int mi_hub_input_slots(int count) {
+    return count<=0 ? 3 : (count>4 ? 4 : count);
+}
+static inline double mi_hub_width(MIHubLayout l, int index) {
+    int id=mi_hub_id(l.order,index);
+    if (id==MI_HUB_DISPLAY) return l.displayWidth;
+    return MI_HUB_UNIT * (id==MI_HUB_SHELF ? l.shelfUnits : 1);
+}
+// Calculate the prefix in physical layout points. Only the shelf has
+// internal scroll stops. Extra empty slots preserve the existing add controls.
+static inline double mi_hub_prefix(MIHubLayout l,int cells) {
+    int display=mi_hub_index(l.order,MI_HUB_DISPLAY);
+    int shelf=mi_hub_index(l.order,MI_HUB_SHELF);
+    if(display>=0 && shelf>=0 && shelf<display)display+=l.shelfUnits-1;
+    double delta=display>=0 && display<cells ? l.displayWidth-MI_HUB_UNIT : 0;
+    return cells*MI_HUB_UNIT+delta;
+}
+static inline double mi_hub_display_width(int inputs) {
+    return mi_hub_input_slots(inputs)*MI_HUB_PITCH + 2*MI_HUB_KEY_INSET;
+}
+static inline MIHubLayout mi_hub_layout_sized(uint32_t order,int shelfUnits,double available,int inputs,double displayWidth) {
+    MIHubLayout l={0};
+    l.order=mi_hub_clean(order);
+    l.shelfUnits=shelfUnits>=1 && shelfUnits<=3 ? shelfUnits : 2;
+    l.inputs=inputs;
+    l.displayWidth=displayWidth;
+    l.count=mi_hub_count(l.order);
+    l.units=l.count+(mi_hub_index(l.order,MI_HUB_SHELF)>=0 ? l.shelfUnits-1 : 0);
+    l.visible=MI_HUB_MIN_UNITS;
+    while(l.visible<MI_HUB_MAX_UNITS && l.visible<l.units &&
+          MI_HUB_FIXED_WIDTH+mi_hub_prefix(l,l.visible+1)<=available*.72)++l.visible;
+    double view=mi_hub_prefix(l,l.visible);
+    if(mi_hub_index(l.order,MI_HUB_SHELF)>=0 && view<l.shelfUnits*MI_HUB_UNIT)
+        view=l.shelfUnits*MI_HUB_UNIT;
+    l.width=MI_HUB_FIXED_WIDTH+view;
+    l.contentWidth=mi_hub_prefix(l,l.units);
+    l.maxScroll=l.contentWidth>view ? l.contentWidth-view : 0;
     return l;
+}
+static inline MIHubLayout mi_hub_layout_for_inputs(uint32_t order,int shelfUnits,double available,int inputs) {
+    return mi_hub_layout_sized(order,shelfUnits,available,inputs,mi_hub_display_width(inputs));
+}
+static inline MIHubLayout mi_hub_layout(uint32_t order,int shelfUnits,double available) {
+    return mi_hub_layout_for_inputs(order,shelfUnits,available,4);
 }
 static inline double mi_hub_clamp(MIHubLayout l, double scroll) {
     if (!(scroll > 0)) return 0;
     return scroll > l.maxScroll ? l.maxScroll : scroll;
 }
-static inline double mi_hub_width(MIHubLayout l, int index) {
-    return MI_HUB_UNIT * (mi_hub_id(l.order, index) == MI_HUB_SHELF ? l.shelfUnits : 1);
+static inline double mi_hub_x(MIHubLayout l,int index,double scroll) {
+    int shelf=mi_hub_index(l.order,MI_HUB_SHELF);
+    int before=shelf>=0 && shelf<index ? l.shelfUnits-1 : 0;
+    return MI_HUB_LEADING+mi_hub_prefix(l,index+before)-mi_hub_clamp(l,scroll);
 }
-static inline double mi_hub_x(MIHubLayout l, int index, double scroll) {
-    int shelf = mi_hub_index(l.order, MI_HUB_SHELF);
-    int before = shelf >= 0 && shelf < index ? l.shelfUnits - 1 : 0;
-    return MI_HUB_MARGIN + ((double)index + before) * MI_HUB_UNIT - mi_hub_clamp(l, scroll);
+static inline double mi_hub_snap(MIHubLayout l,double scroll) {
+    scroll=mi_hub_clamp(l,scroll);
+    double previous=0;
+    for(int i=1;i<=l.units;++i) {
+        double next=mi_hub_clamp(l,mi_hub_prefix(l,i));
+        if(scroll<=next)return scroll-previous<next-scroll ? previous : next;
+        previous=next;
+    }
+    return l.maxScroll;
 }
 static inline double mi_hub_reveal(MIHubLayout l, int index, double scroll) {
     scroll = mi_hub_clamp(l, scroll);
     if (index < 0 || index >= l.count) return scroll;
-    double left = mi_hub_x(l, index, 0) - MI_HUB_MARGIN;
+    double left = mi_hub_x(l, index, 0) - MI_HUB_LEADING;
     double right = left + mi_hub_width(l, index);
     if (left < scroll) return left;
-    if (right > scroll + l.visible * MI_HUB_UNIT) return right - l.visible * MI_HUB_UNIT;
+    double view=l.width-MI_HUB_FIXED_WIDTH;
+    if (right>scroll+view) return mi_hub_clamp(l,right-view);
     return scroll;
 }

@@ -482,6 +482,46 @@ void ImageClip_Close(void) {
 
 uint64_t ImageClip_Sequence(void) { return GetClipboardSequenceNumber(); }
 
+// The hub shows what the user can paste locally, including a received item.
+// itemFormat() is a separate export policy: it opens policy handles and
+// rejects our own writes. Never use that path for this metadata-only view.
+int ImageClip_CurrentKind(void) {
+    const uint64_t sequence=ImageClip_Sequence();
+    if(!sequence)return 0;
+    // Cache only format IDs, even when sync has never been enabled.
+    // Neither the clipboard nor any listener is opened here.
+    static const auto publicIds=[] {
+        std::array<UINT,sizeof names/sizeof names[0]> ids{};
+        ids[pngFormat]=RegisterClipboardFormatW(names[pngFormat]);
+        ids[mimeFormat]=RegisterClipboardFormatW(names[mimeFormat]);
+        for(size_t i=exclude;i<ids.size();i++)ids[i]=RegisterClipboardFormatW(names[i]);
+        return ids;
+    }();
+    // Presence alone opts out. Check these markers first without inspecting
+    // any payload, including the cloud policy attached to received items.
+    for(size_t i=exclude;i<descriptor;i++)
+        if(!publicIds[i] || IsClipboardFormatAvailable(publicIds[i]))return 0;
+    auto offered=[](size_t begin,size_t end) {
+        for(size_t i=begin;i<end;i++)
+            if(publicIds[i] && IsClipboardFormatAvailable(publicIds[i]))return true;
+        return false;
+    };
+    int kind=0;
+    if(IsClipboardFormatAvailable(CF_HDROP) || offered(descriptor,firstImage))
+        kind=MI_CLIP_FILES;
+    else if(IsClipboardFormatAvailable(CF_DIB) || IsClipboardFormatAvailable(CF_DIBV5) ||
+            IsClipboardFormatAvailable(CF_BITMAP) || IsClipboardFormatAvailable(CF_TIFF) ||
+            IsClipboardFormatAvailable(CF_ENHMETAFILE) || IsClipboardFormatAvailable(CF_METAFILEPICT) ||
+            offered(pngFormat,mimeFormat+1) || offered(firstImage,publicIds.size()))
+        kind=MI_CLIP_IMAGE;
+    else if(IsClipboardFormatAvailable(CF_UNICODETEXT) || IsClipboardFormatAvailable(CF_TEXT) ||
+            IsClipboardFormatAvailable(CF_OEMTEXT))
+        kind=MI_CLIP_TEXT;
+    // A concurrent copy may have changed the offer halfway through. Wait
+    // for the next visible refresh instead of blocking the UI for a retry.
+    return sequence==ImageClip_Sequence()?kind:0;
+}
+
 unsigned char *ImageClip_ReadAny(uint64_t expected,size_t limit,int enabled,int *kind,size_t *length) try {
     if(!length || !kind)return nullptr;
     *length=0;*kind=0;

@@ -22,7 +22,14 @@ static bool ImageClip_WeTypeReplacement(uint64_t,uint64_t){ return false; }
 namespace fake {
 static std::map<std::wstring,UINT> registered;
 static std::map<UINT,HGLOBAL> content;
-static bool listening,opened,raceRead,raceOpen,denyAtCommit;
+static bool listening,opened,raceRead,raceOpen,denyAtCommit,raceFormat;
+static DWORD sequence=10;
+static std::vector<UINT> formatChecks;
+static bool available(UINT f) {
+    if(raceFormat) {raceFormat=false;sequence++;}
+    if(!opened)formatChecks.push_back(f);
+    return content.count(f)!=0;
+}
 static int gets,empties,permissions,renders;
 static MIClipFileBegin beginFiles;
 static MIClipFileWrite writeFiles;
@@ -32,7 +39,6 @@ static uint64_t diskFree=8ull*1024*1024*1024;
 static BOOL space(const WCHAR *,ULARGE_INTEGER *available,ULARGE_INTEGER *,ULARGE_INTEGER *) {
     available->QuadPart=diskFree;return TRUE;
 }
-static DWORD sequence=10;
 static UINT firstPublished;
 static UINT failPublish;
 static std::wstring sandbox;
@@ -141,7 +147,7 @@ extern "C" int mi_clip_can_write(void) {
 #define SetClipboardData fake::set
 #define EnumClipboardFormats fake::next
 #define GetClipboardSequenceNumber() fake::sequence
-#define IsClipboardFormatAvailable(f) fake::content.count(f)
+#define IsClipboardFormatAvailable fake::available
 #define SHGetKnownFolderPath fake::local
 #define GetDiskFreeSpaceExW fake::space
 #define GetWindowThreadProcessId(hwnd,pid) ((hwnd)?(*(pid)=42):0)
@@ -149,6 +155,62 @@ extern "C" int mi_clip_can_write(void) {
 #define QueryFullProcessImageNameW fake::processName
 #include "../windows/imageclip.cpp"
 
+// Metadata probes must work before initialization, after shutdown and on
+// received items. Fake clipboard payloads are deliberately invalid here.
+static void expectKind(int expected) {
+    using namespace fake;
+    assert(!opened);
+    auto initial=content;
+    int reads=fake::gets,writes=empties,checks=permissions;
+    bool active=listening;
+    formatChecks.clear();
+    assert(ImageClip_CurrentKind()==expected);
+    assert(!opened && active==listening && reads==fake::gets && writes==empties &&
+           checks==permissions && initial==content);
+    for(auto f:formatChecks)for(int i=marker;i<exclude;i++) {
+        auto it=registered.find(names[i]);
+        assert(it==registered.end() || f!=it->second);
+    }
+}
+static void testCurrentKind() {
+    using namespace fake;
+    assert(!listening && registered.empty());
+    expectKind(0);
+    for(int i=marker;i<exclude;i++)assert(!registered.count(names[i]));
+    BYTE byte=0;
+    // A single opt-out suppresses even a multi-format offer. Its payload
+    // may be empty or delayed, so even the flags themselves must not be read.
+    for(int i:{exclude,ignoreViewer,privateHistory,privateCloud}) {
+        reset();
+        put(CF_UNICODETEXT,&byte,1);put(CF_DIB,&byte,1);put(CF_HDROP,&byte,1);
+        UINT flag=reg(names[i]);
+        put(flag,&byte,1);expectKind(0);
+        assert(formatChecks.size()==size_t(i-exclude+1) && formatChecks.back()==flag);
+    }
+    reset();
+    put(reg(L"Unrecognized"),&byte,1);
+    expectKind(0);
+    put(CF_UNICODETEXT,&byte,1);expectKind(MI_CLIP_TEXT);
+    put(reg(L"image/png"),&byte,1);expectKind(MI_CLIP_IMAGE);
+    put(CF_HDROP,&byte,1);expectKind(MI_CLIP_FILES);
+    raceFormat=true;expectKind(0);assert(!raceFormat);
+    expectKind(MI_CLIP_FILES);
+    DWORD current=sequence;sequence=0;expectKind(0);sequence=current;
+    for(UINT f:{UINT(CF_TEXT),UINT(CF_OEMTEXT)}) {
+        reset();put(f,&byte,1);expectKind(MI_CLIP_TEXT);
+    }
+    for(UINT f:{UINT(CF_BITMAP),UINT(CF_DIB),UINT(CF_DIBV5),UINT(CF_TIFF),
+                UINT(CF_ENHMETAFILE),UINT(CF_METAFILEPICT),reg(L"PNG"),reg(L"JFIF"),
+                reg(L"image/jpeg"),reg(L"image/gif"),reg(L"image/webp"),reg(L"image/tiff")}) {
+        reset();put(f,&byte,1);put(CF_TEXT,&byte,1);expectKind(MI_CLIP_IMAGE);
+    }
+    for(UINT f:{reg(L"FileGroupDescriptor"),reg(L"FileGroupDescriptorW"),reg(L"FileContents"),
+                reg(L"FileName"),reg(L"FileNameW"),reg(L"Shell IDList Array")}) {
+        reset();put(f,&byte,1);put(CF_DIB,&byte,1);expectKind(MI_CLIP_FILES);
+    }
+    reset();
+    assert(!listening && !opened && !checkReplacement && !beginFiles && !writeFiles && !endFiles);
+}
 static const BYTE pixels[]={
     8,31,200,255, 5,120,12,128, 17,230,91,0,
     9,16,78,255,  1,122,66,255, 23,233,9,255
@@ -249,6 +311,7 @@ static void testText() {
     assert(!ImageClip_WriteAny(sequence-1,MI_CLIP_TEXT,bytes.get(),size));
     denyAtCommit=true;assert(!ImageClip_WriteAny(sequence,MI_CLIP_TEXT,bytes.get(),size));denyAtCommit=false;
     assert(ImageClip_WriteAny(sequence,MI_CLIP_TEXT,bytes.get(),size));
+    expectKind(MI_CLIP_TEXT);
     assert(firstPublished==CF_UNICODETEXT && content.count(formats[marker]) && content.count(formats[cloud]));
     assert(!memcmp(GlobalLock(content.at(CF_UNICODETEXT)),normalized,sizeof normalized));
     GlobalUnlock(content.at(CF_UNICODETEXT));
@@ -457,6 +520,7 @@ static void testFiles() {
     failPublish=formats[cloud];assert(!publish() && content.empty());failPublish=0;
     noBatches();
     assert(publish());
+    expectKind(MI_CLIP_FILES);
     assert(firstPublished==CF_HDROP && content.count(formats[effect]) &&
            content.count(formats[marker]) && content.count(formats[cloud]));
     before=fake::gets;
@@ -495,6 +559,7 @@ static void testFiles() {
 }
 int main() {
     using namespace fake;
+    testCurrentKind();
     assert(ImageClip_Init(hwnd) && ImageClip_Init(hwnd) && listening);
     BITMAPINFOHEADER h={};
     h.biSize=sizeof h;h.biWidth=3;h.biHeight=-2;h.biPlanes=1;h.biBitCount=32;
@@ -517,6 +582,7 @@ int main() {
     assert(!empties && !opened);
     busy=9;
     assert(ImageClip_Write(sequence,png.get(),n));
+    expectKind(MI_CLIP_IMAGE);
     assert(!busy && firstPublished==reg(L"PNG") && checkReplacement);
     assert(empties==1 && !opened && content.count(reg(L"PNG")) && content.count(CF_DIB) &&
            content.count(CF_DIBV5) && content.count(formats[marker]) && content.count(formats[cloud]));
@@ -571,6 +637,7 @@ int main() {
     assert(!ImageClip_Write(sequence,png.get(),n) && empties==3);
     reset();testText();testFiles();
     reset();ImageClip_Close();assert(!listening && !opened && !checkReplacement && !beginFiles && !writeFiles && !endFiles);
-    puts("Synthetic PNG, DIB, text and files, privacy, commit races, cache cleanup and limits passed.");
+    put(CF_DIB,&zero,4);expectKind(MI_CLIP_IMAGE);reset();
+    puts("Clipboard format hints, synthetic PNG, DIB, text and files, privacy, commit races, cache cleanup and limits passed.");
     return 0;
 }

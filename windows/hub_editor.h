@@ -23,6 +23,7 @@ using HubModules::moduleNames;
 struct Draft {
     uint32_t order;
     int shelf;
+    int inputs=4;
     bool dark, accepted=false;
     int hover=None, pressed=None, focus=None;
     double desktop=1920;
@@ -106,21 +107,21 @@ struct Draft {
             Pen outline(color,1.4f);
             g.DrawPath(&outline,&path);
         };
-        auto l=mi_hub_layout(order,shelf,desktop);
+        auto l=mi_hub_layout_for_inputs(order,shelf,desktop,inputs);
         text(L"模块布局",title,RectF(21,7,155,42),ink,StringAlignmentNear);
         wchar_t summary[48];
-        swprintf(summary,48,L"%d 个模块 · %d 格",l.count,l.units);
+        swprintf(summary,48,L"%d 个模块",l.count);
         text(summary,hint,RectF(184,8,W-206,42),faint,StringAlignmentFar);
 
         // Show the whole order at once, including the cells outside the live viewport.
         Glass::flat(g,RectF(22,55,W-44,63),14,rgb(0x101115));
         int slots=std::max(int(MI_HUB_MIN_UNITS),l.units);
-        float unit=(W-62.f)/slots;
+        const float fit=(W-62.f)/float(std::max(l.contentWidth,l.width-MI_HUB_FIXED_WIDTH));
         int cells=l.count+slots-l.units;
         for(int i=0;i<cells;++i) {
             int id=mi_hub_id(l.order,i);
-            float x=31+float(mi_hub_x(l,i,0)-MI_HUB_MARGIN)/MI_HUB_UNIT*unit;
-            float span=float(mi_hub_width(l,i))/MI_HUB_UNIT*unit;
+            float x=31+float(mi_hub_x(l,i,0)-MI_HUB_LEADING)*fit;
+            float span=float(mi_hub_width(l,i))*fit;
             auto r=RectF(x+2,65,span-4,43);
             bool active=id && ((hover>EnableBase && hover%10==id) || (hover>SizeBase && hover<=SizeBase+3 && id==MI_HUB_SHELF));
             Glass::flat(g,r,8,rgb(active?0x243951:id?0x292b31:0x1b1c20),
@@ -128,11 +129,11 @@ struct Draft {
             if(id) {
                 HubModules::sectionIcon(g,id,r.X+r.Width/2-8,69,active?rgb(0xb0d9ff):rgb(0x8ebffa),
                                         rgb(active?0x243951:0x292b31));
-                text(moduleNames[id],slots>6?small:hint,RectF(r.X,86,r.Width,20),rgb(0xf1f3f7));
+                if(r.Width>=38)text(moduleNames[id],slots>6?small:hint,RectF(r.X,86,r.Width,20),rgb(0xf1f3f7));
             } else text(L"＋",body,r,rgb(0x999eac));
         }
         if(l.maxScroll>0)
-            swprintf(summary,48,L"当前屏幕可显示 %d 格，滚轮或横滑可浏览其余模块",l.visible);
+            swprintf(summary,48,L"滚轮或横滑可浏览其余模块");
         else swprintf(summary,48,L"更改顺序和宽度时，上方会实时预览");
         text(summary,hint,RectF(22,118,W-44,34),faint,StringAlignmentNear);
         Glass::flat(g,RectF(22,listY,W-44,rowHeight*MI_HUB_LAST),13,card,rgb(0x101014,12));
@@ -150,10 +151,10 @@ struct Draft {
                     RectF r(150.f+43*(j-1),y+12,43,28);
                     if(shelf==j)Glass::slider(g,r,dark);
                     else if(hover==SizeBase+j)Glass::flat(g,r,7,highlight);
-                    text(j==1?L"1 格":j==2?L"2 格":L"3 格",hint,r,shelf==j?ink:faint);
+                    text(j==1?L"小":j==2?L"中":L"大",hint,r,shelf==j?ink:faint);
                 }
             }else{
-                text(!enabled?L"未添加":L"1 格",hint,RectF(150,y,129,rowHeight),faint);
+                text(!enabled?L"未添加":id==MI_HUB_DISPLAY?L"随接口数量调整":id==MI_HUB_CLIPBOARD?L"3 个图标":L"",hint,RectF(150,y,129,rowHeight),faint);
             }
             if(enabled)for(int dir=0;dir<2;++dir){
                 int command=(dir?DownBase:UpBase)+id;
@@ -272,7 +273,7 @@ inline LRESULT CALLBACK procedure(HWND h,UINT message,WPARAM wp,LPARAM lp) {
     return DefWindowProcW(h,message,wp,lp);
 }
 
-inline bool show(HWND owner,uint32_t &order,int &shelfUnits) {
+inline bool show(HWND owner,uint32_t &order,int &shelfUnits,int inputs=4) {
     if(!IsWindow(owner))return false;
     WNDCLASSW wc{};
     wc.hInstance=GetModuleHandleW(nullptr);
@@ -292,6 +293,7 @@ inline bool show(HWND owner,uint32_t &order,int &shelfUnits) {
     UiTheme theme{};PopupGetTheme(&theme);
     Draft draft(order,shelfUnits,theme.dark!=FALSE);
     draft.desktop=(work.right-work.left)/desired;
+    draft.inputs=inputs;
     HWND h=CreateWindowExW(WS_EX_TOOLWINDOW,editorClass,L"模块布局",
                           WS_POPUP,(work.left+work.right-w)/2,(work.top+work.bottom-height)/2,
                           w,height,owner,nullptr,wc.hInstance,&draft);

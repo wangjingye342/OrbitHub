@@ -6,7 +6,29 @@ do {
     let ephemeral = UserDefaults(suiteName: suite)!
     defer { ephemeral.removePersistentDomain(forName: suite) }
     let prefs = HubPreferences(ephemeral)
-    precondition(prefs.page == .shelf && prefs.hover == .automatic && prefs.shortcut == .space && prefs.showMenu)
+    // Both navigation treatments must expose all four pages and map the
+    // arrow keys to the visual order without loading any actual settings.
+    for sidebar in [true,false] {
+        let tabs = SettingsTabs(selected:0,sidebar:sidebar)
+        tabs.frame = NSRect(x:0,y:0,width:sidebar ? 142 : 526,height:sidebar ? 168 : 42)
+        tabs.needsLayout = true
+        tabs.layoutSubtreeIfNeeded()
+        let buttons = tabs.subviews.compactMap { $0 as? NSButton }.sorted { $0.tag < $1.tag }
+        precondition(buttons.map(\.title) == SettingsSection.allCases.map(\.title))
+        let frames = buttons.map(\.frame)
+        precondition(frames.allSatisfy { tabs.bounds.contains($0) && $0.height >= 32 })
+        for (previous,next) in zip(frames,frames.dropFirst()) {
+            precondition(sidebar ? next.minY > previous.minY : next.minX > previous.minX)
+        }
+        var chosen = -1
+        tabs.onSelect = { chosen = $0 }
+        let arrow = NSEvent.keyEvent(with:.keyDown,location:.zero,modifierFlags:[],timestamp:1,
+            windowNumber:0,context:nil,characters:"",charactersIgnoringModifiers:"",
+            isARepeat:false,keyCode:sidebar ? 125 : 124)!
+        tabs.keyDown(with:arrow)
+        precondition(chosen == 1)
+    }
+    precondition(prefs.hover == .automatic && prefs.shortcut == .space && prefs.showMenu)
     precondition(prefs.modules == HubModules() && prefs.modules.visible == [.shelf,.display,.clipboard])
     let custom = HubModules(order:0x54321,shelfUnits:3)
     prefs.modules = custom
@@ -30,17 +52,16 @@ do {
     editView.cacheDisplay(in:editView.bounds,to:editorPNG)
     try editorPNG.representation(using:.png,properties:[:])!.write(to:URL(fileURLWithPath:"mac-hub-editor.png"))
     prefs.showMenu = false
-    precondition(!prefs.needsIcon(hotKeyAvailable: true, hasNotch: true))
-    precondition(prefs.needsIcon(hotKeyAvailable: false, hasNotch: true))
-    prefs.page = .clipboard
+    precondition(!prefs.needsIcon(hotKeyAvailable: true, hasTrigger: true))
+    precondition(prefs.needsIcon(hotKeyAvailable: false, hasTrigger: true))
     prefs.hover = .notch
     prefs.shortcut = .off
     let saved = HubPreferences(UserDefaults(suiteName: suite)!)
-    precondition(!saved.showMenu && saved.hover == .notch && saved.page == .clipboard && saved.shortcut == .off)
-    precondition(saved.needsIcon(hotKeyAvailable: false, hasNotch: false))
-    precondition(!saved.needsIcon(hotKeyAvailable: false, hasNotch: true))
+    precondition(!saved.showMenu && saved.hover == .notch && saved.shortcut == .off)
+    precondition(saved.needsIcon(hotKeyAvailable: false, hasTrigger: false))
+    precondition(!saved.needsIcon(hotKeyAvailable: false, hasTrigger: true))
     prefs.hover = .off
-    precondition(prefs.needsIcon(hotKeyAvailable: false, hasNotch: true))
+    precondition(prefs.needsIcon(hotKeyAvailable: false, hasTrigger: true))
     precondition(HubShelf.cleanKey(" 1234567890abcdef1234567890ABCDEF ") == "1234567890abcdef1234567890abcdef")
     precondition(HubShelf.cleanKey("invalid") == nil)
     precondition(HubShelf.cleanKey(String(repeating: "0", count: 32) + "\0") == nil)
@@ -52,35 +73,412 @@ do {
     precondition(!builtIn.hit(NSPoint(x: 756,y: 942), mode: .automatic))
     precondition(!builtIn.hit(NSPoint(x: 756,y: 958), mode: .off))
     let external = HubAnchor(frame: NSRect(x: -2560,y: -110,width: 2560,height: 1080), camera: nil)
+    // No live HID requests, event hooks or hot-key registration in previews.
+    do {
+        let options = HandoffOptions(ephemeral)
+        precondition(!options.enabled && options.edge == .off && options.mouse == .vertical)
+        precondition(options.chordEdge == .off && options.delay == 180 && options.directEnabled)
+        precondition(options.chord == .defaultChord && options.direct == .defaultDirect)
+        precondition(options.direct.label == "⌃⌥ K" && options.chord.label == "⌃ Control")
+        precondition(HandoffEdge.allCases == [.off,.left,.right,.top,.bottom])
+        precondition(HandoffOptions.delays == [100,180,300,500])
+        let local = HandoffChannels(mouse:1,keyboard:2)
+        precondition(options.channels == local && local.peer == HandoffChannels(mouse:2,keyboard:1))
+        precondition(ephemeral.object(forKey:"Handoff.Channels") == nil)
+        // Preserve both explicit and implicit same-slot settings on upgrade.
+        ephemeral.set(true,forKey:"Handoff.Enabled")
+        precondition(options.channels == HandoffChannels(mouse:2,keyboard:2))
+        ephemeral.set(1,forKey:"Handoff.Local")
+        precondition(options.channels == HandoffChannels(mouse:1,keyboard:1))
+        options.edge = .right
+        precondition(options.channels == HandoffChannels(mouse:1,keyboard:1))
+        options.channels = local
+        precondition(ephemeral.integer(forKey:"Handoff.Local") == 1 && options.channels == local)
+        for key in ["Handoff.Enabled","Handoff.Local","Handoff.Edge","Handoff.Channels"] {
+            ephemeral.removeObject(forKey:key)
+        }
+        options.enabled = true
+        options.edge = .left
+        options.mouse = .master3
+        let reloaded = HandoffOptions(UserDefaults(suiteName:suite)!)
+        precondition(reloaded.enabled && reloaded.channels == local)
+        for m:Int32 in [1,2] {
+            for k:Int32 in [1,2] {
+                let pair = HandoffChannels(mouse:m,keyboard:k)
+                options.channels = pair
+                precondition(reloaded.channels == pair && reloaded.channels.peer.peer == pair)
+            }
+        }
+        options.channels = local
+        options.channels = HandoffChannels(mouse:3,keyboard:1)
+        options.channels = HandoffChannels(mouse:2,keyboard:0)
+        precondition(reloaded.channels == local)
+        precondition(reloaded.edge == .left && reloaded.mouse == .master3)
+        precondition(reloaded.directEnabled && reloaded.chordEdge == .off)
+        for delay in HandoffOptions.delays {
+            options.delay = delay
+            precondition(reloaded.delay == delay)
+        }
+        options.delay = 0
+        precondition(reloaded.delay == 500)
+        let normalKey = HandoffBinding(key:0)
+        let commandKey = HandoffBinding(key:0,modifiers:.command)
+        let side = HandoffBinding(button:3,modifiers:.shift)
+        precondition(normalKey.validChord && !normalKey.validDirect)
+        precondition(commandKey.validDirect && commandKey.label == "⌘ A")
+        precondition(HandoffBinding(key:122).validDirect && HandoffBinding(key:122).label == "F1")
+        precondition(HandoffBinding(key:123).validDirect)
+        precondition(!HandoffBinding(key:0,modifiers:.shift).validDirect)
+        precondition(HandoffBinding.defaultChord.validChord && !HandoffBinding.defaultChord.validDirect)
+        precondition(!HandoffBinding().validChord && !HandoffBinding(key:999).validChord)
+        precondition(!HandoffBinding(key:0,button:4).validChord)
+        for button in [-1,0,1,32] { precondition(!HandoffBinding(button:button).validChord) }
+        for button in [2,3,4,5,31] {
+            let binding = HandoffBinding(button:button)
+            precondition(binding.validChord && binding.validDirect && binding.buttonMask == 1 << button)
+        }
+        options.chordEdge = .bottom
+        options.direct = side
+        options.chord = normalKey
+        options.direct = normalKey
+        precondition(reloaded.chord == normalKey && reloaded.direct == side)
+        precondition(reloaded.edge == .left && reloaded.chordEdge == .bottom)
+        func plan(_ allowed:Bool = true) -> HandoffPlan {
+            HandoffPlan(reloaded,toolbar:.space,canCheckKey:allowed)
+        }
+        precondition(plan().warnings.isEmpty && plan().delay == 0.5 && plan().direct == side)
+        precondition(plan(false).chordEdge == .off && !plan(false).warnings.isEmpty)
+        precondition(plan(false).edge == .left && plan(false).direct == side)
+        options.chord = side
+        precondition(plan(false).chordEdge == .bottom && plan().direct == nil && !plan().warnings.isEmpty)
+        options.chordEdge = .off
+        precondition(plan().direct == side && plan().warnings.isEmpty)
+        options.direct = HandoffBinding(key:49,modifiers:[.control,.option])
+        precondition(plan().direct == nil && !plan().warnings.isEmpty)
+        options.direct = .defaultDirect
+        options.chordEdge = .top
+        options.chord = .defaultChord
+        options.directEnabled = false
+        precondition(plan().direct == nil && plan().edge == .left && plan().chordEdge == .top)
+        options.enabled = false
+        precondition(plan().direct == nil && plan().edge == .off && plan().chordEdge == .off)
+        options.enabled = true
+        precondition(plan().edge == .left && plan().chordEdge == .top && !reloaded.directEnabled)
+        options.directEnabled = true
+        precondition(plan(false).direct == HandoffBinding.defaultDirect && plan(false).warnings.isEmpty)
+        precondition(reloaded.channels == local && reloaded.mouse == .master3)
+        precondition(prefs.hover == .automatic && prefs.shortcut == .space && prefs.triggerScreens.isEmpty)
+        let screens = [HubTriggerScreen(id:1,key:"L",name:"Same",anchor:external),
+                       HubTriggerScreen(id:2,key:"R",name:"Same",anchor:builtIn)]
+        var gate = HandoffGate()
+        func sample(_ x:CGFloat, _ t:TimeInterval, _ y:CGFloat = 500, edge:HandoffEdge = .left,
+                    selected:[String:String] = [:], excluded:CGDirectDisplayID? = nil,
+                    busy:Bool = false, dwell:TimeInterval = HandoffGate.dwell) -> Bool {
+            gate.sample(NSPoint(x:x,y:y),at:t,edge:edge,screens:screens,selected:selected,
+                        excluded:excluded,dwell:dwell,busy:busy)
+        }
+        precondition(!sample(-2560,0) && !sample(-2560,0.5)) // parked at launch
+        precondition(!sample(-2400,1) && !sample(-2560,1.1) && !sample(-2560,1.27))
+        precondition(sample(-2560,1.29) && !sample(-2560,1.51)) // single transition
+        precondition(!sample(-2556,1.6) && !sample(-2560,1.8) && !sample(-2560,2.2))
+        precondition(!sample(-2400,3) && !sample(-2560,3.1,busy:true) && !sample(-2560,3.4))
+        precondition(!sample(-2400,4) && !sample(-2560,4.1,-109) && !sample(-2560,4.4,-109))
+        precondition(!sample(-2400,5) && !sample(-2560,5.1,excluded:1) && !sample(-2560,5.4))
+        precondition(!sample(-2400,6) && !sample(-2560,6.1,selected:["R":"Same"]) && !sample(-2560,6.4))
+        precondition(!sample(100,7) && !sample(0,7.1,selected:["R":"Same"]) && !sample(0,7.5))
+        precondition(!sample(-100,8,edge:.right) && !sample(-1,8.1,edge:.right) && !sample(-1,8.4,edge:.right))
+        precondition(!sample(1200,9,edge:.right) && !sample(1511.5,9.1,edge:.right))
+        precondition(sample(1511.5,9.3,edge:.right))
+        precondition(!sample(1200,10,edge:.off) && !sample(1511,11,edge:.off))
+        precondition(!sample(-2400,12) && !sample(-2560,12.1) && !sample(-2560,13.5))
+        // AppKit positive Y points up. Reject an exposed ledge on a lower
+        // display even when the higher screen is outside the selection.
+        precondition(!sample(-100,14,500,edge:.top))
+        precondition(!sample(-100,14.1,970,edge:.top,selected:["L":"Same"]))
+        precondition(!sample(-100,14.5,970,edge:.top,selected:["L":"Same"]))
+        precondition(!sample(100,15,500,edge:.bottom) && !sample(100,15.1,0,edge:.bottom))
+        precondition(!sample(100,15.5,0,edge:.bottom))
+        precondition(!sample(100,16,500,edge:.top) && !sample(100,16.1,982,edge:.top))
+        precondition(!sample(100,16.59,982,edge:.top,dwell:0.5))
+        precondition(sample(100,16.61,982,edge:.top,dwell:0.5))
+        precondition(!sample(-100,17,500,edge:.bottom) && !sample(-100,17.1,-110,edge:.bottom))
+        precondition(!sample(-100,17.14,-110,edge:.bottom,dwell:HandoffGate.heldDwell))
+        precondition(sample(-100,17.15,-110,edge:.bottom,dwell:HandoffGate.heldDwell))
+        precondition(!sample(-10,18,500,edge:.bottom) && !sample(-10,18.1,-110,edge:.bottom))
+        precondition(!sample(-10,18.5,-110,edge:.bottom))
+        // Arriving unmodified disarms a held gesture. Pressing Control
+        // later while the pointer is parked must never switch hosts.
+        precondition(!sample(200,19,500,edge:.top))
+        precondition(!sample(200,19.1,982,edge:.top,busy:true,dwell:HandoffGate.heldDwell))
+        precondition(!sample(200,19.2,982,edge:.top,dwell:HandoffGate.heldDwell))
+        precondition(!sample(200,19.3,982,edge:.top,dwell:HandoffGate.heldDwell))
+        precondition(!sample(200,19.4,900,edge:.top))
+        precondition(!sample(200,19.5,982,edge:.top,dwell:HandoffGate.heldDwell))
+        precondition(sample(200,19.6,982,edge:.top,dwell:HandoffGate.heldDwell))
+        let matching = HubAnchor(frame:NSRect(x:-1000,y:0,width:1000,height:982),camera:nil)
+        let tied = [screens[1], HubTriggerScreen(id:3,key:"T",name:"T",anchor:matching)]
+        for x:CGFloat in [-500,500] {
+            let point = NSPoint(x:x,y:981)
+            precondition(HandoffGate.eligibleFrame(point,edge:.top,screens:tied,
+                                                   selected:[:],excluded:nil) != nil)
+        }
+        let click = HandoffRelease(binding:side,began:1,click:.zero)
+        let hold = HandoffRelease(binding:normalKey,began:1,edgeFrame:matching.frame)
+        func release(_ action:HandoffRelease, _ t:TimeInterval = 1.1, _ buttons:Int = 0,
+                     _ modifiers:NSEvent.ModifierFlags = [], _ key:Bool = false,
+                     _ atEdge:Bool = true, movement:CGFloat = 0) -> HandoffRelease.State {
+            action.state(at:t,point:NSPoint(x:movement,y:0),buttons:buttons,
+                         modifiers:modifiers,mainKeyDown:key,atEdge:atEdge)
+        }
+        precondition(release(click,1.1,8,.shift) == .waiting && release(click,1.2,0,.shift) == .waiting)
+        precondition(release(click) == .ready && release(click,2.5) == .cancelled)
+        precondition(release(click,1.1,1) == .cancelled && release(click,1.1,0,.option) == .cancelled)
+        precondition(release(click,movement:20) == .cancelled)
+        precondition(release(hold,1.1,0,[],true) == .waiting && release(hold) == .ready)
+        precondition(release(hold,1.1,0,[],false,false) == .cancelled)
+        precondition(hold.state(at:1.2,point:.zero,buttons:0,modifiers:[],mainKeyDown:false,
+                                atEdge:true,newKeyPress:true) == .cancelled)
+        func notice(_ code:Int32, _ send:Bool, _ m:Int32, _ k:Int32) -> String {
+            let result = MIHandoffResult(code:code,mouse_host:m,keyboard_host:k)
+            return HubHandoff.message(result,local:local,sending:send,mouse:.master3)
+        }
+        precondition(notice(0,false,1,2) == "鼠标 1 · 键盘 2 已就绪")
+        precondition(notice(0,true,1,2) == "已发送 · 鼠标 2 · 键盘 1")
+        precondition(notice(4,false,2,1) == "实测 鼠标 2 · 键盘 1")
+        precondition(notice(4,true,0,1) == "实测 鼠标 未知 · 键盘 1")
+        precondition(notice(7,true,1,2) == "请手动切回鼠标 1、键盘 2")
+        precondition(notice(1,false,0,2).contains("MX Master 3"))
+        precondition(options.channels == local) // Diagnostics do not rewrite the user's routing.
+        options.enabled = false
+    }
+    do {
+        precondition(prefs.triggerScreens.isEmpty && prefs.triggerSize == .standard)
+        ephemeral.set(99, forKey:"Hub.TriggerSize")
+        precondition(prefs.triggerSize == .standard)
+        let widths: [CGFloat] = [132,240,360,520], depths: [CGFloat] = [3,7,12,18]
+        for size in HubTriggerSize.allCases {
+            prefs.triggerSize = size
+            precondition(saved.triggerSize == size)
+            let x = external.center + widths[size.rawValue]/2
+            let y = external.frame.maxY - depths[size.rawValue]
+            precondition(external.hit(NSPoint(x:x-1,y:y),mode:.automatic,size:size))
+            precondition(external.hit(NSPoint(x:x-1,y:970),mode:.automatic,size:size))
+            precondition(!external.hit(NSPoint(x:x,y:970),mode:.automatic,size:size))
+            precondition(!external.hit(NSPoint(x:x-1,y:y-1),mode:.automatic,size:size))
+            precondition(!external.hit(NSPoint(x:x-1,y:y),mode:.notch,size:size))
+            precondition(builtIn.hit(NSPoint(x:666,y:951),mode:.notch,size:size))
+            precondition(!builtIn.hit(NSPoint(x:756,y:983),mode:.notch,size:size))
+        }
+        let first = HubTriggerScreen(id:5,key:"A",name:"Same",anchor:builtIn)
+        let second = HubTriggerScreen(id:6,key:"B",name:"Same",anchor:external)
+        let replugged = HubTriggerScreen(id:42,key:"B",name:"Renamed",anchor:external)
+        let inserted = HubTriggerScreen(id:6,key:"C",name:"Same",anchor:external)
+        precondition(first.matches([:],mode:.notch) && !second.matches([:],mode:.notch))
+        prefs.toggleTrigger(key:"B",title:second.name)
+        precondition(replugged.matches(saved.triggerScreens,mode:.automatic))
+        precondition(!inserted.matches(saved.triggerScreens,mode:.automatic))
+        precondition(!first.matches(saved.triggerScreens,mode:.automatic))
+        precondition(!saved.needsIcon(hotKeyAvailable:true,hasTrigger:false))
+        prefs.toggleTrigger(key:"A",title:first.name)
+        precondition(saved.triggerScreens.count == 2 && first.matches(saved.triggerScreens,mode:.notch))
+        prefs.toggleTrigger(key:"B",title:second.name)
+        precondition(saved.triggerScreens == ["A":"Same"])
+        prefs.toggleTrigger(key:"A",title:first.name)
+        precondition(saved.triggerScreens == ["A":"Same"])
+        prefs.triggerScreens = [:]
+        precondition(saved.triggerScreens.isEmpty && inserted.matches(saved.triggerScreens,mode:.automatic))
+        prefs.triggerScreens = ["B":"External"]
+        prefs.triggerScreens = [:]
+        precondition(saved.triggerScreens.isEmpty)
+    }
     precondition(external.window.midX == -1280 && external.window.maxY == 970)
-    precondition(external.window.width == 800 && external.canvas.width == 740)
+    precondition(external.window.width == 816 && external.canvas.width == 756)
     let retina = HubAnchor(frame: external.frame, camera: nil, backingScale: 2)
-    precondition(retina.window.width == 740 && builtIn.window.width == 740)
+    precondition(retina.window.width == 756 && builtIn.window.width == 756)
     let tallCamera = HubAnchor(frame: builtIn.frame, camera:NSRect(x:662,y:944,width:188,height:38))
-    precondition(tallCamera.topPadding == 0 && tallCamera.window.height == 144)
+    precondition(tallCamera.moduleInset == 38 && tallCamera.window.height == 116)
+    precondition(tallCamera.moduleInset >= tallCamera.camera!.height)
+    precondition(retina.canvas.height == 78 && external.canvas.height == 78)
     let wideCutout = HubAnchor(frame: builtIn.frame, camera: NSRect(x: 537,y: 948,width: 438,height: 34))
-    precondition(wideCutout.topPadding == 34 && wideCutout.window.height == 178)
+    precondition(wideCutout.moduleInset == 34 && wideCutout.window.height == 112)
     let small = HubAnchor(frame: NSRect(x: 0,y: 0,width: 640,height: 480),camera: nil)
-    precondition(small.window.width == 568 && small.window.minX == 36 && small.layout.maxScroll == 172)
+    precondition(small.window.width == 596 && small.window.minX == 22 && small.layout.maxScroll == 160)
     let tiny = HubAnchor(frame: NSRect(x:0,y:0,width:500,height:450),camera:nil)
-    precondition(tiny.window.width == 500 && tiny.canvas.width == 568)
-    precondition(builtIn.window.height == 144 && builtIn.panelFrame(1).height == 332)
+    precondition(tiny.window.width == 500 && tiny.canvas.width == 596)
+    precondition(builtIn.window.height == 110 && builtIn.canvas.height == 110)
+    // Shrink the body below the menu bar, never lower its top edge.
+    for anchor in [builtIn,external,retina,tallCamera,wideCutout,small,tiny] {
+        precondition(anchor.window.maxY == anchor.frame.maxY)
+        precondition(anchor.canvas.width == CGFloat(anchor.layout.width) + 2*HubRail.shoulder)
+        precondition(anchor.moduleInset + HubSurface.height == anchor.canvas.height)
+    }
+    // Timing follows elapsed time rather than a count of 60 Hz frames.
+    // The input hit test must stay closed while the rail is still moving.
+    precondition(HubMotion.duration(from:0,to:1) == HubMotion.openDuration)
+    precondition(HubMotion.duration(from:1,to:0) == HubMotion.closeDuration)
+    precondition(HubMotion.duration(from:1,to:1) == 0)
+    precondition(HubMotion.fraction(elapsed:0,duration:0) == 1)
+    precondition(HubMotion.hoverDelay == 0.065 && HubMotion.leaveDelay == 0.100)
+    precondition(HubMotion.openDuration == 0.210 && HubMotion.closeDuration == 0.140)
+    precondition(HubMotion.resizeDuration == 0.165)
+    for start in [64.0,112.0,160.0,208.0] {
+        for end in [64.0,112.0,160.0,208.0] {
+            var previous = start
+            for step in 0...40 {
+                let width = HubMotion.boardWidth(from:start,to:end,at:CGFloat(step)/40)
+                precondition(width.truncatingRemainder(dividingBy:2) == 0)
+                precondition(start < end ? width >= previous && width <= end : width <= previous && width >= end)
+                previous = width
+            }
+            precondition(previous == end)
+        }
+    }
+    precondition(HubFrameClock.interval(for:0) == HubFrameClock.interval(for:60))
+    for rate in [60, 75, 90, 120, 144, 165] {
+        let period = HubFrameClock.interval(for:rate)
+        precondition(abs(period*Double(rate)-1) < 0.000001)
+        for ending in [CGFloat(0),CGFloat(1)] {
+            let start = 1-ending
+            let duration = HubMotion.duration(from:start,to:ending)
+            var last: CGFloat = start
+            let count = Int(ceil(duration/period))
+            for frame in 0...count {
+                let t = HubMotion.fraction(elapsed:Double(frame)*period,duration:duration)
+                let position = start+(ending-start)*HubMotion.travel(t,opening:ending == 1)
+                precondition((0...1).contains(position))
+                precondition(ending == 1 ? last <= position : last >= position)
+                last = position
+            }
+            precondition(last == ending)
+        }
+    }
+    // The collapsing wings decelerate into the notch.
+    let nearEnd = 1-HubMotion.travel(0.98,opening:false)
+    precondition(nearEnd > 0 && nearEnd < 0.001)
+    let partial = HubMotion.travel(0.42)
+    let reverse = HubMotion.duration(from:partial,to:0)
+    precondition(reverse > 0 && reverse < HubMotion.closeDuration)
+    precondition(abs(reverse/HubMotion.closeDuration-Double(partial)) < 0.000001)
+    precondition(HubMotion.travel(0) == 0 && HubMotion.travel(1) == 1)
     precondition(HubMotion.spread(0.28) > HubMotion.depth(0.28))
     precondition(HubMotion.spread(1) == 1 && HubMotion.depth(1) == 1)
+    precondition(HubMotion.lift(0) == 0 && HubMotion.lift(0.36) == 1 && HubMotion.lift(1) == 0)
     for step in 0...100 {
         let t = CGFloat(step)/100
-        let frame = builtIn.panelFrame(t)
-        precondition(frame.maxY == builtIn.frame.maxY && frame.midX == builtIn.window.midX)
         precondition(HubMotion.spread(t) >= 0 && HubMotion.spread(t) <= 1)
         precondition(HubMotion.depth(t) >= -0.001 && HubMotion.depth(t) < 1.02)
+        precondition((0...1).contains(HubMotion.lift(t)))
     }
     let wideView = HubSurface(anchor: external)
+    let narrowAnchor = external.configured(HubModules(order:0x2,shelfUnits:1),inputCount:1)
+    let triggerEdge = NSPoint(x:external.center + 255, y:external.frame.maxY - 1)
+    precondition(!narrowAnchor.window.contains(triggerEdge))
+    let narrowView = HubSurface(anchor:narrowAnchor)
+    precondition(narrowView.containsTrigger(triggerEdge,mode:.automatic,size:.extraLarge))
+    precondition(!narrowView.containsTrigger(triggerEdge,mode:.automatic,size:.standard))
     precondition(abs(wideView.bounds.width - builtIn.window.width) < 0.01 && wideView.frame.size == external.window.size)
     precondition(external.hit(NSPoint(x: -1280,y: 969), mode: .automatic))
     precondition(external.hit(NSPoint(x: -1280,y: 970), mode: .automatic))
     precondition(!external.hit(NSPoint(x: -1280,y: 969), mode: .notch))
     precondition(!external.hit(NSPoint(x: -110,y: 969), mode: .automatic))
 
+    // A single icon takes the same 48 points in either module. Only the
+    // number of sockets changes the width, never the count of monitors.
+    precondition(HubRail.leading == 52 && HubRail.trailing == 4 && HubRail.keyRadius == 10)
+    precondition(HubRail.unit == 160 && HubRail.pitch == 48)
+    precondition(HubRail.margin == 12 && HubRail.markSize == 32.5 && HubRail.leading/2 - 14 == HubRail.margin)
+    precondition(HubRail.height == 68 && HubRail.moduleTop == 6 && HubRail.moduleHeight == 56)
+    precondition(HubRail.trackTop == 61 && HubRail.trackTop > HubRail.margin+HubRail.keyHeight)
+    precondition(builtIn.layout.width == 744 && HubRail.shoulder == 6)
+    precondition(HubRail.clipScale == 0.90 && HubRail.clipTint == 0.22)
+    for count in 0...8 {
+        let sized = builtIn.configured(HubModules(),inputCount:count)
+        let columns = count == 0 ? 3 : min(count,4)
+        let width = 16 + 48*columns
+        precondition(sized.window.width == CGFloat(548+width))
+        precondition(sized.window.midX == builtIn.window.midX && sized.window.maxY == builtIn.window.maxY)
+        precondition(mi_hub_width(sized.layout,1) == Double(width))
+        precondition(mi_hub_width(sized.layout,2) == 160)
+        precondition(mi_hub_x(sized.layout,2,0) == Double(372+width))
+        let lastSlot = NSRect(x:HubRail.shoulder+CGFloat(mi_hub_x(sized.layout,2,0)),y:HubRail.moduleTop,width:160,height:HubRail.moduleHeight)
+        let lastBoard = HubRail.board(lastSlot)
+        precondition(lastBoard.minY == HubRail.margin && HubRail.height-lastBoard.maxY == HubRail.margin)
+        precondition(sized.canvas.maxX-HubRail.shoulder-lastBoard.maxX == HubRail.margin)
+        let unit = NSRect(x:0,y:0,width:CGFloat(width),height:HubRail.height)
+        precondition(HubRail.board(unit) == NSRect(x:8,y:12,width:CGFloat(48*columns),height:44))
+        let keys = (0..<columns).map { HubRail.key(unit,index:$0,count:columns) }
+        precondition(keys.allSatisfy { $0.height == 44 && $0.midY == 34 && $0.width == 48 })
+        for key in keys {
+            let glyph = HubRail.glyphCenter(key)
+            precondition(glyph.x == key.midX && glyph.y == key.midY)
+            let offset = HubRail.badgeOffset
+            precondition(offset == CGPoint(x:9,y:-8.15))
+            let badge = NSRect(x:glyph.x+offset.x-5.6,y:glyph.y+offset.y-5.6,width:11.2,height:11.2)
+            precondition(key.contains(badge) && key.maxY-HubRail.lampInset == 50)
+        }
+        precondition(keys.first!.minX == 8 && keys.last!.maxX == unit.maxX-8)
+        for (a,b) in zip(keys,keys.dropFirst()) { precondition(abs(b.minX-a.maxX) < 0.01) }
+    }
+    precondition(HubRail.lampInset == 6 && HubRail.lampWidth == 12)
+    precondition(HubRail.pageSize(4) == 4 && HubRail.pageSize(5) == 3)
+    var labels = sample
+    precondition(HubPort.resolve(labels).map(\.number) == [nil,1,2,nil])
+    labels.inputs = [
+        InputSource(code: 17,title:"HDMI 2"),InputSource(code:18,title:"HDMI 1"),
+        InputSource(code: 3,title:"DP"),InputSource(code:4,title:"DisplayPort 2"),
+        InputSource(code: 16,title:"Mac · USB-C 2"),InputSource(code:15,title:"Type C")
+    ]
+    let mixed = HubPort.resolve(labels)
+    precondition(mixed.map(\.family) == [.hdmi,.hdmi,.dp,.dp,.usbC,.usbC])
+    precondition(mixed.map(\.number) == [2,1,1,2,2,1])
+    labels.inputs = [InputSource(code:15,title:"我的电脑"),InputSource(code:16,title:"另一台电脑")]
+    precondition(HubPort.resolve(labels).map(\.number) == [1,2])
+    precondition(HubPort.resolve(labels,monitorKey:"LHC907D").map(\.family) == [.usbC,.dp])
+    labels.inputs = [InputSource(code:17,title:"HDMI 2.1"),InputSource(code:18,title:"HDMI")]
+    precondition(HubPort.resolve(labels).map(\.number) == [1,2])
+    labels.inputs = [InputSource(code:17,title:"HDMI 2")]
+    precondition(HubPort.resolve(labels).first?.number == nil)
+    labels.inputs = [InputSource(code:15,title:"MacBook",short:"DP 2"),
+                     InputSource(code:16,title:"DP"),InputSource(code:17,title:"HDMI 1")]
+    precondition(HubPort.resolve(labels).map(\.number) == [2,1,nil])
+
+    // A heavily padded document and an asymmetric square must be centred
+    // independently of the native canvas or the backing scale. An incorrect
+    // vertical flip loses the off-centre body of the test image entirely.
+    do {
+        let tests: [(NSSize, NSRect, CGFloat, CGFloat)] = [
+            (NSSize(width:32,height:32),NSRect(x:1,y:3,width:14,height:14),26,26),
+            (NSSize(width:32,height:64),NSRect(x:8,y:6,width:16,height:32),13.5,27)
+        ]
+        for (size,ink,w,h) in tests {
+            let icon = HubFileIcons.normalized(NSImage(size:size,flipped:true) { _ in
+                NSColor.white.setFill()
+                ink.fill()
+                return true
+            })
+            precondition(icon.size == NSSize(width:32,height:32))
+            for scale in [1,2] {
+                let n = 32*scale
+                let pixels = NSBitmapImageRep(bitmapDataPlanes:nil,pixelsWide:n,pixelsHigh:n,bitsPerSample:8,
+                    samplesPerPixel:4,hasAlpha:true,isPlanar:false,colorSpaceName:.deviceRGB,
+                    bytesPerRow:0,bitsPerPixel:0)!
+                pixels.size = icon.size
+                NSGraphicsContext.saveGraphicsState()
+                NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep:pixels)!
+                icon.draw(in:NSRect(origin:.zero,size:icon.size),from:.zero,operation:.copy,fraction:1)
+                NSGraphicsContext.restoreGraphicsState()
+                var body = NSRect.null
+                for y in 0..<n {
+                    for x in 0..<n where pixels.colorAt(x:x,y:y)!.alphaComponent > 0.5 {
+                        body = body.union(NSRect(x:CGFloat(x),y:CGFloat(y),width:1,height:1))
+                    }
+                }
+                let s = CGFloat(scale)
+                precondition(!body.isNull && abs(body.midX/s-16) <= 1 && abs(body.midY/s-16) <= 1)
+                precondition(abs(body.width/s-w) <= 1 && abs(body.height/s-h) <= 1)
+            }
+        }
+    }
     let hubView = HubSurface(anchor: builtIn)
     var data = HubSnapshot()
     data.online = true
@@ -90,6 +488,7 @@ do {
     data.model = sample
     data.model.currentCode = 15
     data.clipStatus = "等待复制内容"
+    data.currentClip = .image
     data.enabled = 5
     data.canEnable = true
     data.files = ["设计稿.pdf","参考照片.jpg","草稿.txt","示例文件.zip","短片.mov","长文件名测试 — 副本.docx","照片.png","notes.txt","下页.png"]
@@ -101,48 +500,328 @@ do {
                          backing: .buffered, defer: false)
     screen.isReleasedWhenClosed = false
     screen.contentView = hubView
+    let clock = HubFrameClock()
+    precondition(!clock.isRunning)
+    clock.start(on:hubView) {}
+    clock.start(on:hubView) {}
+    precondition(clock.isRunning)
+    clock.stop()
+    clock.stop()
+    precondition(!clock.isRunning)
     screen.appearance = NSAppearance(named: .darkAqua)
+    var keyColors = [NSColor]()
+    var keyShades: [CGFloat] { keyColors.map { $0.greenComponent } }
+    var lamps = [NSColor]()
+    let keyY = builtIn.moduleInset + HubRail.center
+    let keyTop = builtIn.moduleInset + HubRail.margin
+    let orbitX = HubRail.shoulder + HubRail.leading/2
+    let displayStart = Int(HubRail.shoulder + HubRail.leading + 2*HubRail.unit + HubRail.inset)
+    let clipStart = displayStart + 4*48 + 16
+    let displayCenters = (0..<4).map { displayStart + 24 + 48*$0 }
+    let clipCenters = (0..<3).map { clipStart + 24 + 48*$0 }
+    let keyCenters = displayCenters + clipCenters
+    let samples = keyCenters + [displayCenters[3]-4,displayCenters[3]+4,displayCenters[0]+4]
     func renderHub(_ state: String) throws {
         hubView.layoutSubtreeIfNeeded()
         let capture = hubView.bitmapImageRepForCachingDisplay(in: hubView.bounds)!
         hubView.cacheDisplay(in: hubView.bounds, to: capture)
+        // Sample both modules away from their icons. Even a pressed or
+        // active key must not acquire a lighter/darker individual tile.
+        keyColors = keyCenters.map { x in
+            let pixel = (x-18) * capture.pixelsWide / Int(builtIn.canvas.width)
+            let color = capture.colorAt(x:pixel,y:capture.pixelsHigh/2)!
+            return color.usingColorSpace(.sRGB)!
+        }
+        // Sample the LED core, accounting for both bitmap orientations.
+        lamps = samples.map { x in
+            let pixel = x * capture.pixelsWide / Int(builtIn.canvas.width)
+            let y = Int(keyTop + HubRail.keyHeight - HubRail.lampInset) * capture.pixelsHigh / Int(builtIn.canvas.height)
+            let colors = [y,capture.pixelsHigh-1-y].map { row in
+                capture.colorAt(x:pixel,y:row)!.usingColorSpace(.sRGB)!
+            }
+            return colors.max { $0.greenComponent < $1.greenComponent }!
+        }
         try capture.representation(using: .png, properties: [:])!.write(
             to: URL(fileURLWithPath: "mac-hub-" + state + ".png"))
     }
+    func mouseButton(_ view: HubSurface, _ type: NSEvent.EventType, _ x: CGFloat, _ y: CGFloat,
+                     _ modifiers: NSEvent.ModifierFlags = []) {
+        let location = view.convert(NSPoint(x:x,y:y),to:nil)
+        let event = NSEvent.mouseEvent(with:type,location:location,modifierFlags:modifiers,timestamp:1,
+            windowNumber:view.window!.windowNumber,context:nil,eventNumber:1,clickCount:1,pressure:1)!
+        if type == .leftMouseDown { view.mouseDown(with:event) } else { view.mouseUp(with:event) }
+    }
+    func click(_ view: HubSurface, _ x: CGFloat, _ y: CGFloat, modifiers: NSEvent.ModifierFlags = []) {
+        let size = view.bounds.size
+        mouseButton(view,.leftMouseDown,x,y,modifiers)
+        mouseButton(view,.leftMouseUp,x,y,modifiers)
+        precondition(view.bounds.size == size)
+    }
+    func key(_ view: HubSurface, _ code: UInt16) {
+        let event = NSEvent.keyEvent(with:.keyDown,location:.zero,modifierFlags:[],timestamp:1,
+            windowNumber:view.window!.windowNumber,context:nil,characters:"",charactersIgnoringModifiers:"",
+            isARepeat:false,keyCode:code)!
+        view.keyDown(with:event)
+    }
+    func hover(_ view: HubSurface, _ x: CGFloat, _ y: CGFloat) {
+        let location = view.convert(NSPoint(x:x,y:y),to:nil)
+        let event = NSEvent.mouseEvent(with:.mouseMoved,location:location,modifierFlags:[],timestamp:1,
+            windowNumber:view.window!.windowNumber,context:nil,eventNumber:1,clickCount:0,pressure:0)!
+        view.mouseMoved(with:event)
+    }
+    var picked = [HubAction]()
+    hubView.onAction = { picked.append($0) }
     try renderHub("overview")
-    precondition(hubView.page == nil && hubView.bounds.height == 144)
-    precondition(hubView.action(at: NSPoint(x: 370,y: 23)) == nil)
-    precondition(hubView.action(at: NSPoint(x: 696,y: 24)) == .settings)
-    precondition(hubView.action(at: NSPoint(x: 451,y: 94)) == .page(.display))
-    precondition(hubView.action(at: NSPoint(x: 620,y: 94)) == .page(.clipboard))
-    precondition(hubView.action(at: NSPoint(x: 76,y: 51)) == .page(.shelf))
-    precondition(hubView.action(at: NSPoint(x: 349,y: 52)) == .add)
-    precondition(hubView.action(at: NSPoint(x: 51,y: 109)) == .export(data.files[0]))
-    hubView.progress = 0.41
-    try renderHub("expanding")
-    hubView.progress = 1
-    for tool in HubPage.allCases {
-        hubView.select(tool, animated: false)
-        try renderHub(tool.rawValue)
-        precondition(hubView.bounds.height == 332 && hubView.page == tool)
-        precondition(hubView.action(at: NSPoint(x: 692,y: 156)) == .collapse)
-        switch tool {
-        case .shelf:
-            precondition(hubView.action(at: NSPoint(x: 52,y: 220)) == .export(data.files[0]))
-            precondition(hubView.action(at: NSPoint(x: 610,y: 155)) == .browse(8))
-        case .display:
-            precondition(hubView.action(at: NSPoint(x: 50,y: 210)) == .source(16))
-        case .clipboard:
-            precondition(hubView.action(at: NSPoint(x: 168,y: 224)) == .toggle(.image))
-            precondition(hubView.action(at: NSPoint(x: 431,y: 224)) == .toggle(.text))
-            precondition(hubView.action(at: NSPoint(x: 664,y: 224)) == .toggle(.files))
+    precondition(hubView.showsClipboard && !hubView.snapshot.clipWarning && hubView.hoverHint == nil)
+    let initialShades = keyShades
+    precondition(initialShades.max()! - initialShades.min()! < 0.02)
+    precondition(hubView.bounds.height == builtIn.canvas.height)
+    precondition(hubView.action(at:NSPoint(x:378,y:23)) == nil)
+    precondition(hubView.action(at:NSPoint(x:orbitX,y:keyY)) == .settings)
+    precondition(hubView.action(at:NSPoint(x:9,y:keyY)) == nil)
+    precondition(hubView.action(at:NSPoint(x:10,y:keyY)) == .settings)
+    precondition(hubView.action(at:NSPoint(x:53,y:keyY)) == .settings)
+    precondition(hubView.action(at:NSPoint(x:54,y:keyY)) == nil)
+    precondition(hubView.action(at:NSPoint(x:737,y:keyY)) == .toggle(.files))
+    precondition(hubView.action(at:NSPoint(x:738,y:keyY)) == nil)
+    precondition(hubView.contextActions(at:NSPoint(x:746,y:keyY)).isEmpty)
+    precondition(hubView.action(at:NSPoint(x:702,y:24)) == nil)
+    precondition(hubView.action(at:NSPoint(x:338,y:keyY)) == .add)
+    precondition(hubView.action(at:NSPoint(x:83,y:keyY)) == .export(data.files[0]))
+    precondition(hubView.action(at:NSPoint(x:385,y:keyY)) == nil)
+    precondition(hubView.action(at:NSPoint(x:449,y:keyY)) == .source(17))
+    precondition(hubView.action(at:NSPoint(x:686,y:96)) == nil)
+    precondition(hubView.snapshot.onlinePeerCode == 16)
+    precondition(lamps[0].greenComponent > lamps[0].blueComponent)
+    precondition(lamps[3].blueComponent > lamps[3].greenComponent)
+    // Both the waiting peer and the active source use the full 12pt lamp.
+    precondition(lamps[9].greenComponent > 0.66 && lamps[8].blueComponent > 0.66)
+    precondition(lamps[1].greenComponent < 0.4 && lamps[2].greenComponent < 0.4)
+    precondition(lamps[4].blueComponent > 0.7 && lamps[5].greenComponent < 0.4 && lamps[6].redComponent > 0.7)
+    hubView.snapshot.model.peerCode = 15
+    try renderHub("peer-current")
+    // USB-C must be a continuous amber light, including its centre.
+    for i in [7,3,8] {
+        let c = lamps[i]
+        precondition(c.redComponent > 0.85 && c.redComponent > c.greenComponent && c.greenComponent > c.blueComponent)
+    }
+    precondition(lamps[0].greenComponent < 0.4)
+    hubView.snapshot.online = false
+    try renderHub("peer-offline")
+    precondition(hubView.snapshot.onlinePeerCode == nil && lamps[8].blueComponent > lamps[8].greenComponent)
+    hubView.snapshot = data
+    hubView.snapshot.model.shared = false
+    try renderHub("peer-different-screen")
+    precondition(hubView.snapshot.onlinePeerCode == nil && lamps[0].greenComponent < 0.4)
+    hubView.snapshot = data
+    hubView.snapshot.model.peerCode = 99
+    precondition(hubView.snapshot.onlinePeerCode == nil)
+    hubView.snapshot = data
+    hover(hubView,430,keyY)
+    try renderHub("peer-hint")
+    precondition(hubView.hoverHint?.contains("对端在线") == true)
+    hover(hubView,22,0)
+    click(hubView,orbitX,keyY)
+    precondition(picked.last == .settings)
+    for (i,input) in sample.inputs.enumerated() {
+        let x = CGFloat(displayCenters[i])
+        click(hubView,x,keyY)
+        precondition(picked.last == .source(input.code))
+    }
+    let actions = hubView.contextActions(at:NSPoint(x:431,y:keyY)).map { $0.action }
+    precondition(actions.contains(.mirror) && !actions.contains(.monitor(1)))
+    for (i,kind) in ClipboardKind.allCases.enumerated() {
+        let x = CGFloat(clipCenters[i])
+        precondition(hubView.action(at:NSPoint(x:x-23,y:keyY)) == .toggle(kind))
+        precondition(hubView.action(at:NSPoint(x:x+23,y:keyY)) == .toggle(kind))
+        for y in [keyTop,keyTop+8,keyY,keyY+16,keyTop+HubRail.keyHeight-1] {
+            let previous = picked.count
+            click(hubView,x,y)
+            precondition(picked.count == previous+1 && picked.last == .toggle(kind))
         }
     }
-    hubView.select(nil, animated: false)
+    let routed = picked.count
+    mouseButton(hubView,.leftMouseDown,608,keyY)
+    try renderHub("clip-pressed")
+    precondition(zip(keyShades,initialShades).allSatisfy { abs($0.0-$0.1) < 0.02 } && picked.count == routed)
+    mouseButton(hubView,.leftMouseUp,660,keyY) // release on a different key cancels
+    hover(hubView,608,keyY)
+    try renderHub("clip-key-hint")
+    precondition(hubView.hoverHint == "关闭图片同步 · 截图和单张静态图片" && picked.count == routed)
+    hover(hubView,615,41)
+    try renderHub("clip-title")
+    precondition(hubView.hoverHint == "图片 · 等待复制内容")
+    hubView.snapshot.currentClip = .text // the text switch is still off
+    try renderHub("clip-text")
+    precondition(hubView.hoverHint == "文本 · 等待复制内容")
+    hubView.snapshot.currentClip = .files
+    try renderHub("clip-files")
+    precondition(hubView.hoverHint == "文件 · 等待复制内容")
+    hubView.snapshot.currentClip = nil
+    try renderHub("clip-unlabelled")
+    precondition(hubView.hoverHint == data.clipStatus && picked.count == routed)
+    precondition(zip(keyShades,initialShades).allSatisfy { abs($0.0-$0.1) < 0.02 })
+    hover(hubView,22,0)
+    hubView.snapshot.currentClip = .image
+    hubView.snapshot.enabled = 0
+    try renderHub("clip-off")
+    precondition(hubView.hoverHint == nil && lamps[4...6].allSatisfy { $0.greenComponent < 0.4 })
+    precondition(zip(keyShades,initialShades).allSatisfy { abs($0.0-$0.1) < 0.02 })
+    hubView.snapshot.enabled = 7
+    try renderHub("clip-on")
+    precondition(hubView.hoverHint == nil && lamps[4...6].allSatisfy { $0.greenComponent > 0.5 })
+    precondition(zip(keyShades,initialShades).allSatisfy { abs($0.0-$0.1) < 0.02 })
+    hubView.snapshot.enabled = data.enabled
+    precondition(hubView.action(at:NSPoint(x:660,y:89)) == nil)
+    hover(hubView,92,keyY)
+    try renderHub("filename")
+    precondition(hubView.toolTip == data.files[0].name)
+    hover(hubView,430,keyY)
+    try renderHub("source-hint")
+    precondition(hubView.toolTip == nil && hubView.hoverHint?.contains("DisplayPort") == true)
+    hover(hubView,22,0)
+    hubView.progress = 0.41
+    try renderHub("expanding")
+    precondition(hubView.action(at:NSPoint(x:430,y:keyY)) == nil)
+    hubView.progress = HubMotion.travel(0.68)
+    try renderHub("opening-late")
+    precondition(hubView.action(at:NSPoint(x:430,y:keyY)) == nil)
+    hubView.progress *= 1-HubMotion.travel(0.38,opening:false)
+    try renderHub("reversing")
+    precondition(hubView.action(at:NSPoint(x:430,y:keyY)) == nil)
+    hubView.progress = 1
+    try renderHub("inline")
+    click(hubView,92,keyY)
+    click(hubView,143,keyY,modifiers:.command)
+    try renderHub("selected")
+    let pair = [data.files[0],data.files[1]]
+    precondition(hubView.action(at:NSPoint(x:338,y:78)) == .clear(pair))
+    precondition(hubView.contextActions(at:NSPoint(x:92,y:keyY)).contains { $0.action == .clear(pair) })
+    click(hubView,338,78)
+    precondition(picked.last == .clear(pair))
+    click(hubView,302,keyY)
+    try renderHub("next-page")
+    precondition(hubView.action(at:NSPoint(x:92,y:keyY)) == .export(data.files[4]))
+    precondition(hubView.action(at:NSPoint(x:278,y:keyY)) == .browse(0))
+    click(hubView,278,keyY)
+    try renderHub("first-page")
+    precondition(hubView.action(at:NSPoint(x:92,y:keyY)) == .export(data.files[0]))
+
+    // Attaching a second display keeps all four 48pt targets in place.
+    var extended = data
+    extended.model.monitors = ["工作室","客厅"]
+    hubView.snapshot = extended
+    try renderHub("multiple-screens")
+    for (index,input) in extended.model.inputs.enumerated() {
+        for dx in [0,23,47] {
+            let point = NSPoint(x:CGFloat(displayStart+48*index+dx),y:keyY)
+            precondition(hubView.action(at:point) == .source(input.code))
+        }
+    }
+    // The entire module, including the margins, exposes the same secondary menu.
+    for x in [displayStart-7] + displayCenters + [clipStart-9] {
+        for y in [39,66,93] {
+            let point = NSPoint(x:CGFloat(x),y:CGFloat(y))
+            let commands = hubView.contextActions(at:point).map { $0.action }
+            precondition(Array(commands.prefix(2)) == [.monitor(0),.monitor(1)])
+        }
+    }
+    precondition(hubView.monitorActions[0].title == "工作室")
+    hubView.snapshot.model.monitors = ["工作室","工作室"]
+    precondition(hubView.monitorActions[0].title != hubView.monitorActions[1].title)
+
+    // More than four ports must first reveal the active source. A refresh
+    // for the same screen must not undo a subsequent manual page turn.
+    extended.model.inputs += [
+        InputSource(code:19,title:"HDMI 3"), InputSource(code:20,title:"HDMI 4"),
+        InputSource(code:21,title:"USB-C 2"), InputSource(code:22,title:"DP 2")]
+    extended.model.currentCode = 21
+    hubView.snapshot = extended
+    try renderHub("ports")
+    let extendedActions = hubView.contextActions(at:NSPoint(x:421,y:keyY)).map { $0.action }
+    precondition(extendedActions.contains(.monitor(1)) && extendedActions.contains(.mirror))
+    precondition(hubView.snapshot.onlinePeerCode == nil) // ambiguous display, no peer indicator
+    extended.model.sharedMonitorIndex = 1
+    hubView.snapshot = extended
+    precondition(hubView.snapshot.onlinePeerCode == nil)
+    precondition(hubView.monitorActions[1].title.contains("共享") && !hubView.monitorActions[0].title.contains("共享"))
+    extended.model.sharedMonitorIndex = 0
+    hubView.snapshot = extended
+    precondition(hubView.snapshot.onlinePeerCode == 16)
+    try renderHub("ports-shared")
+    precondition(hubView.action(at:NSPoint(x:421,y:keyY)) == .source(21))
+    precondition(hubView.action(at:NSPoint(x:433,y:keyY)) == .source(21))
+    precondition(hubView.action(at:NSPoint(x:453,y:keyY)) == .source(22))
+    precondition(hubView.action(at:NSPoint(x:481,y:keyY)) == .source(22))
+    precondition(hubView.action(at:NSPoint(x:517,y:keyY)) == nil)
+    precondition(hubView.action(at:NSPoint(x:550,y:keyY)) == .inputs(0))
+    click(hubView,550,keyY)
+    hubView.snapshot = extended
+    try renderHub("ports-first")
+    precondition(hubView.action(at:NSPoint(x:517,y:keyY)) == .source(18))
+    precondition(hubView.action(at:NSPoint(x:550,y:keyY)) == .inputs(3))
+    click(hubView,550,keyY)
+    try renderHub("ports-middle")
+    precondition(hubView.action(at:NSPoint(x:430,y:keyY)) == .source(15))
+    precondition(hubView.action(at:NSPoint(x:550,y:keyY)) == .inputs(6))
+    extended.model.inputs = Array(extended.model.inputs.prefix(5))
+    extended.model.currentCode = 19
+    hubView.snapshot = extended
+    try renderHub("ports-five")
+    precondition(hubView.action(at:NSPoint(x:458,y:keyY)) == .source(19))
+    precondition(hubView.action(at:NSPoint(x:554,y:keyY)) == .inputs(0))
+    for count in [3,2,1,0] {
+        mouseButton(hubView,.leftMouseDown,410,keyY)
+        let prior = picked.count
+        extended.model.inputs = Array(extended.model.inputs.prefix(count))
+        extended.model.currentCode = extended.model.inputs.last?.code
+        hubView.snapshot = extended
+        precondition(hubView.action(at:NSPoint(x:410,y:keyY)) == nil)
+        let suffix = ["empty","one","two","three"][count]
+        try renderHub("ports-" + suffix)
+        mouseButton(hubView,.leftMouseUp,410,keyY)
+        precondition(picked.count == prior)
+        let columns = count == 0 ? 3 : count
+        let totalWidth = Int(builtIn.canvas.width) + 48*(columns-4)
+        precondition(hubView.bounds.width == CGFloat(totalWidth) && hubView.frame.width == hubView.bounds.width)
+        for (i,port) in extended.model.inputs.enumerated() {
+            for dx in [0,23,47] {
+                let p = NSPoint(x:CGFloat(displayStart+i*48+dx),y:keyY)
+                precondition(hubView.action(at:p) == .source(port.code))
+            }
+        }
+        let tail = CGFloat(displayStart + 48*columns)
+        precondition(hubView.action(at:NSPoint(x:tail,y:keyY)) == nil)
+        precondition(hubView.action(at:NSPoint(x:tail+16,y:keyY)) == .toggle(.image))
+        precondition(hubView.action(at:NSPoint(x:CGFloat(totalWidth-40),y:keyY)) == .toggle(.files))
+    }
+    precondition(hubView.action(at:NSPoint(x:421,y:keyY)) == nil)
+    precondition(hubView.contextActions(at:NSPoint(x:421,y:keyY)).contains { $0.action == .monitor(1) })
+    precondition(hubView.action(at:NSPoint(x:451,y:keyY)) == nil)
+    hubView.snapshot = data
     hubView.snapshot.files = []
-    try renderHub("empty")
-    precondition(hubView.bounds.height == 144 && hubView.page == nil)
-    precondition(hubView.action(at: NSPoint(x: 93,y: 99)) == .add)
+    hubView.snapshot.canEnable = false
+    hubView.snapshot.clipStatus = "等待对端上线"
+    try renderHub("offline")
+    precondition(hubView.snapshot.clipWarning && hubView.snapshot.currentClip == .image)
+    hover(hubView,660,keyY)
+    try renderHub("clip-disabled")
+    precondition(hubView.hoverHint == "文本同步 · 等待对端上线 · 打开设置")
+    precondition(hubView.action(at:NSPoint(x:99,y:keyY)) == .add)
+    precondition(hubView.action(at:NSPoint(x:286,y:41)) == nil)
+    precondition(hubView.action(at:NSPoint(x:608,y:keyY)) == .toggle(.image))
+    precondition(hubView.action(at:NSPoint(x:660,y:keyY)) == .connection)
+    click(hubView,660,keyY)
+    precondition(picked.last == .connection)
+    hubView.snapshot.canEnable = true
+    hubView.snapshot.clipStatus = "同步端口不可用"
+    hover(hubView,660,38)
+    try renderHub("clip-error")
+    precondition(hubView.snapshot.clipWarning && hubView.hoverHint == "图片 · 同步端口不可用")
+    click(hubView,660,38)
+    precondition(picked.last == .connection)
+    precondition(hubView.action(at:NSPoint(x:660,y:38)) == .connection)
+    precondition(hubView.bounds.height == builtIn.canvas.height)
     screen.close()
 
     func inspect(_ anchor:HubAnchor, _ body:(HubSurface, (String) throws -> Void) throws -> Void) rethrows {
@@ -160,61 +839,162 @@ do {
                 to:URL(fileURLWithPath:"mac-hub-" + suffix + ".png"))
         }
     }
+    try inspect(small) { view, render in
+        precondition(!view.showsClipboard)
+        view.scrollShelf(delta:-30,timestamp:1)
+        precondition(view.shelfStart == nil) // overflow belongs to the module strip
+        view.scroll(horizontal:-160,vertical:0,precise:true)
+        view.settleScroll(animated:false)
+        try render("small-clipboard")
+        precondition(view.showsClipboard)
+        precondition(view.action(at:NSPoint(x:541,y:HubRail.center)) == .toggle(.files))
+    }
+    // One-port and four-port displays have different wheel stops. At rest
+    // a clipped shelf exposes only complete file cells and reachable arrows.
+    let varying = small.configured(HubModules(order:0x54312,shelfUnits:3))
+    try inspect(varying) { view, render in
+        view.snapshot.model.inputs = Array(data.model.inputs.prefix(1))
+        try render("one-port-clipped")
+        precondition(view.bounds.width == 548 && !view.showsClipboard)
+        precondition(view.action(at:NSPoint(x:90,y:HubRail.center)) == .source(16))
+        precondition(view.action(at:NSPoint(x:162,y:HubRail.center)) == .export(data.files[0]))
+        precondition(view.action(at:NSPoint(x:402,y:HubRail.center)) == .add)
+        precondition(view.action(at:NSPoint(x:501,y:HubRail.center)) == nil)
+        view.scroll(horizontal:0,vertical:-1,precise:false)
+        precondition(view.offset == 64)
+        try render("one-port-scrolled")
+        precondition(view.action(at:NSPoint(x:90,y:HubRail.center)) == .export(data.files[0]))
+        precondition(view.action(at:NSPoint(x:490,y:HubRail.center)) == .add)
+        view.scroll(horizontal:1,vertical:0,precise:false)
+        precondition(view.offset == 0)
+        view.snapshot = data
+        precondition(view.bounds.width == 596)
+        view.scroll(horizontal:0,vertical:-1,precise:false)
+        precondition(view.offset == 208)
+    }
+    try inspect(builtIn.configured(HubModules(order:0x2,shelfUnits:1))) { view, render in
+        view.snapshot.model.inputs = Array(data.model.inputs.prefix(1))
+        try render("one-port-placeholders")
+        precondition(view.bounds.width == 452)
+        precondition(view.action(at:NSPoint(x:90,y:keyY)) == .source(16))
+        precondition(view.action(at:NSPoint(x:186,y:keyY)) == .editLayout)
+        precondition(view.action(at:NSPoint(x:391,y:keyY)) == .editLayout)
+    }
+    try inspect(retina) { view, render in
+        try render("external")
+        precondition(view.action(at:NSPoint(x:618,y:11)) == nil)
+        precondition(view.action(at:NSPoint(x:618,y:12)) == .toggle(.image))
+        precondition(view.action(at:NSPoint(x:618,y:55)) == .toggle(.image))
+        precondition(view.action(at:NSPoint(x:618,y:56)) == nil)
+        precondition(view.action(at:NSPoint(x:orbitX,y:HubRail.center)) == .settings)
+        precondition(view.action(at:NSPoint(x:724,y:HubRail.center)) == .toggle(.files))
+        precondition(view.action(at:NSPoint(x:430,y:HubRail.center)) == .source(16))
+        precondition(view.action(at:NSPoint(x:711,y:HubRail.center)) == .toggle(.files))
+        var events = [HubAction]()
+        view.onAction = { events.append($0) }
+        click(view,430,HubRail.center)
+        click(view,orbitX,HubRail.center)
+        precondition(events == [.source(16),.settings])
+        key(view,123) // Left reaches the fixed Orbit settings button.
+        key(view,36)
+        precondition(events == [.source(16),.settings,.settings])
+        hover(view,608,HubRail.center)
+        try render("external-hint")
+        precondition(view.floatingHint == "关闭图片同步 · 截图和单张静态图片")
+        view.scrollShelf(delta:-20,timestamp:1)
+        precondition(view.shelfStart == 4)
+        view.scrollShelf(delta:-20,timestamp:1.1)
+        precondition(view.shelfStart == 4)
+        view.scrollShelf(delta:20,timestamp:1.5)
+        precondition(view.shelfStart == 0)
+        view.snapshot.files = Array(data.files.prefix(5))
+        try render("five-files")
+        for index in 0..<5 {
+            let center = Int(HubRail.shoulder + HubRail.leading) + 40 + index*48
+            for delta in [-21,0,20] {
+                precondition(view.action(at:NSPoint(x:CGFloat(center+delta),y:HubRail.center)) == .export(data.files[index]))
+            }
+            precondition(view.action(at:NSPoint(x:CGFloat(center+22),y:HubRail.center)) == nil)
+        }
+        precondition(view.action(at:NSPoint(x:338,y:HubRail.center)) == .add)
+        precondition(HubFile(id:"0",name:"x",path:"/tmp/x",size:0).sizeLabel == "0 B")
+        precondition(HubFile(id:"0",name:"x",path:"/tmp/x",size:2048).sizeLabel == "2 KB")
+    }
     let narrow = builtIn.configured(HubModules(order:0x321,shelfUnits:1))
-    precondition(narrow.window.width == 568 && narrow.topPadding == 0)
+    precondition(narrow.window.width == 596 && narrow.moduleInset == 32)
     try inspect(narrow) { view, render in
         try render("compact")
-        precondition(view.allowsDrop && view.action(at:NSPoint(x:107,y:89)) == .export(data.files[0]))
-        precondition(view.action(at:NSPoint(x:214,y:89)) == .page(.display))
-        view.select(.clipboard,animated:false)
-        try render("compact-clipboard")
-        precondition(view.action(at:NSPoint(x:512,y:206)) == .toggle(.files))
-        view.select(.shelf,animated:false)
-        try render("compact-shelf")
-        precondition(view.action(at:NSPoint(x:438,y:156)) == .browse(6))
-        precondition(view.action(at:NSPoint(x:474,y:156)) == .add)
+        precondition(view.allowsDrop && view.action(at:NSPoint(x:95,y:keyY)) == .export(data.files[0]))
+        precondition(view.action(at:NSPoint(x:257,y:keyY)) == .source(16))
+        precondition(view.action(at:NSPoint(x:541,y:keyY)) == .toggle(.files))
+        click(view,150,keyY)
+        try render("compact-next")
+        precondition(view.action(at:NSPoint(x:95,y:keyY)) == .export(data.files[1]))
+        precondition(view.action(at:NSPoint(x:186,y:keyY)) == .add)
+        var events = [HubAction]()
+        view.onAction = { events.append($0) }
+        // Right arrow visits the shelf, display and clipboard in order.
+        for _ in 0..<3 { key(view,124) }
+        key(view,125) // Down moves focus to the first live toggle.
+        precondition(events.isEmpty)
+        key(view,36) // Return activates the focused control.
+        precondition(events == [.toggle(.image)])
     }
     try inspect(builtIn.configured(HubModules(order:0,shelfUnits:2))) { view, render in
         try render("add")
-        precondition(!view.allowsDrop)
-        precondition(view.action(at:NSPoint(x:100,y:70)) == .editLayout)
-        precondition(view.action(at:NSPoint(x:290,y:70)) == .editLayout)
-        precondition(view.action(at:NSPoint(x:481,y:70)) == .editLayout)
-        precondition(view.action(at:NSPoint(x:528,y:17)) == .settings)
+        precondition(!view.showsClipboard && !view.allowsDrop)
+        precondition(view.action(at:NSPoint(x:106,y:keyY)) == .editLayout)
+        precondition(view.action(at:NSPoint(x:296,y:keyY)) == .editLayout)
+        precondition(view.action(at:NSPoint(x:487,y:keyY)) == .editLayout)
+        precondition(view.action(at:NSPoint(x:orbitX,y:keyY)) == .settings)
+        precondition(view.action(at:NSPoint(x:9,y:keyY)) == nil)
     }
     try inspect(builtIn.configured(HubModules(order:0x54,shelfUnits:3))) { view, render in
         try render("custom")
-        precondition(!view.allowsDrop && view.action(at:NSPoint(x:80,y:76)) == .connection)
-        precondition(view.action(at:NSPoint(x:255,y:76)) == .page(.shelf))
-        view.select(.shelf,animated:false)
-        precondition(view.allowsDrop)
+        precondition(!view.allowsDrop && view.action(at:NSPoint(x:86,y:72)) == .connection)
+        precondition(view.action(at:NSPoint(x:261,y:72)) == .capacity)
+        click(view,261,72)
+        try render("borrowed")
+        precondition(view.allowsDrop && view.action(at:NSPoint(x:261,y:72)) == .export(data.files[0]))
+        click(view,346,78)
+        try render("returned")
+        precondition(!view.allowsDrop && view.action(at:NSPoint(x:261,y:72)) == .capacity)
     }
     let overflowing = builtIn.configured(custom)
-    precondition(overflowing.window.width == 1084 && overflowing.layout.maxScroll == 172)
+    precondition(overflowing.window.width == 1076 && overflowing.layout.maxScroll == 160)
     try inspect(overflowing) { view, render in
         try render("wide")
-        precondition(view.action(at:NSPoint(x:499,y:88)) == .export(data.files[4]))
-        precondition(view.action(at:NSPoint(x:958,y:88)) == .connection)
+        precondition(view.action(at:NSPoint(x:394,y:keyY)) == .export(data.files[6]))
+        precondition(view.action(at:NSPoint(x:964,y:84)) == .connection)
         view.scroll(horizontal:0,vertical:-90,precise:true)
         try render("scroll")
         precondition(view.offset == 90)
-        precondition(view.action(at:NSPoint(x:25,y:88)) == nil)
-        precondition(view.action(at:NSPoint(x:1060,y:88)) == nil)
-        precondition(view.action(at:NSPoint(x:1021,y:88)) == .page(.shelf))
+        precondition(view.action(at:NSPoint(x:orbitX,y:84)) == .settings)
+        precondition(view.action(at:NSPoint(x:9,y:84)) == nil)
+        precondition(view.action(at:NSPoint(x:1065,y:84)) == .capacity)
+        precondition(view.action(at:NSPoint(x:1066,y:84)) == nil)
+        precondition(view.contextActions(at:NSPoint(x:1066,y:84)).isEmpty)
+        precondition(view.action(at:NSPoint(x:1027,y:84)) == .capacity)
         view.settleScroll(animated:false)
-        precondition(view.offset == 172)
+        precondition(view.offset == 160)
         try render("snapped")
-        precondition(view.action(at:NSPoint(x:40,y:52)) == .page(.shelf))
-        precondition(view.action(at:NSPoint(x:349,y:52)) == .add)
-        precondition(view.action(at:NSPoint(x:50,y:88)) == .export(data.files[2]))
-        precondition(view.action(at:NSPoint(x:335,y:88)) == .export(data.files[4]))
+        precondition(view.action(at:NSPoint(x:orbitX,y:48)) == .settings)
+        precondition(view.action(at:NSPoint(x:338,y:48)) == .add)
+        precondition(view.action(at:NSPoint(x:92,y:keyY)) == .export(data.files[3]))
+        precondition(view.action(at:NSPoint(x:242,y:keyY)) == .export(data.files[6]))
+        click(view,278,keyY)
+        try render("snapped-first")
+        precondition(view.action(at:NSPoint(x:92,y:keyY)) == .export(data.files[0]))
+        click(view,302,keyY)
+        try render("snapped-next")
+        precondition(view.action(at:NSPoint(x:92,y:keyY)) == .export(data.files[4]))
         view.scroll(horizontal:-155,vertical:2,precise:true)
-        precondition(view.offset == 172)
+        precondition(view.offset == 160)
         view.scroll(horizontal:300,vertical:-2,precise:true)
         precondition(view.offset == 0)
-        view.select(.clipboard,animated:false)
         try render("wide-clipboard")
-        precondition(view.action(at:NSPoint(x:240,y:206)) == .toggle(.image))
+        precondition(view.action(at:NSPoint(x:778,y:keyY)) == .toggle(.image))
+        precondition(view.bounds.height == builtIn.canvas.height)
     }
 }
-print("OrbitHub geometry, notch animation, hidden icon recovery, layout editing, scrolling, preferences and overview/detail hit tests passed.")
+print("OrbitHub 48-point key pitch, display resizing, variable-rate notch animation and reversal, hidden icon recovery, layout editing, scrolling, inline switching, file selection, paging, keyboard, joined backplates, single lamps, monitor menu and fixed Orbit control tests passed.")

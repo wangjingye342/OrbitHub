@@ -61,13 +61,6 @@ inline void slider(Graphics &g,RectF r,bool dark) {
 inline void cobalt(Graphics &g,RectF r,float rad) {
     flat(g,r,rad,rgb(0x2472d9));
 }
-inline void mark(Graphics &g,float x,float y,float size) {
-    auto state=g.Save();g.TranslateTransform(x,y);g.ScaleTransform(size/30,size/30);
-    Pen p(rgb(0x4385dc),2.4f);p.SetLineCap(LineCapRound,LineCapRound,DashCapRound);
-    p.SetLineJoin(LineJoinRound);
-    PointF a[]={{7,11},{22,11},{18,7}},b[]={{23,19},{8,19},{12,23}};
-    g.DrawLines(&p,a,3);g.DrawLines(&p,b,3);g.Restore(state);
-}
 inline void display(Graphics &g,float x,float y,Color c) {
     auto state=g.Save();g.TranslateTransform(x,y);
     Pen p(c,1.8f);p.SetLineCap(LineCapRound,LineCapRound,DashCapRound);

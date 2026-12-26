@@ -1,8 +1,9 @@
-// Clipboard activity only. No clipboard contents, path names or focus changes.
+// Clipboard activity and local handoff results. No clipboard contents or focus changes.
 #define _WIN32_WINNT 0x0A00
 #define NOMINMAX
 #include "cliphud.h"
 #include "glass.h"
+#include "motion_clock.h"
 #include "../shared/clipboard.h"
 #include <algorithm>
 #include <cwchar>
@@ -17,9 +18,13 @@ struct Event {
     Tick started,updated;
     unsigned count=0;
     uint64_t bytes=0;
+    WCHAR notice[48]{};
+    bool warning=false;
+    bool handoff() const { return notice[0]!=0; }
     bool asking() const { return count!=0; }
     bool done() const { return phase==MI_CLIP_DONE; }
     bool success() const {
+        if(handoff())return !warning;
         switch(result) {
         case MI_CLIP_SENT: case MI_CLIP_RECEIVED: case MI_CLIP_RECOVERED:
         case MI_CLIP_SENT_TEXT: case MI_CLIP_RECEIVED_TEXT:
@@ -84,6 +89,7 @@ void confirmPrompt(uint64_t token,unsigned count,uint64_t bytes) {
 }
 
 const WCHAR *label(const Event &e) {
+    if(e.handoff())return e.notice;
     const bool text=e.kind==MI_CLIP_TEXT,files=e.kind==MI_CLIP_FILES;
     switch(e.phase) {
     case MI_CLIP_PREPARING:return files?L"正在处理文件":text?L"正在处理文本":L"正在处理图片";
@@ -120,7 +126,12 @@ struct Metrics {
     float height,font,minWidth,numberWidth,iconSpace,padding,promptWidth,buttonWidth;
     float textWidth(const Event &e) const {
         float width=0;
-        for(const WCHAR *c=label(e);*c;c++)width+=*c<128?.55f:1.f;
+        for(const WCHAR *c=label(e);*c;c++){
+            // Channel labels have several separators. Full-width estimates
+            // push the status icon away from the two values.
+            if(e.handoff() && (*c==L' ' || *c==L'·'))width+=.30f;
+            else width+=*c<128?.55f:1.f;
+        }
         return font*width;
     }
     // Reserve the whole number field so progress never shifts the label.
@@ -241,8 +252,30 @@ void updateDensity(UINT dpi) {
     scale=dpi?dpi/96.f:1.f;
     metrics=metricsFor(screenBounds,dpi);
 }
-Tick appeared;
+constexpr UINT frameMessage=WM_APP+64;
+OrbitMotion::FrameClock frameClock;
+// Only the animation uses the performance counter. The original transport
+// deadline and the time checks for a complete confirmation click stay intact.
+constexpr double enterMs=160,exitMs=130;
+double appeared=0,fadeEnd=0;
 bool animate;
+
+struct Pose {
+    float opacity=0,drop=12;
+};
+Pose origin;
+Pose samplePose(double elapsed,double remaining,bool motionEnabled,Pose from={}) {
+    if(!motionEnabled)return {1,0};
+    const float rise=float(std::clamp(1-elapsed/enterMs,0.,1.));
+    const float fade=float(std::clamp(1-elapsed/115.,0.,1.));
+    const float out=float(std::clamp(1-remaining/exitMs,0.,1.));
+    return {(1-(1-from.opacity)*fade*fade)*(1-out*out),from.drop*rise*rise*rise+8*out*out};
+}
+
+bool needsFrames(const Event &e,double elapsed,double remaining,bool motionEnabled) {
+    return motionEnabled && (elapsed<enterMs || remaining<=exitMs ||
+                            (!e.done() && !e.asking() && !e.measured()));
+}
 
 Button hitButton(POINT pt) {
     if(!current.asking())return Button::none;
@@ -271,41 +304,63 @@ POINT location(RECT area,SIZE size,int lift) {
             area.bottom-(area.bottom-area.top)/10-size.cy+lift};
 }
 
-bool render(Tick now,float opacity) {
+// One premultiplied surface for the visible pill. Opacity and position can
+// change without rasterizing text, buttons and the shadow on every frame.
+struct PillSurface {
+    HDC dc=nullptr;
+    HBITMAP bitmap=nullptr;
+    HGDIOBJ original=nullptr;
+    void *bits=nullptr;
+    SIZE size{};
+    bool dirty=true;
+    void clear() {
+        if(original)SelectObject(dc,original);
+        if(bitmap)DeleteObject(bitmap);
+        if(dc)DeleteDC(dc);
+        *this={};
+    }
+    bool resize(SIZE next) {
+        if(dc && size.cx==next.cx && size.cy==next.cy)return true;
+        clear();
+        BITMAPINFO info={};
+        info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
+        info.bmiHeader.biWidth=next.cx;info.bmiHeader.biHeight=-next.cy;
+        info.bmiHeader.biPlanes=1;info.bmiHeader.biBitCount=32;
+        bitmap=CreateDIBSection(nullptr,&info,DIB_RGB_COLORS,&bits,nullptr,0);
+        if(bitmap)dc=CreateCompatibleDC(nullptr);
+        if(dc)original=SelectObject(dc,bitmap);
+        if(!original){clear();return false;}
+        size=next;
+        return true;
+    }
+} surface;
+
+bool render(double elapsed,Pose pose) {
     SIZE size={(LONG)ceilf((metrics.width(current)+2*margin)*scale),
                (LONG)ceilf((metrics.pillHeight(current)+2*margin)*scale)};
-    BITMAPINFO info={};
-    info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
-    info.bmiHeader.biWidth=size.cx;info.bmiHeader.biHeight=-size.cy;
-    info.bmiHeader.biPlanes=1;info.bmiHeader.biBitCount=32;
-    void *bits=nullptr;
-    HBITMAP bitmap=CreateDIBSection(nullptr,&info,DIB_RGB_COLORS,&bits,nullptr,0);
-    if(!bitmap)return false;
-    {
-        Bitmap canvas(size.cx,size.cy,size.cx*4,PixelFormat32bppPARGB,(BYTE*)bits);
+    if(!surface.resize(size))return false;
+    const bool spin=animate && !current.done() && !current.asking() && !current.measured();
+    if(surface.dirty || spin) {
+        Bitmap canvas(size.cx,size.cy,size.cx*4,PixelFormat32bppPARGB,(BYTE*)surface.bits);
         Graphics g(&canvas);
         g.Clear(Color(0,0,0,0));
         g.ScaleTransform(scale,scale);
         g.TranslateTransform(margin,margin);
-        paint(g,current,animate?(now-current.started)%900*.4f-90.f:-90.f,metrics,hover,pressed);
+        paint(g,current,spin?float(fmod(elapsed,900.)*.4)-90.f:-90.f,metrics,hover,pressed);
+        surface.dirty=false;
     }
-    HDC mem=CreateCompatibleDC(nullptr);
-    if(!mem){DeleteObject(bitmap);return false;}
-    HGDIOBJ old=SelectObject(mem,bitmap);
-    if(!old){DeleteDC(mem);DeleteObject(bitmap);return false;}
-    POINT src={},pos=location(work,size,(int)roundf((margin+6*(1-opacity))*scale));
-    BLENDFUNCTION blend={AC_SRC_OVER,0,(BYTE)(opacity*255),AC_SRC_ALPHA};
-    BOOL ok=UpdateLayeredWindow(pill,nullptr,&pos,&size,mem,&src,0,&blend,ULW_ALPHA);
-    SelectObject(mem,old);DeleteDC(mem);DeleteObject(bitmap);
-    return ok!=FALSE;
+    POINT src={},pos=location(work,size,(int)roundf((margin+pose.drop)*scale));
+    BLENDFUNCTION blend={AC_SRC_OVER,0,(BYTE)roundf(pose.opacity*255),AC_SRC_ALPHA};
+    return UpdateLayeredWindow(pill,nullptr,&pos,&size,surface.dc,&src,0,&blend,ULW_ALPHA)!=FALSE;
 }
-
 void hide() {
     resetButtons();
+    frameClock.stop();
     if(pill) {
         KillTimer(pill,1);
         ShowWindow(pill,SW_HIDE);
     }
+    surface.clear();
     appeared=0;
 }
 
@@ -316,26 +371,42 @@ void dismiss(bool allow=false) {
     if(token)mi_clip_confirm(token,allow);
 }
 
-void frame() {
+void frame(bool newEvent=false) {
     Tick now=GetTickCount64(),end=current.expires();
-    if(!current.token || current.silent() || now>=end){dismiss();return;}
+    if((!current.token && !current.handoff()) || current.silent() || now>=end){dismiss();return;}
     if(now<current.due()) {
         hide();
-        SetTimer(pill,1,(UINT)(current.due()-now),nullptr);
+        if(!SetTimer(pill,1,(UINT)(current.due()-now),nullptr))dismiss();
         return;
     }
-    if(!appeared)appeared=now;
-    float opacity=animate?std::min(1.f,std::min((now-appeared)/115.f,(end-now)/155.f)):1.f;
-    opacity=1-(1-opacity)*(1-opacity);
-    if(!render(now,opacity)){dismiss();return;}
-    if(!IsWindowVisible(pill))ShowWindow(pill,SW_SHOWNOACTIVATE);
-    UINT delay=(UINT)(end-now);
-    if(animate) {
-        if(opacity<1 || delay<=155)delay=16;
-        else if(!current.done() && !current.asking() && !current.measured())delay=30;
-        else delay-=155;
+    const double stamp=OrbitMotion::nowMs();
+    if(!appeared || newEvent) {
+        // A new result during the exit continues from the last pose. Ordinary
+        // progress updates never restart the entrance.
+        if(!appeared || stamp>fadeEnd-exitMs) {
+            origin=appeared?samplePose(stamp-appeared,fadeEnd-stamp,animate,origin):Pose{};
+            appeared=stamp;
+        }
+        fadeEnd=stamp+double(end-now);
+        surface.dirty=true;
     }
+    const double elapsed=stamp-appeared,remaining=fadeEnd-stamp;
+    if(!render(elapsed,samplePose(elapsed,remaining,animate,origin))){dismiss();return;}
+    if(!IsWindowVisible(pill))ShowWindow(pill,SW_SHOWNOACTIVATE);
+    if(needsFrames(current,elapsed,remaining,animate)) {
+        KillTimer(pill,1);
+        if(!frameClock.request(pill,frameMessage) && !SetTimer(pill,1,15,nullptr))dismiss();
+        return;
+    }
+    // A stationary result or confirmation needs only one deadline wakeup.
+    frameClock.stop();
+    const UINT delay=animate?(UINT)std::max(1.,remaining-exitMs):(UINT)(end-now);
     if(!SetTimer(pill,1,delay,nullptr))dismiss();
+}
+
+void repaintButtons() {
+    surface.dirty=true;
+    frame();
 }
 
 LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
@@ -360,17 +431,17 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
             hover=hit;
             TRACKMOUSEEVENT track={sizeof(track),TME_LEAVE,hwnd,0};
             TrackMouseEvent(&track);
-            frame();
+            repaintButtons();
         }
         return 0;
     }
     case WM_MOUSELEAVE:
-        if(hover!=Button::none){hover=Button::none;frame();}
+        if(hover!=Button::none){hover=Button::none;repaintButtons();}
         return 0;
     case WM_LBUTTONDOWN:
         if(current.asking() && (LONG)((DWORD)GetMessageTime()-(DWORD)current.updated)>=0) {
             pressed=hover=hitButton(mousePoint(lp));
-            if(pressed!=Button::none){SetCapture(hwnd);frame();}
+            if(pressed!=Button::none){SetCapture(hwnd);repaintButtons();}
         }
         return 0;
     case WM_LBUTTONUP:
@@ -379,17 +450,21 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
         if(pressed!=Button::none) {
             if(pressed==hitButton(mousePoint(lp)))
                 dismiss(pressed==Button::send && GetTickCount64()<current.expires());
-            else {resetButtons();frame();}
+            else {resetButtons();repaintButtons();}
         }
         return 0;
     case WM_CAPTURECHANGED:
-        if(pressed!=Button::none){pressed=Button::none;frame();}
+        if(pressed!=Button::none){pressed=Button::none;repaintButtons();}
         return 0;
     case WM_CLOSE:dismiss();return 0;
     case WM_TIMER:if(wp==1 && hwnd==pill)frame();return 0;
+    case frameMessage:
+        if(hwnd==pill && frameClock.consume(wp))frame();
+        return 0;
     case WM_DPICHANGED:
         if(hwnd==pill) {
             updateDensity(HIWORD(wp));
+            surface.dirty=true;
             if(pill && current.asking()) {
                 resetButtons();
                 SetTimer(pill,1,1,nullptr);
@@ -401,7 +476,9 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
         // same transfer, chooses a monitor again after display hotplug.
         dismiss();
         return 0;
-    case WM_NCDESTROY:if(hwnd==pill)pill=nullptr;break;
+    case WM_NCDESTROY:
+        if(hwnd==pill){frameClock.stop();surface.clear();pill=nullptr;}
+        break;
     }
     return DefWindowProcW(hwnd,msg,wp,lp);
 }
@@ -409,8 +486,11 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
 bool place() {
     MONITORINFO mi={};
     mi.cbSize=sizeof mi;
-    if(!GetMonitorInfoW(chooseMonitor(),&mi) &&
-       !GetMonitorInfoW(MonitorFromPoint(POINT{},MONITOR_DEFAULTTOPRIMARY),&mi))return false;
+    HMONITOR monitor=chooseMonitor();
+    if(!GetMonitorInfoW(monitor,&mi)) {
+        monitor=MonitorFromPoint(POINT{},MONITOR_DEFAULTTOPRIMARY);
+        if(!GetMonitorInfoW(monitor,&mi))return false;
+    }
     if(!gdi) {
         GdiplusStartupInput input;
         if(GdiplusStartup(&gdi,&input,nullptr)!=Ok)return false;
@@ -431,7 +511,45 @@ bool place() {
     if(!appeared)SetWindowPos(pill,HWND_TOPMOST,work.left,work.top,1,1,SWP_NOACTIVATE);
     updateDensity(GetDpiForWindow(pill));
     animate=motion();
+    if(animate)frameClock.configure(monitor);
     return true;
+}
+
+// Handoffs have no transfer token. Keep them out of the clipboard mailbox
+// so they cannot consume an approval, change ordering or delay a transfer.
+Event handoffEvent(const WCHAR *text,BOOL warning,Tick now) {
+    Event e{0,MI_CLIP_DONE,0,-1,0,now,now};
+    wcsncpy(e.notice,text,_countof(e.notice)-1);
+    e.warning=warning!=FALSE;
+    return e;
+}
+
+bool canShowHandoff() {
+    if(current.token && !current.silent())return false;
+    if(!TryAcquireSRWLockShared(&guard))return false;
+    const bool queued=messages.posted;
+    ReleaseSRWLockShared(&guard);
+    return !queued;
+}
+
+void present(const Event &next) {
+    resetButtons();
+    bool fresh=next.handoff() || current.token!=next.token;
+    current=next;
+    if(current.silent()){hide();return;}
+    if((fresh || !pill) && !place()){dismiss();return;}
+    // Progress is always click-through. Only the two confirmation buttons
+    // take input, and the window stays nonactivating throughout.
+    LONG_PTR style=GetWindowLongPtrW(pill,GWL_EXSTYLE);
+    LONG_PTR desired=current.asking()?(style&~WS_EX_TRANSPARENT):(style|WS_EX_TRANSPARENT);
+    if(style!=desired) {
+        if(!SetWindowLongPtrW(pill,GWL_EXSTYLE,desired) ||
+           !SetWindowPos(pill,nullptr,0,0,0,0,SWP_FRAMECHANGED|SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE)) {
+            dismiss();
+            return;
+        }
+    }
+    frame(true);
 }
 }
 
@@ -448,24 +566,12 @@ void ClipHud_Dispatch() {
     Event next=messages.latest;
     messages.posted=false;
     ReleaseSRWLockExclusive(&guard);
-    if(!ready)return;
-    resetButtons();
-    bool fresh=current.token!=next.token;
-    current=next;
-    if(current.silent()){hide();return;}
-    if((fresh || !pill) && !place()){dismiss();return;}
-    // Progress is always click-through. Only the two confirmation buttons
-    // take input, and the window stays nonactivating throughout.
-    LONG_PTR style=GetWindowLongPtrW(pill,GWL_EXSTYLE);
-    LONG_PTR desired=current.asking()?(style&~WS_EX_TRANSPARENT):(style|WS_EX_TRANSPARENT);
-    if(style!=desired) {
-        if(!SetWindowLongPtrW(pill,GWL_EXSTYLE,desired) ||
-           !SetWindowPos(pill,nullptr,0,0,0,0,SWP_FRAMECHANGED|SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE)) {
-            dismiss();
-            return;
-        }
-    }
-    frame();
+    if(ready)present(next);
+}
+
+void ClipHud_Handoff(const WCHAR *text,BOOL warning) {
+    if(!owner || !chooseMonitor || !text || !*text || !canShowHandoff())return;
+    present(handoffEvent(text,warning,GetTickCount64()));
 }
 
 void ClipHud_Reset() {
@@ -484,6 +590,7 @@ void ClipHud_Shutdown() {
     owner=nullptr;
     ReleaseSRWLockExclusive(&guard);
     ClipHud_Reset();
+    frameClock.shutdown();
     if(pill && IsWindow(pill))DestroyWindow(pill);
     pill=nullptr;
     if(gdi)GdiplusShutdown(gdi);

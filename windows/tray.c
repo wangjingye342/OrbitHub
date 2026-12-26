@@ -23,9 +23,10 @@
 #include "update.h"
 #include "settings.h"
 #include "hub_settings.h"
+#include "handoff.h"
 
 #define APP_TITLE       L"OrbitHub"
-#define APP_VERSION     "3.0.0-beta.1"  // 联动报文里互报，方便确认对面装的是哪版
+#define APP_VERSION     "3.0.0"  // 联动报文里互报，方便确认对面装的是哪版
 #define APP_REG_NAME    L"MonitorInputSwitcher"
 #define WM_TRAY         (WM_APP + 1)
 #define WM_DONE         (WM_APP + 2)
@@ -38,6 +39,7 @@
 #define WM_ONLINE_DL_DONE    (WM_APP + 9)   // 联网下载更新完成 (wp=1成功/0失败)
 #define WM_SYNC_APPLY        (WM_APP + 10)  // 收到对端名称同步，切回主线程写配置并刷新
 #define WM_SHOW_EXISTING     (WM_APP + 11)  // 重复点击程序图标时唤醒已有实例并补回托盘图标
+#define WM_HANDOFF_STATUS    (WM_APP + 14)
 #define TIMER_TRAY_RETRY     1
 
 typedef struct {
@@ -116,7 +118,7 @@ typedef struct {
     int itemCount;
 } MON_CFG;
 
-static MON_INFO g_mons[8];
+static MON_INFO g_mons[HUB_MAX_MONITORS];
 static int      g_monTotal = 0;
 static int      g_monSel   = 0;        // 当前操作的显示器
 
@@ -246,7 +248,7 @@ static void keyFromDeviceId(const WCHAR *devId, WCHAR *out, int cap) {
 
 static BOOL CALLBACK monScanCB(HMONITOR h, HDC dc, LPRECT r, LPARAM p) {
     (void)dc; (void)r; (void)p;
-    if (g_monTotal >= 8) return TRUE;
+    if (g_monTotal >= HUB_MAX_MONITORS) return TRUE;
 
     MON_INFO *m = &g_mons[g_monTotal];
     ZeroMemory(m, sizeof(*m));
@@ -301,6 +303,19 @@ static void nameMonitors(void) {
     }
 }
 
+// ID_MON_BASE schedules a rescan even when the topology has not changed.
+// Keep the chosen output in a row of identical screens. A unique model can
+// still be followed into or out of clone mode when its output disappears.
+static int monitorAfterRescan(const MON_INFO *previous) {
+    if (*previous->devName) {
+        for (int i = 0; i < g_monTotal; i++) {
+            if (!_wcsicmp(previous->key, g_mons[i].key) &&
+                !_wcsicmp(previous->devName, g_mons[i].devName)) return i;
+        }
+    }
+    return findMonitorByKey(previous->key);
+}
+
 static void scanMonitors(void) {
     // Repeat after hotplug: the first enumeration during logon can be partial.
     Disp_Reconcile();
@@ -309,20 +324,17 @@ static void scanMonitors(void) {
         g_hiddenSelfPort=0;
     } else Disp_ReadHiddenKey(g_hiddenKey);
     EnterCriticalSection(&g_cs);
-    WCHAR prevKey[32] = L"";
-    if (g_monSel >= 0 && g_monSel < g_monTotal && g_mons[g_monSel].key[0]) {
-        wcsncpy(prevKey, g_mons[g_monSel].key, 31);
-        prevKey[31] = 0;
-    }
+    MON_INFO previous = {0};
+    if (g_monSel >= 0 && g_monSel < g_monTotal) previous = g_mons[g_monSel];
     g_monTotal = 0;
     EnumDisplayMonitors(NULL, NULL, monScanCB, 0);
     sortMonitors();
 
     // 把物理已连接但当前未激活/已挂起（画面在 Mac 等对端设备上）的显示器也保留进列表，
     // 这样在 Windows 上仍能点选它，并通过局域网联动让对端切回 Windows。
-    WCHAR attached[8][32];
-    int an = Disp_ListAttachedKeys(attached, 8);
-    for (int i = 0; i < an && g_monTotal < 8; i++) {
+    WCHAR attached[HUB_MAX_MONITORS][32];
+    int an = Disp_ListAttachedKeys(attached, HUB_MAX_MONITORS);
+    for (int i = 0; i < an && g_monTotal < HUB_MAX_MONITORS; i++) {
         if (!attached[i][0] || findMonitorByKey(attached[i]) >= 0) continue;
         MON_INFO *m = &g_mons[g_monTotal++];
         ZeroMemory(m, sizeof(*m));
@@ -330,7 +342,7 @@ static void scanMonitors(void) {
         m->key[31] = 0;
         m->isHidden = TRUE;
     }
-    if (g_hiddenKey[0] && findMonitorByKey(g_hiddenKey) < 0 && g_monTotal < 8) {
+    if (g_hiddenKey[0] && findMonitorByKey(g_hiddenKey) < 0 && g_monTotal < HUB_MAX_MONITORS) {
         MON_INFO *m = &g_mons[g_monTotal++];
         ZeroMemory(m, sizeof(*m));
         wcsncpy(m->key, g_hiddenKey, 31);
@@ -343,11 +355,11 @@ static void scanMonitors(void) {
         if(idx>=0)g_mons[idx].isHidden=TRUE;
     }
     nameMonitors();
-    if (prevKey[0]) {
-        int idx = findMonitorByKey(prevKey);
-        if (idx >= 0) g_monSel = idx;
-    }
+    int idx = monitorAfterRescan(&previous);
+    if (idx >= 0) g_monSel = idx;
     if (g_monSel >= g_monTotal) g_monSel = 0;
+    if (idx != g_curMon || idx < 0 || previous.hmon != g_mons[idx].hmon ||
+        g_mons[idx].isHidden || _wcsicmp(g_curDev, g_mons[idx].devName)) g_curOk = FALSE;
     LeaveCriticalSection(&g_cs);
 }
 
@@ -884,7 +896,7 @@ static DWORD WINAPI workerProc(LPVOID unused) {
     return 0;
 }
 
-// ---------------- 图标（用字形生成，自动适配深浅色任务栏） ----------------
+// ---------------- OrbitHub 轨道图标，自动适配深浅色任务栏 ----------------
 static BOOL taskbarIsLight(void) {
     HKEY k;
     DWORD v = 1, sz = sizeof(v), t = 0;
@@ -898,73 +910,21 @@ static BOOL taskbarIsLight(void) {
     return v != 0;
 }
 
-static HICON buildIcon(int size) {
-    BITMAPINFO bi;
-    ZeroMemory(&bi, sizeof(bi));
-    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bi.bmiHeader.biWidth = size;
-    bi.bmiHeader.biHeight = -size;
-    bi.bmiHeader.biPlanes = 1;
-    bi.bmiHeader.biBitCount = 32;
-    bi.bmiHeader.biCompression = BI_RGB;
-
-    HDC hdc = CreateCompatibleDC(NULL);
-    void *bits = NULL;
-    HBITMAP hbm = CreateDIBSection(hdc, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
-    if (!hbm) { DeleteDC(hdc); return NULL; }
-    HGDIOBJ oldBm = SelectObject(hdc, hbm);
-
-    RECT r = {-4, -4, size + 4, size + 4};
-    FillRect(hdc, &r, (HBRUSH)GetStockObject(WHITE_BRUSH));
-    SetBkMode(hdc, TRANSPARENT);
-    SetTextColor(hdc, RGB(0, 0, 0));
-
-    LOGFONTW lf;
-    ZeroMemory(&lf, sizeof(lf));
-    lf.lfHeight = -(int)(size * 1.10);
-    lf.lfWeight = FW_BOLD;
-    lf.lfCharSet = DEFAULT_CHARSET;
-    lf.lfQuality = ANTIALIASED_QUALITY;
-    wcscpy(lf.lfFaceName, L"Segoe UI Symbol");
-    HFONT f = CreateFontIndirectW(&lf);
-    HGDIOBJ oldF = SelectObject(hdc, f);
-
-    // U+21C4 双向箭头
-    DrawTextW(hdc, L"\x21C4", -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-
-    SelectObject(hdc, oldF);
-    DeleteObject(f);
-    GdiFlush();
-
-    // 亮度 -> 预乘 alpha
-    BOOL white = !taskbarIsLight();   // 深色任务栏用白色字形
-    BYTE *px = (BYTE *)bits;
-    for (int i = 0; i < size * size; i++) {
-        int lum = (px[i*4] * 29 + px[i*4+1] * 150 + px[i*4+2] * 77) >> 8;
-        int a = 255 - lum;
-        if (a < 0) a = 0;
-        BYTE c = white ? (BYTE)a : 0;
-        px[i*4] = c; px[i*4+1] = c; px[i*4+2] = c; px[i*4+3] = (BYTE)a;
-    }
-
-    HBITMAP hMask = CreateBitmap(size, size, 1, 1, NULL);
-    ICONINFO ii;
-    ZeroMemory(&ii, sizeof(ii));
-    ii.fIcon = TRUE;
-    ii.hbmColor = hbm;
-    ii.hbmMask = hMask;
-    HICON ic = CreateIconIndirect(&ii);
-
-    DeleteObject(hMask);
-    SelectObject(hdc, oldBm);
-    DeleteObject(hbm);
-    DeleteDC(hdc);
-    return ic;
+static HICON buildIcon(void) {
+    // 同一份星环母版按原生 DPI 预绘，任务栏配色切换时只替换托盘图标。
+    int px = GetSystemMetrics(SM_CXSMICON);
+    if (px <= 0) px = 16;
+    HINSTANCE app = GetModuleHandleW(NULL);
+    HICON icon = (HICON)LoadImageW(app, MAKEINTRESOURCEW(taskbarIsLight() ? 103 : 102),
+                                   IMAGE_ICON, px, px, LR_DEFAULTCOLOR);
+    if (!icon)
+        icon = (HICON)LoadImageW(app, MAKEINTRESOURCEW(101), IMAGE_ICON, px, px, LR_DEFAULTCOLOR);
+    return icon;
 }
 
 static BOOL addTrayIcon(void) {
     if (!g_hwnd) return FALSE;
-    if (!g_icon) g_icon = buildIcon(32);
+    if (!g_icon) g_icon = buildIcon();
     NOTIFYICONDATAW nid;
     ZeroMemory(&nid, sizeof(nid));
     nid.cbSize = sizeof(nid);
@@ -982,7 +942,7 @@ static BOOL addTrayIcon(void) {
 
 static void ensureTrayIcon(void) {
     if (!g_hwnd) return;
-    if (!g_icon) g_icon = buildIcon(32);
+    if (!g_icon) g_icon = buildIcon();
     NOTIFYICONDATAW nid;
     ZeroMemory(&nid, sizeof(nid));
     nid.cbSize = sizeof(nid);
@@ -1001,7 +961,7 @@ static void ensureTrayIcon(void) {
 }
 
 static void refreshIcon(void) {
-    HICON ni = buildIcon(32);
+    HICON ni = buildIcon();
     if (!ni) return;
     HICON old = g_icon;
     g_icon = ni;
@@ -2132,7 +2092,13 @@ static void buildSettingsRows(SetRow *rows, int *pn) {
     uint64_t bytes = 0;
     for (int i = 0; i < count; ++i) bytes += mi_shelf_size(i);
     swprintf(capacity, 72, L"%d 项 · %.1f MB / 4 GB", count, bytes / 1048576.0);
-    int n = buildHubRows(rows, Hub_Shortcut(), Hub_EdgeName(), Hub_Scope(), capacity, Hub_LayoutName());
+    const HubHandoffView handoff = {
+        HandoffEnabled(), HandoffLocal(), HandoffKeyboardLocal(), HandoffMouse(), HandoffStatus(),
+        HandoffEdge(), HandoffDwell(), HandoffChordEdge(), HandoffDirect(),
+        HandoffBindingName(0), HandoffBindingName(1)
+    };
+    int n = buildHubRows(rows, Hub_Shortcut(), Hub_EdgeName(), Hub_SizeName(), Hub_ScreensName(),
+                         Hub_Scope(), capacity, Hub_LayoutName(), &handoff);
 
     // 显示器
     setRow(&rows[n++], STAB_DISPLAY, SR_GROUP, 0, 0, L"显示器与本机端口", NULL);
@@ -2250,12 +2216,12 @@ static void refreshSettings(void) {
     SettingsUpdate(rows, n);
 }
 
-static void openSettings(BOOL openLink) {
+static void openSettings(int initialTab) {
     PopupDismiss();
     SetRow rows[SETTINGS_MAX_ROWS];
     int n = 0;
     buildSettingsRows(rows, &n);
-    SettingsShow(g_hwnd, rows, n, onSettingsAction, openLink);
+    SettingsShow(g_hwnd, rows, n, onSettingsAction, initialTab);
 }
 
 // 设置窗口里点了某一行
@@ -2364,6 +2330,79 @@ static void onSettingsAction(int id, int index) {
         break;
     case SID_EDGE:
         Hub_ChooseEdge(SettingsHandle());
+        refreshSettings();
+        break;
+    case SID_TRIGGER_SIZE:
+        Hub_ChooseSize(SettingsHandle());
+        refreshSettings();
+        break;
+    case SID_TRIGGER_SCREENS:
+        Hub_ChooseScreens(SettingsHandle());
+        refreshSettings();
+        break;
+    case SID_HANDOFF:
+        HandoffConfigure(SettingsHandle(), !HandoffEnabled(), HandoffLocal(), HandoffEdge(),
+                         HandoffMouse(), HandoffKeyboardLocal());
+        refreshSettings();
+        break;
+    case SID_HANDOFF_MOUSE: {
+        HWND owner=SettingsHandle();
+        int selected=PickBox(owner,L"联动鼠标",handoffMice,2,HandoffMouse()==3);
+        if(selected>=0) {
+            HandoffConfigure(owner,HandoffEnabled(),HandoffLocal(),HandoffEdge(),
+                             selected==1 ? 3 : 1,HandoffKeyboardLocal());
+            refreshSettings();
+        }
+        break;
+    }
+    case SID_HANDOFF_MOUSE_CHANNEL:
+    case SID_HANDOFF_KEYBOARD_CHANNEL: {
+        HWND owner=SettingsHandle();
+        BOOL keyboard=id==SID_HANDOFF_KEYBOARD_CHANNEL;
+        int channel=keyboard ? HandoffKeyboardLocal() : HandoffLocal();
+        int selected=PickBox(owner,keyboard ? L"键盘通道" : L"鼠标通道",handoffChannels,2,channel==2);
+        if(selected>=0) {
+            HandoffConfigure(owner,HandoffEnabled(),keyboard ? HandoffLocal() : selected+1,
+                             HandoffEdge(),HandoffMouse(),keyboard ? selected+1 : HandoffKeyboardLocal());
+            refreshSettings();
+        }
+        break;
+    }
+    case SID_HANDOFF_EDGE:
+    case SID_HANDOFF_CHORD_EDGE: {
+        HWND owner=SettingsHandle();
+        BOOL chord=id==SID_HANDOFF_CHORD_EDGE;
+        int edge=chord ? HandoffChordEdge() : HandoffEdge();
+        int selected=PickBox(owner,chord ? L"按键触边" : L"自动触边",handoffEdges,
+                             (int)_countof(handoffEdges),handoffEdgeIndex(edge));
+        if(selected>=0) {
+            if(chord) HandoffTriggers(owner,HandoffDwell(),selected,HandoffDirect());
+            else HandoffConfigure(owner,HandoffEnabled(),HandoffLocal(),selected,HandoffMouse(),HandoffKeyboardLocal());
+            refreshSettings();
+        }
+        break;
+    }
+    case SID_HANDOFF_DWELL: {
+        HWND owner=SettingsHandle();
+        int selected=PickBox(owner,L"停留时间",handoffDwells,
+                             (int)_countof(handoffDwells),handoffDwellIndex(HandoffDwell()));
+        if(selected>=0) {
+            HandoffTriggers(owner,selected,HandoffChordEdge(),HandoffDirect());
+            refreshSettings();
+        }
+        break;
+    }
+    case SID_HANDOFF_DIRECT:
+        HandoffTriggers(SettingsHandle(),HandoffDwell(),HandoffChordEdge(),!HandoffDirect());
+        refreshSettings();
+        break;
+    case SID_HANDOFF_CHORD_KEY:
+    case SID_HANDOFF_DIRECT_KEY:
+        HandoffRecord(SettingsHandle(),id==SID_HANDOFF_DIRECT_KEY);
+        refreshSettings();
+        break;
+    case SID_HANDOFF_PROBE:
+        HandoffProbe();
         refreshSettings();
         break;
     case SID_SHELF:
@@ -2664,12 +2703,13 @@ static void handleCommand(int id) {
         // 右键面板上的端口，直接改名
         doRenameInput(id - ID_RENAME_BASE);
     } else if (id == ID_SETTINGS || id == ID_LINK_SETTINGS) {
-        openSettings(id == ID_LINK_SETTINGS);
+        openSettings(id == ID_LINK_SETTINGS ? STAB_LINK : STAB_HUB);
     } else if (id == ID_EXIT) {
         DestroyWindow(g_hwnd);
     } else if (id >= 100 && id < 1000) {
-        // Clipboard consent must come from an explicit settings interaction.
+        // Clipboard and hardware handoff consent require an explicit UI action.
         if(clipOption(id) || id==SID_CLIP_LIMIT)return;
+        if(id>=SID_HANDOFF && id<SID_HANDOFF_END)return;
         // 设置窗口里的动作（SID_*）。正常走 setProc 的点击回调，
         // 这里只是让 --cmd 也能触发，方便自动化验证。
         onSettingsAction(id, g_monSel < 0 ? 0 : g_monSel);
@@ -2696,13 +2736,42 @@ static HMONITOR hudMonitor(void) {
 
 // Keep DDC scans off the panel's animation path and preserve the previous
 // snapshot while the worker owns the lock. Route clicks by display identity.
-static BOOL readHub(HubSnapshot *view) {
-    if(!TryEnterCriticalSection(&g_cs))return FALSE;
+static BOOL readHub(HubSnapshot *view,BOOL showClipType) {
+    if(!view || !TryEnterCriticalSection(&g_cs))return FALSE;
+    if(g_monTotal<0 || g_monTotal>HUB_MAX_MONITORS) {
+        LeaveCriticalSection(&g_cs);
+        return FALSE;
+    }
+    ZeroMemory(view,sizeof(*view));
     view->displayCount=g_monTotal;
     view->selected=g_monSel;
     view->online=g_linkOn && Link_Online();
+    view->ready=clipPeerReady(view->binding);
     if (view->online)
         MultiByteToWideChar(CP_UTF8, 0, Link_PeerIp(), -1, view->peerAddress, 32);
+    // The live binding may belong to a different display than the one
+    // currently selected. Neither a saved model nor an IP alone is enough.
+    int shared=view->online && view->ready ? uniqueMonitor(sharedKey) : -1;
+    DWORD peerPort=g_peerSelfPort;
+    for(int i=0;i<view->displayCount;i++) {
+        const MON_INFO *mon=&g_mons[i];
+        wcscpy(view->monitorNames[i],mon->name);
+        wcscpy(view->monitorKeys[i],mon->key);
+        wcscpy(view->monitorDevices[i],mon->devName);
+        view->monitorHandles[i]=mon->hmon;
+        view->monitorHidden[i]=mon->isHidden;
+        view->monitorShared[i]=i==shared;
+        if(i==shared && peerPort && peerPort<=0xff) {
+            view->monitorPeer[i]=peerPort;
+            INPUT_ITEM *items=NULL;
+            int count=itemsFor(i,&items);
+            for(int j=0;j<count;j++) if(items[j].code==peerPort) {
+                const WCHAR *label=*items[j].shortName ? items[j].shortName : items[j].label;
+                wcsncpy(view->monitorPeerLabel[i],label,63);
+                break;
+            }
+        }
+    }
     int selected=g_monSel;
     if(selected>=0 && selected<g_monTotal) {
         const MON_INFO *mon=g_mons+selected;
@@ -2717,23 +2786,41 @@ static BOOL readHub(HubSnapshot *view) {
             wcscpy(view->ports[i].shortName,items[i].shortName);
         }
         view->local=selfPortFor(selected);
-        if(sharedAt(selected) && view->online)view->peer=g_peerSelfPort;
-        if(g_curOk && g_curMon==selected && *g_curDev && !_wcsicmp(g_curDev,mon->devName))
+        view->peer=view->monitorPeer[selected];
+        // Prefer the selected physical output's DDC reading. An active peer
+        // can fill in a missing reading only on the verified shared display.
+        if(g_curOk && g_cur && g_curMon==selected && !mon->isHidden &&
+           *g_curDev && !_wcsicmp(g_curDev,mon->devName))
             view->current=g_cur;
         else if(peerActive && view->peer)view->current=view->peer;
         view->restore=Disp_Pending() && (!*g_hiddenKey || !_wcsicmp(g_hiddenKey,mon->key));
     }
     LeaveCriticalSection(&g_cs);
-    view->ready=clipPeerReady(view->binding);
+    if(showClipType)view->clipKind=ImageClip_CurrentKind();
     view->enabled=clipMask(view->binding);
     wcsncpy(view->clipStatus,clipStatus(view->ready,view->enabled),95);
     return TRUE;
 }
 
+// Called under g_cs. An index can be reused after hotplug, and duplicate
+// model keys can trade places. Never replay a stale picker against a new list.
+static BOOL hubMatchesMonitors(const HubSnapshot *view) {
+    if(!view || g_monTotal>HUB_MAX_MONITORS || view->displayCount!=g_monTotal || view->selected!=g_monSel ||
+       g_monSel<0 || g_monSel>=g_monTotal || _wcsicmp(view->key,g_mons[g_monSel].key))return FALSE;
+    for(int i=0;i<g_monTotal;i++) {
+        const MON_INFO *mon=&g_mons[i];
+        if(view->monitorHandles[i]!=mon->hmon || view->monitorHidden[i]!=mon->isHidden ||
+           _wcsicmp(view->monitorKeys[i],mon->key) ||
+           _wcsicmp(view->monitorDevices[i],mon->devName))return FALSE;
+    }
+    return TRUE;
+}
+
 static void hubAction(int action,DWORD value,const HubSnapshot *view) {
     switch(action) {
-    case HUB_LINK: openSettings(TRUE);return;
-    case HUB_SETTINGS: openSettings(FALSE);return;
+    case HUB_LINK: openSettings(STAB_LINK);return;
+    case HUB_SETTINGS: openSettings(STAB_HUB);return;
+    case HUB_DISPLAY_SETTINGS: openSettings(STAB_DISPLAY);return;
     case HUB_CLASSIC: g_hasAnchor=FALSE;showMenu();return;
     case HUB_CLIP: {
         char binding[33];
@@ -2747,13 +2834,16 @@ static void hubAction(int action,DWORD value,const HubSnapshot *view) {
             }
         return;
     }
+    case HUB_SELECT_MONITOR:
     case HUB_CYCLE:
     case HUB_INPUT:
     case HUB_RESTORE:
         EnterCriticalSection(&g_cs);
-        if(view->selected!=g_monSel || g_monSel<0 || g_monSel>=g_monTotal ||
-           _wcsicmp(g_mons[g_monSel].key,view->key)) {
+        if(!hubMatchesMonitors(view) ||
+           (action==HUB_SELECT_MONITOR && value>=(DWORD)g_monTotal)) {
             notice(L"显示器发生变化，请重新选择。");
+        } else if(action==HUB_SELECT_MONITOR) {
+            handleCommand(ID_MON_BASE+(int)value);
         } else if(action==HUB_CYCLE && g_monTotal>1) {
             handleCommand(ID_MON_BASE+(g_monSel+1)%g_monTotal);
         } else if(action==HUB_INPUT && knownInput(g_monSel,value)) {
@@ -2781,6 +2871,9 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
 
     switch (msg) {
+    case WM_HANDOFF_STATUS:
+        refreshSettings();
+        return 0;
     case WM_CLIPHUD:
         ClipHud_Dispatch();
         return 0;
@@ -2863,7 +2956,7 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     MessageBoxW(g_hwnd, L"当前已是最新版本。", APP_TITLE, MB_OK | MB_ICONINFORMATION);
                 } else {
                     int r = MessageBoxW(g_hwnd,
-                        L"暂时无法通过主、备用通道检查 Beta 版更新，请稍后重试。\n\n"
+                        L"暂时无法通过主、备用通道检查更新，请稍后重试。\n\n"
                         L"要在浏览器中打开 Releases 页面手动查看吗？",
                         APP_TITLE, MB_YESNO | MB_ICONWARNING);
                     if (r == IDYES) {
@@ -2981,6 +3074,7 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if(wp==PBT_APMSUSPEND || wp==PBT_APMRESUMEAUTOMATIC)pauseClipboard();
         // Fall through: power and display changes both invalidate DDC handles.
     case WM_DISPLAYCHANGE:
+        HandoffResetGesture();
         Hub_Dismiss();
         InterlockedExchange(&g_rescan,1);SetEvent(g_evtWork);return TRUE;
     case WM_POPUP_RESULT:
@@ -3006,11 +3100,13 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         refreshIcon();
         return 0;
 
+    case WM_DPICHANGED:
     case WM_THEMECHANGED:
         refreshIcon();
         return 0;
 
     case WM_DESTROY: {
+        HandoffShutdown();
         Hub_Shutdown();
         pauseClipboard();
         ClipHud_Shutdown();
@@ -3193,8 +3289,9 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow) {
     if (!g_hwnd) return 1;
     ClipHud_Init(g_hwnd,hudMonitor);
     hubAvailable=Hub_Init(g_hwnd,readHub,hubAction,hudMonitor);
+    HandoffInit(g_hwnd,WM_HANDOFF_STATUS);
 
-    g_icon = buildIcon(32);
+    g_icon = buildIcon();
     if (!addTrayIcon()) {
         dbglog("启动时注册托盘图标失败，开启定时重试");
         SetTimer(g_hwnd, TIMER_TRAY_RETRY, 2000, NULL);

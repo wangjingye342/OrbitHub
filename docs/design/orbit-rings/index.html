@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Orbit Hub · 星环标志提案</title>
+<link rel="icon" href="favicon.svg">
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#eff1f5;color:#20242a;font:14px/1.4 "Segoe UI Variable","Segoe UI","PingFang SC","Microsoft YaHei UI",sans-serif}
+header,footer,main{max-width:928px;margin:auto}
+header,footer{display:flex;align-items:center;justify-content:space-between;padding:24px;gap:12px}
+a{display:inline-flex;align-items:center;gap:7px;color:inherit;font-size:19px;font-weight:600;letter-spacing:-.5px;text-decoration:none}
+header span,footer span{font-size:12px;color:#535f72}
+img{display:block}
+main{display:grid;grid-template-columns:repeat(3,1fr);gap:1px}
+section{text-align:center;background:white;min-width:0}
+h2{font-size:14px;font-weight:500;margin:0;padding:22px 0 0}
+.row{display:flex;align-items:center;justify-content:center;gap:21px;padding:23px 4px}
+.dark{background:#212328;color:#f3f5f8}
+.dark img{filter:invert(97%)}
+.large{padding:35px 0 12px}
+.small span{display:grid;justify-items:center;align-items:center;height:32px;width:32px}
+.small img:nth-child(2){width:24px}
+.stamp{padding:14px 0 34px}
+.stamp a{font-size:24px}
+@media(max-width:580px){header,footer{padding:16px}main{grid-template-columns:1fr}.large{padding:17px 0 0}.large img{width:88px}.row{gap:24px}.stamp{padding:4px 0 22px}}
+</style>
+</head>
+<body id="top">
+<header><a href="#top"><img src="mark.svg" width="29" alt="">Orbit Hub</a><span>标志设计提案</span></header>
+<main></main>
+<footer><a href="#top"><img src="mark.svg" width="25" alt="">Orbit Hub</a><span>16 · 24 · 32 px</span></footer>
+<script>
+const main=document.querySelector("main");
+for(const [name,file] of [["星环","mark"],["轨道 O","orbit-o"],["掠影","arc"]]){
+  const section=document.createElement("section");
+  const heading=document.createElement("h2");
+  heading.textContent=name;
+  section.append(heading);
+  function mark(size){
+    const image=document.createElement("img");
+    image.src=file+".svg";image.alt="";image.width=size;image.height=size;
+    return image;
+  }
+  function row(s){
+    const block=document.createElement("div");
+    block.className="row "+s;
+    section.append(block);
+    return block;
+  }
+  row("large").append(mark(132));
+  for(const mode of ["small","small dark"]){
+    const block=row(mode);
+    for(const size of [16,24,32]){
+      const cell=document.createElement("span");
+      cell.append(mark(size));block.append(cell);
+    }
+  }
+  const link=document.createElement("a");link.href=file+".svg";link.append(mark(38),"Orbit Hub");
+  row("stamp dark").append(link);
+  main.append(section);
+}
+</script>
+</body></html>

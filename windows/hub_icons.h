@@ -17,6 +17,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include "../shared/hub_icon_fit.h"
 
 namespace HubIcons {
 namespace detail {
@@ -55,14 +56,30 @@ inline HICON association(const std::wstring &ext) {
 }
 
 constexpr int side=48;
-using Pixels=std::array<DWORD,side*side>;
-using Image=std::shared_ptr<Pixels>;
+struct Raster {
+    std::array<DWORD,side*side> pixels;
+    Gdiplus::RectF source, destination;
+
+    // Measure BGRA once on the worker. Clip the full canvas to the icon
+    // slot here, so a magnified shadow cannot bleed into a neighboring key.
+    void measure() {
+        const auto alpha=reinterpret_cast<const BYTE *>(pixels.data())+3;
+        const auto fit=mi_hub_icon_fit(alpha,side,side,side*4,4);
+        const double x=std::max(0.,fit.x), y=std::max(0.,fit.y);
+        const double w=std::min(1.,fit.x+fit.side)-x, h=std::min(1.,fit.y+fit.side)-y;
+        destination=Gdiplus::RectF(float(x),float(y),float(w),float(h));
+        const double scale=side/fit.side;
+        source=Gdiplus::RectF(float((x-fit.x)*scale),float((y-fit.y)*scale),float(w*scale),float(h*scale));
+    }
+};
+using Image=std::shared_ptr<Raster>;
 
 // Drawing onto black and white recovers premultiplied RGB and alpha for
 // both modern icons and legacy AND masks. Bitmap(HICON) can lose alpha,
 // leaving a black rectangle when composited onto a dark layered window.
 inline Image load(const std::wstring &ext) {
-    auto result=std::make_shared<Pixels>();
+    auto result=std::make_shared<Raster>();
+    auto &pixels=result->pixels;
     HICON icon=association(ext);
     if(!icon)return {};
     HDC dc=CreateCompatibleDC(nullptr);
@@ -77,12 +94,12 @@ inline Image load(const std::wstring &ext) {
     auto old=dib?SelectObject(dc,dib):nullptr;
     bool visible=false;
     if(old && old!=HGDI_ERROR && bits) {
-        auto black=static_cast<DWORD *>(bits),white=black+result->size();
+        auto black=static_cast<DWORD *>(bits),white=black+pixels.size();
         std::fill(black,white,0xff000000u);
-        std::fill_n(white,result->size(),0xffffffffu);
+        std::fill_n(white,pixels.size(),0xffffffffu);
         if(DrawIconEx(dc,0,0,icon,side,side,0,nullptr,DI_NORMAL) &&
            DrawIconEx(dc,0,side,icon,side,side,0,nullptr,DI_NORMAL) && GdiFlush()) {
-            for(size_t i=0;i<result->size();++i) {
+            for(size_t i=0;i<pixels.size();++i) {
                 int delta=0;
                 for(int shift:{0,8,16})
                     delta+=int((white[i]>>shift)&255)-int((black[i]>>shift)&255);
@@ -90,7 +107,7 @@ inline Image load(const std::wstring &ext) {
                 DWORD pixel=alpha<<24;
                 for(int shift:{0,8,16})
                     pixel|=std::min(alpha,(black[i]>>shift)&255)<<shift;
-                (*result)[i]=pixel;
+                pixels[i]=pixel;
                 visible|=alpha!=0;
             }
         }
@@ -99,7 +116,9 @@ inline Image load(const std::wstring &ext) {
     if(dib)DeleteObject(dib);
     if(dc)DeleteDC(dc);
     DestroyIcon(icon);
-    return visible?result:Image{};
+    if(!visible)return {};
+    result->measure();
+    return result;
 }
 
 struct Entry {
@@ -119,7 +138,7 @@ inline std::shared_ptr<Cache> &owner() {
 }
 
 // At most one job drains outstanding requests for the current panel.
-// Workers hold no GDI+ objects, window handles or references to shelf data.
+// Workers hold no GDI+ resources, window handles or references to shelf data.
 inline DWORD WINAPI worker(void *raw) {
     std::unique_ptr<std::shared_ptr<Cache>> job(static_cast<std::shared_ptr<Cache> *>(raw));
     auto &cache=**job;
@@ -182,18 +201,20 @@ inline bool ready(const std::wstring &path) {return bool(detail::request(path));
 
 inline bool draw(Gdiplus::Graphics &g,const std::wstring &path,Gdiplus::RectF box) {
     if(box.IsEmptyArea())return false;
-    auto pixels=detail::request(path);
-    if(!pixels)return false;
+    auto raster=detail::request(path);
+    if(!raster)return false;
     using namespace Gdiplus;
     constexpr int n=detail::side;
-    Bitmap image(n,n,n*4,PixelFormat32bppPARGB,reinterpret_cast<BYTE *>(pixels->data()));
+    Bitmap image(n,n,n*4,PixelFormat32bppPARGB,reinterpret_cast<BYTE *>(raster->pixels.data()));
     if(image.GetLastStatus()!=Ok)return false;
     const float size=std::min(box.Width,box.Height);
-    RectF target(box.X+(box.Width-size)/2,box.Y+(box.Height-size)/2,size,size);
+    const auto &dst=raster->destination, &src=raster->source;
+    RectF target(box.X+(box.Width-size)/2+dst.X*size,box.Y+(box.Height-size)/2+dst.Y*size,
+                 dst.Width*size,dst.Height*size);
     auto state=g.Save();
     g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
     g.SetPixelOffsetMode(PixelOffsetModeHalf);
-    auto status=g.DrawImage(&image,target,0.f,0.f,float(n),float(n),UnitPixel);
+    auto status=g.DrawImage(&image,target,src.X,src.Y,src.Width,src.Height,UnitPixel);
     g.Restore(state);
     return status==Ok;
 }

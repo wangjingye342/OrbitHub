@@ -3,6 +3,7 @@
 #include "clipboard.h"
 #include "shelf.h"
 #include "hub_layout.h"
+#include "handoff.h"
 #ifdef __APPLE__
 #include "clip_png.h"
 #endif

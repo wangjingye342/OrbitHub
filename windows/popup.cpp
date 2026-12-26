@@ -6,10 +6,14 @@
 #include <stdio.h>
 #include "popup.h"
 #include "glass.h"
+#include "motion_clock.h"
+#include "orbit_mark.h"
 using namespace Gdiplus;
 using namespace Glass;
 
 static HWND popup, ownerWindow;
+static OrbitMotion::FrameClock popupFrames;
+static constexpr UINT popupFrameMessage=WM_APP+0x388;
 static bool initialized, dark, motionOn, translucency;
 static const int W=368, margin=18;
 static constexpr float ultrawideScale=400.f/W;
@@ -25,7 +29,7 @@ struct Panel {
     DWORD local,peer;
     WCHAR title[64];
     float scale,appear,hover[8],focusX,focusY,monitorX;
-    DWORD started,last;
+    double started,last;
     RectF rect(int id)const {
         if(id>=segBase && id<segBase+count) {
             int i=id-segBase;
@@ -96,8 +100,8 @@ static void paintPanel(Graphics &g) {
         SolidBrush shade(rgb(0x051433,(BYTE)(7-j*.55f)));g.FillPath(&shade,&p);
     }
     background(g,RectF(.6f,.6f,W-1.2f,h-1.2f),18,dark,translucency);
-    mark(g,13,10,32);
-    label(g,L"OrbitHub",RectF(48,9,170,34),15,ink,true,StringAlignmentNear,L"Segoe UI");
+    OrbitMark::draw(g,29.f,26.f,23.f,ink);
+    label(g,L"Orbit Hub",RectF(44,9,167,34),15,ink,true,StringAlignmentNear,L"Segoe UI");
     if(ui.hot==statusPill)flat(g,ui.rect(statusPill),8,rgb(dark?0xffffff:0x101014,14));
     SolidBrush dot(rgb(ui.online?(dark?0x4cedb7:0x009872):(ui.shared?0xf39d39:0x8498b5)));
     g.FillEllipse(&dot,W-91,23,6,6);
@@ -178,7 +182,7 @@ static void render(){
     SelectObject(mem,old);DeleteDC(mem);DeleteObject(bitmap);ReleaseDC(NULL,dc);
 }
 static void animate(){
-    DWORD now=GetTickCount();
+    const double now=OrbitMotion::nowMs();
     float t=motionOn?fminf((now-ui.started)/185.f,1):1;
     ui.appear=1-powf(1-t,3);
     float fraction=motionOn?1-expf(-(float)(now-ui.last)/48.f):1;
@@ -194,7 +198,9 @@ static void animate(){
         RectF r=ui.rect(segBase+ui.focus);approach(ui.focusX,r.X);approach(ui.focusY,r.Y);
     }
     render();
-    if(more)SetTimer(popup,1,15,NULL);else KillTimer(popup,1);
+    if(more) {
+        if(!popupFrames.request(popup,popupFrameMessage))SetTimer(popup,1,15,NULL);
+    } else {popupFrames.stop();KillTimer(popup,1);}
 }
 static void choose(int id){
     int command=0;
@@ -215,7 +221,7 @@ static LRESULT CALLBACK popupProc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
             int id=msg==WM_MOUSELEAVE?-1:ui.hit(GET_X_LPARAM(lp),GET_Y_LPARAM(lp));
             if(id!=ui.hot){
                 TRACKMOUSEEVENT ev={sizeof ev,TME_LEAVE,h,0};TrackMouseEvent(&ev);
-                ui.hot=id;animate();
+                ui.hot=id;ui.last=OrbitMotion::nowMs();animate();
             }
             SetCursor(LoadCursorW(NULL,MAKEINTRESOURCEW(id<0?32512:32649)));return 0;
         }
@@ -238,15 +244,16 @@ static LRESULT CALLBACK popupProc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
                 int step=wp==VK_LEFT?-1:wp==VK_RIGHT?1:wp==VK_UP?-2:2;
                 int next=cur<0?(step<0?ui.count-1:0):(cur+step+ui.count*2)%ui.count;
                 if(ui.focus<0){
-                    RectF r=ui.rect(segBase+(cur<0?next:cur));ui.focusX=r.X;ui.focusY=r.Y;ui.last=GetTickCount();
+                    RectF r=ui.rect(segBase+(cur<0?next:cur));ui.focusX=r.X;ui.focusY=r.Y;ui.last=OrbitMotion::nowMs();
                 }
                 ui.focus=next;animate();return 0;
             }
             break;
         }
-        case WM_TIMER:animate();return 0;
+        case popupFrameMessage:if(popupFrames.consume(wp))animate();return 0;
+        case WM_TIMER:if(wp==1)animate();return 0;
         case WM_ACTIVATE:if(LOWORD(wp)==WA_INACTIVE)DestroyWindow(h);return 0;
-        case WM_DESTROY:KillTimer(h,1);if(h==popup)popup=NULL;return 0;
+        case WM_DESTROY:KillTimer(h,1);if(h==popup){popupFrames.shutdown();popup=NULL;}return 0;
     }
     return DefWindowProcW(h,msg,wp,lp);
 }
@@ -276,7 +283,7 @@ static void layout(const PopupItem *mons,int n,int selected,const PopupItem *ite
     ui.monitorX=(float)ui.mon;
     ui.heroY=n>1?93:44;ui.gridY=ui.heroY+70;
     ui.footerY=ui.gridY+((ui.count+1)/2)*57+11;ui.height=ui.footerY+42;
-    ui.started=ui.last=GetTickCount();
+    ui.started=ui.last=OrbitMotion::nowMs();
 }
 void PopupShow(HWND owner,POINT pt,const PopupItem *mons,int n,int selected,const PopupItem *items,int count,
                DWORD code,BOOL ok,BOOL recovery,DWORD local,DWORD peer,BOOL shared,BOOL online){
@@ -302,7 +309,9 @@ void PopupShow(HWND owner,POINT pt,const PopupItem *mons,int n,int selected,cons
     }else popup=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_TOPMOST|WS_EX_LAYERED,L"MISPopupWnd",L"",WS_POPUP,
                           pt.x,pt.y,1,1,owner,NULL,GetModuleHandleW(NULL),NULL);
     if(!popup)return;
-    MONITORINFO mi={sizeof mi};GetMonitorInfoW(MonitorFromPoint(pt,MONITOR_DEFAULTTONEAREST),&mi);
+    const HMONITOR monitor=MonitorFromPoint(pt,MONITOR_DEFAULTTONEAREST);
+    if(motionOn)popupFrames.configure(monitor);
+    MONITORINFO mi={sizeof mi};GetMonitorInfoW(monitor,&mi);
     RECT area=mi.rcWork;
     ui.scale=popupScale(mi.rcMonitor,GetDpiForWindow(popup));
     ui.scale=fminf(ui.scale,fminf((area.right-area.left)/(float)(W+2*margin),(area.bottom-area.top)/(float)(ui.height+2*margin)));

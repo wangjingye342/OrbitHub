@@ -1,5 +1,6 @@
 import Cocoa
 import Carbon
+import ApplicationServices
 import QuartzCore
 import UniformTypeIdentifiers
 
@@ -36,33 +37,41 @@ enum HubHover: Int, CaseIterable {
     }
 }
 
+enum HubTriggerSize: Int, CaseIterable {
+    case small, standard, large, extraLarge
+    var label: String { ["小", "标准", "大", "超大"][rawValue] }
+    var size: NSSize {
+        switch self {
+        case .small: return NSSize(width:132, height:3)
+        case .standard: return NSSize(width:240, height:7)
+        case .large: return NSSize(width:360, height:12)
+        case .extraLarge: return NSSize(width:520, height:18)
+        }
+    }
+}
+
 // IDs and layout geometry are shared with Win32. Only the enabled items
 // are stored, in visual order. An intentionally empty layout stays empty.
 enum HubModule: Int32, CaseIterable {
     case shelf = 1, display, clipboard, device, capacity
-    var page: HubPage? {
-        switch self {
-        case .shelf, .capacity: return .shelf
-        case .display: return .display
-        case .clipboard: return .clipboard
-        case .device: return nil
-        }
-    }
     var label: String {
         switch self {
+        case .shelf: return "暂存区"
+        case .display: return "显示器"
+        case .clipboard: return "剪贴板"
         case .device: return "设备"
         case .capacity: return "暂存容量"
-        default: return page?.label ?? ""
         }
     }
     var symbol: String {
         switch self {
+        case .shelf: return "tray"
+        case .display: return "display"
+        case .clipboard: return "doc.on.clipboard"
         case .device: return "laptopcomputer"
         case .capacity: return "internaldrive"
-        default: return page?.symbol ?? "square"
         }
     }
-    var action: HubAction { page.map(HubAction.page) ?? .connection }
 }
 
 struct HubModules: Equatable {
@@ -71,8 +80,8 @@ struct HubModules: Equatable {
     var visible: [HubModule] {
         (0..<mi_hub_count(order)).compactMap { HubModule(rawValue: mi_hub_id(order, $0)) }
     }
-    func geometry(available: CGFloat) -> MIHubLayout {
-        mi_hub_layout(order, shelfUnits, Double(available))
+    func geometry(available: CGFloat, inputCount: Int = 4) -> MIHubLayout {
+        mi_hub_layout_for_inputs(order, shelfUnits, Double(available), Int32(inputCount))
     }
 }
 
@@ -84,6 +93,26 @@ struct HubPreferences {
         get { HubHover(rawValue: defaults.integer(forKey: "Hub.Hover")) ?? .automatic }
         nonmutating set { defaults.set(newValue.rawValue, forKey: "Hub.Hover") }
     }
+    var triggerSize: HubTriggerSize {
+        get {
+            guard let value = defaults.object(forKey:"Hub.TriggerSize") as? Int else { return .standard }
+            return HubTriggerSize(rawValue:value) ?? .standard
+        }
+        nonmutating set { defaults.set(newValue.rawValue, forKey:"Hub.TriggerSize") }
+    }
+    // An empty selection follows every screen, including newly attached ones.
+    // Labels are for the offline menu only. Never match by name or index.
+    var triggerScreens: [String:String] {
+        get { defaults.dictionary(forKey:"Hub.TriggerScreens") as? [String:String] ?? [:] }
+        nonmutating set { defaults.set(newValue, forKey:"Hub.TriggerScreens") }
+    }
+    func toggleTrigger(key:String, title:String) {
+        var selected = triggerScreens
+        // An empty selection explicitly means all displays, including future ones.
+        if selected.count == 1 && selected[key] != nil { return }
+        if selected.removeValue(forKey:key) == nil { selected[key] = title }
+        triggerScreens = selected
+    }
     var shortcut: HubShortcut {
         get { HubShortcut(rawValue: defaults.integer(forKey: "Hub.Shortcut")) ?? .space }
         nonmutating set { defaults.set(newValue.rawValue, forKey: "Hub.Shortcut") }
@@ -92,11 +121,6 @@ struct HubPreferences {
         get { !defaults.bool(forKey: "Hub.MenuHidden") }
         nonmutating set { defaults.set(!newValue, forKey: "Hub.MenuHidden") }
     }
-    var page: HubPage {
-        get { HubPage(rawValue: defaults.string(forKey: "Hub.Page") ?? "") ?? .shelf }
-        nonmutating set { defaults.set(newValue.rawValue, forKey: "Hub.Page") }
-    }
-
     var modules: HubModules {
         get {
             let stored = defaults.object(forKey: "Hub.ModuleOrder") as? NSNumber
@@ -111,17 +135,18 @@ struct HubPreferences {
     }
 
     // A hidden menu icon is safe only while there is another working entry.
-    func needsIcon(hotKeyAvailable: Bool, hasNotch: Bool) -> Bool {
+    func needsIcon(hotKeyAvailable: Bool, hasTrigger: Bool) -> Bool {
         if showMenu { return true }
         if shortcut != .off && !hotKeyAvailable { return true }
-        return !hotKeyAvailable && (hover == .off || (hover == .notch && !hasNotch))
+        return !hotKeyAvailable && (hover == .off || !hasTrigger)
     }
 }
 
-// Register just one shortcut, without observing other apps' keystrokes.
-private final class HubHotKey {
+// Register only the selected shortcut, without observing other apps' keys.
+final class HubHotKey {
     private var slot: EventHotKeyRef?
     private var handler: EventHandlerRef?
+    private var identity: UInt32 = 0
     var action: (() -> Void)?
     var registered: Bool { slot != nil }
 
@@ -136,22 +161,38 @@ private final class HubHotKey {
     func apply(_ shortcut: HubShortcut) {
         stop()
         guard let key = shortcut.key else { return }
-        let id = EventHotKeyID(signature: 0x4d494855, id: 1)
+        register(key:key, identity:1, kind:UInt32(kEventHotKeyPressed))
+    }
+    func applyHandoff(_ binding:HandoffBinding) {
+        stop()
+        guard binding.validDirect, let key = binding.key else { return }
+        var flags: UInt32 = 0
+        if binding.modifiers.contains(.control) { flags |= UInt32(controlKey) }
+        if binding.modifiers.contains(.option) { flags |= UInt32(optionKey) }
+        if binding.modifiers.contains(.command) { flags |= UInt32(cmdKey) }
+        if binding.modifiers.contains(.shift) { flags |= UInt32(shiftKey) }
+        register(key:UInt32(key), identity:2, kind:UInt32(kEventHotKeyReleased), flags:flags)
+    }
+    private func register(key:UInt32, identity:UInt32, kind:UInt32,
+                          flags:UInt32 = UInt32(controlKey | optionKey)) {
+        self.identity = identity
+        let id = EventHotKeyID(signature: 0x4d494855, id: identity)
         var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard),
-                                 eventKind: UInt32(kEventHotKeyPressed))
+                                 eventKind: kind)
         let installed = InstallEventHandler(GetApplicationEventTarget(), { _, event, context in
             guard let event, let context else { return OSStatus(eventNotHandledErr) }
             var pressed = EventHotKeyID()
             guard GetEventParameter(event, EventParamName(kEventParamDirectObject),
                                     EventParamType(typeEventHotKeyID), nil,
                                     numericCast(MemoryLayout<EventHotKeyID>.size), nil, &pressed) == noErr,
-                  pressed.signature == 0x4d494855, pressed.id == 1 else { return OSStatus(eventNotHandledErr) }
+                  pressed.signature == 0x4d494855 else { return OSStatus(eventNotHandledErr) }
             let owner = Unmanaged<HubHotKey>.fromOpaque(context).takeUnretainedValue()
+            guard owner.identity == pressed.id else { return OSStatus(eventNotHandledErr) }
             DispatchQueue.main.async { [weak owner] in owner?.action?() }
             return noErr
         }, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), &handler)
         guard installed == noErr,
-              RegisterEventHotKey(key, UInt32(controlKey | optionKey), id, GetApplicationEventTarget(), 0, &slot) == noErr
+              RegisterEventHotKey(key, flags, id, GetApplicationEventTarget(), 0, &slot) == noErr
         else { stop(); return }
     }
 }
@@ -163,43 +204,49 @@ struct HubAnchor {
     let camera: NSRect?
     private let enlarged: Bool
     private(set) var layout: MIHubLayout
-    func configured(_ modules: HubModules) -> HubAnchor {
+    func configured(_ modules: HubModules, inputCount: Int = 4) -> HubAnchor {
         var copy = self
-        copy.layout = modules.geometry(available: frame.width / (enlarged ? 1.08 : 1))
+        copy.layout = modules.geometry(available: frame.width / (enlarged ? 1.08 : 1), inputCount:inputCount)
+        return copy
+    }
+    fileprivate func sized(_ displayWidth: Double) -> HubAnchor {
+        var copy = self
+        let available = Double(frame.width / (enlarged ? 1.08 : 1))
+        copy.layout = mi_hub_layout_sized(layout.order,layout.shelfUnits,available,layout.inputs,displayWidth)
         return copy
     }
     var center: CGFloat { camera?.midX ?? frame.midX }
-    var topPadding: CGFloat {
+    // Reserve the real camera strip, including on scaled desktops. The
+    // interaction rail is always entirely below that strip.
+    var moduleInset: CGFloat {
         guard let camera else { return 0 }
-        // The two wings leave the whole central strip clear on a MacBook.
-        // Put the title below the cutout on compact scaled desktops.
-        if camera.width > canvasWidth - 320 || frame.width < canvasWidth {
-            return ceil(camera.height * max(1, canvasWidth/frame.width))
-        }
-        // The first symbols start at y=45. Normal 32–38pt cutouts fit
-        // between the two wings without adding an extra menu bar height.
-        return max(0, camera.height-40)
+        return ceil(camera.height * max(1,canvasWidth/frame.width))
     }
-    private var canvasWidth: CGFloat { CGFloat(layout.width) }
-    var canvas: NSRect { logicalFrame(0) }
-    var window: NSRect { panelFrame(0) }
-    func logicalFrame(_ expanded: CGFloat) -> NSRect {
-        NSRect(x: 0, y: 0, width: canvasWidth,
-               height: HubSurface.height + topPadding + expanded * HubSurface.detailHeight)
+    // The shoulders curve out into the menu bar. Give them their own space
+    // outside the shared body so they never eat into the visible margins.
+    private var canvasWidth: CGFloat { CGFloat(layout.width) + 2*HubRail.shoulder }
+    var canvas: NSRect {
+        NSRect(x: 0, y: 0, width: canvasWidth, height: HubSurface.height + moduleInset)
     }
-    func panelFrame(_ expanded: CGFloat) -> NSRect {
+    var window: NSRect {
         // Scale the entire logical canvas, including drag and hit geometry.
         let scale = min(enlarged ? 1.08 : 1,frame.width/canvasWidth)
         let size = NSSize(width: (canvas.width*scale/2).rounded()*2,
-                          height: (logicalFrame(expanded).height*scale).rounded())
+                          height: (canvas.height*scale).rounded())
         let x = min(max(frame.minX, center - size.width/2), frame.maxX - size.width)
         return NSRect(x: x.rounded(), y: frame.maxY-size.height, width: size.width, height: size.height)
     }
-    func hit(_ point: NSPoint, mode: HubHover) -> Bool {
+    func hit(_ point: NSPoint, mode: HubHover, size: HubTriggerSize = .standard) -> Bool {
         guard mode != .off, point.x >= frame.minX, point.x < frame.maxX,
-              point.y >= frame.minY, point.y <= frame.maxY else { return false }
-        if let camera { return camera.insetBy(dx: -7, dy: -3).contains(point) }
-        return mode == .automatic && abs(point.x-center) <= 68 && point.y >= frame.maxY-6
+              point.y > frame.minY, point.y <= frame.maxY else { return false }
+        if mode == .notch && camera == nil { return false }
+        // The physical notch remains usable even on the smallest setting.
+        // Widen only the strip at the top so menu items below stay reachable.
+        if let camera, camera.insetBy(dx:-7, dy:-3).contains(point) { return true }
+        let extent = size.size
+        let span = min(extent.width, frame.width)
+        let start = min(max(frame.minX, center - span/2), frame.maxX - span)
+        return point.x >= start && point.x < start+span && point.y >= frame.maxY-extent.height
     }
     static func screen(at point: NSPoint) -> NSScreen? {
         // At the very top AppKit can report y == maxY, which the usual
@@ -231,6 +278,40 @@ struct HubAnchor {
     }
 }
 
+// Resolve persistent identities only on configuration or topology changes.
+// CGDirectDisplayID is session-local. The display UUID survives reordering.
+struct HubTriggerScreen {
+    let id: CGDirectDisplayID?
+    let key: String?
+    let name: String
+    let anchor: HubAnchor
+
+    static func connected() -> [HubTriggerScreen] {
+        let screens = NSScreen.screens
+        let ids = screens.map { ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value }
+        let keys = ids.map { number -> String? in
+            guard let number else { return nil }
+            if let uuid = CGDisplayCreateUUIDFromDisplayID(number)?.takeRetainedValue(),
+               let text = CFUUIDCreateString(nil, uuid) { return text as String }
+            if CGDisplayIsBuiltin(number) != 0 { return "builtin" }
+            guard CGDisplaySerialNumber(number) != 0 else { return nil }
+            return "serial-\(CGDisplayVendorNumber(number))-\(CGDisplayModelNumber(number))-\(CGDisplaySerialNumber(number))"
+        }
+        return screens.enumerated().map { index,screen in
+            let name = screen.localizedName
+            let duplicate = screens.indices.contains { $0 != index && screens[$0].localizedName == name }
+            let unique = !keys.indices.contains { $0 != index && keys[$0] == keys[index] }
+            return HubTriggerScreen(id:ids[index], key:unique ? keys[index] : nil,
+                                    name:duplicate ? "\(index+1) · " + name : name,
+                                    anchor:HubAnchor(screen))
+        }
+    }
+    func matches(_ selected:[String:String], mode:HubHover) -> Bool {
+        guard mode != .off && (mode != .notch || anchor.camera != nil) else { return false }
+        return selected.isEmpty || key.map { selected[$0] != nil } == true
+    }
+}
+
 // MARK: - Shelf and group consent
 
 struct HubFile: Equatable {
@@ -239,17 +320,58 @@ struct HubFile: Equatable {
     let path: String
     let size: UInt64
     var url: URL { URL(fileURLWithPath: path, isDirectory: false) }
+    var sizeLabel: String {
+        switch size {
+        case 0..<1024: return "\(size) B"
+        case 1024..<1048576: return String(format:"%.0f KB",Double(size)/1024)
+        case 1048576..<1073741824: return String(format:"%.1f MB",Double(size)/1048576)
+        default: return String(format:"%.1f GB",Double(size)/1073741824)
+        }
+    }
 }
 
 // The local copy retains its filename. Ask Finder for its real document
 // icon, with a type-only fallback for missing and synthetic preview files.
 // This cache is process-local, bounded and never part of the wire format.
-private enum HubFileIcons {
-    static let cache: NSCache<NSString, NSImage> = {
+enum HubFileIcons {
+    private static let cache: NSCache<NSString, NSImage> = {
         let cache = NSCache<NSString, NSImage>()
         cache.countLimit = 128
         return cache
     }()
+    // Sample the visible body once per cache entry. Keep the original
+    // multi-resolution image for AppKit to draw on each destination screen.
+    static func normalized(_ image: NSImage) -> NSImage {
+        let side = CGFloat(MI_HUB_ICON_CANVAS)
+        let pixels = Int(MI_HUB_ICON_CANVAS) * 2
+        guard image.isValid, image.size.width > 0, image.size.height > 0,
+              let context = CGContext(data:nil,width:pixels,height:pixels,bitsPerComponent:8,
+                                      bytesPerRow:pixels*4,space:CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo:CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue),
+              let data = context.data else { return image }
+        let scale = side / max(image.size.width,image.size.height)
+        let w = image.size.width*scale, h = image.size.height*scale
+        let source = NSRect(x:(side-w)/2,y:(side-h)/2,width:w,height:h)
+        context.clear(CGRect(x:0,y:0,width:CGFloat(pixels),height:CGFloat(pixels)))
+        // Top-left origin, just like the shelf and the shared alpha scan.
+        context.translateBy(x:0,y:CGFloat(pixels))
+        context.scaleBy(x:2,y:-2)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext:context,flipped:true)
+        image.draw(in:source,from:.zero,operation:.sourceOver,fraction:1,respectFlipped:true,hints:nil)
+        NSGraphicsContext.restoreGraphicsState()
+        context.flush()
+        let alpha = data.assumingMemoryBound(to:UInt8.self).advanced(by:3)
+        let fit = mi_hub_icon_fit(alpha, Int32(pixels), Int32(pixels), Int32(context.bytesPerRow), 4)
+        let size = CGFloat(fit.side)
+        let target = NSRect(x:CGFloat(fit.x)*side+source.minX*size, y:CGFloat(fit.y)*side+source.minY*size,
+                            width:w*size,height:h*size)
+        return NSImage(size:NSSize(width:side,height:side),flipped:true) { bounds in
+            NSBezierPath(rect:bounds).addClip()
+            image.draw(in:target,from:.zero,operation:.sourceOver,fraction:1,respectFlipped:true,hints:nil)
+            return true
+        }
+    }
     static func image(_ file: HubFile) -> NSImage {
         let key = file.path as NSString
         if let cached = cache.object(forKey: key) { return cached }
@@ -263,8 +385,9 @@ private enum HubFileIcons {
             let type = UTType(filenameExtension: (file.name as NSString).pathExtension) ?? .data
             image = NSWorkspace.shared.icon(for: type)
         }
-        cache.setObject(image, forKey: key)
-        return image
+        let icon = normalized(image)
+        cache.setObject(icon, forKey: key)
+        return icon
     }
 }
 
@@ -462,26 +585,32 @@ final class HubShelf {
         }
         return accepted > 0
     }
-    func remove(_ item: HubFile) {
-        guard items.contains(item) else { return }
+    func remove(_ selection: [HubFile]) {
+        let files = selection.filter { items.contains($0) }
+        guard !files.isEmpty else { return }
+        let originalKey = key
         let alert = NSAlert()
-        alert.messageText = "移除暂存副本？"
-        alert.informativeText = mode == .local ? "原始文件会保留。" : "其他设备的暂存副本也将移除。原始文件和已拖出的文件会保留。"
+        alert.messageText = "移除 \(files.count) 个暂存副本？"
+        let names = files.prefix(3).map(\.name).joined(separator: "、")
+        let scope = mode == .local ? "原始文件会保留。" : "其他设备的暂存副本也将移除。原始文件和已拖出的文件会保留。"
+        alert.informativeText = names + (files.count > 3 ? " 等" : "") + "\n" + scope
         alert.addButton(withTitle: "移除")
         alert.addButton(withTitle: "取消")
         alert.buttons.last?.keyEquivalent = "\u{1b}"
         NSApp.activate(ignoringOtherApps: true)
-        if alert.runModal() == .alertFirstButtonReturn && items.contains(item) {
-            _ = mi_shelf_remove(item.id)
-        }
+        guard alert.runModal() == .alertFirstButtonReturn, key == originalKey else { return }
+        refresh()
+        let current = files.filter { items.contains($0) }
+        var queued = 0
+        for file in current where mi_shelf_remove(file.id) != 0 { queued += 1 }
+        if queued < current.count { showImportMessage("仅 \(queued)/\(current.count) 项进入移除队列") }
     }
-
 
     private func invite() {
         guard keyAvailable else { return }
         let alert = NSAlert()
         alert.messageText = "邀请设备加入暂存区"
-        alert.informativeText = "在另一台电脑点齿轮，选择「工具台 → 管理共享 → 加入共享组」，输入下面的邀请密钥。持有密钥的同网设备能接收和移除组内所有暂存文件，请勿公开。"
+        alert.informativeText = "在另一台电脑点工具台左侧的星环，选择「工具台 → 管理共享 → 加入共享组」，输入下面的邀请密钥。持有密钥的同网设备能接收和移除组内所有暂存文件，请勿公开。"
         let code = NSTextField(labelWithString: key)
         code.font = .monospacedSystemFont(ofSize: 15, weight: .semibold)
         code.sizeToFit()
@@ -550,20 +679,12 @@ final class HubShelf {
 
 // MARK: - Tools and presentation state
 
-enum HubPage: String, CaseIterable {
-    case shelf, display, clipboard
-    var label: String {
+private extension ClipboardKind {
+    var hubLabel: String {
         switch self {
-        case .shelf: return "暂存区"
-        case .display: return "显示器"
-        case .clipboard: return "剪贴板"
-        }
-    }
-    var symbol: String {
-        switch self {
-        case .shelf: return "tray"
-        case .display: return "display"
-        case .clipboard: return "doc.on.clipboard"
+        case .image: return "图片"
+        case .text: return "文本"
+        case .files: return "文件"
         }
     }
 }
@@ -577,18 +698,224 @@ struct HubSnapshot {
     var shelfStatus = ""
     var importNotice: String?
     var clipStatus = ""
+    var currentClip: ClipboardKind?
     var canEnable = false
     var enabled: Int32 = 0
+
+    // The local type belongs in the header hint only. It must never
+    // influence the appearance or availability of a sync preference.
+    var clipHeaderHint: String {
+        guard let kind = currentClip else { return clipStatus }
+        return kind.hubLabel + (clipStatus.isEmpty ? "" : " · " + clipStatus)
+    }
+    // Link.online is based on fresh authenticated HELLO messages. The
+    // last advertised VCP value can persist, so require a unique physical
+    // display identity and a matching visible input before lighting it.
+    var onlinePeerCode: UInt16? {
+        guard online, model.shared, model.monitors.indices.contains(model.monIndex),
+              model.monitors.count == 1 || model.sharedMonitorIndex == model.monIndex,
+              let code = model.peerCode, code != 0, model.inputs.contains(where:{ $0.code == code }) else { return nil }
+        return code
+    }
+    var clipWarning: Bool {
+        !canEnable || ["权限","允许","失败","无法","检查","不可用","不足","不支持","上限","未开启","请更新","最多"]
+            .contains { clipStatus.contains($0) }
+    }
 }
 
 enum HubAction: Equatable {
-    case settings, connection, editLayout, dismiss, collapse, resume, add, clear(HubFile), export(HubFile)
-    case page(HubPage), monitor(Int), source(UInt16), mirror, toggle(ClipboardKind), browse(Int)
+    case settings, connection, editLayout, dismiss
+    case add, clear([HubFile]), export(HubFile), browse(Int), capacity
+    case monitor(Int), source(UInt16), mirror, inputs(Int), toggle(ClipboardKind)
+}
+
+// Compact geometry shared by connector selectors and independent switches.
+// All icon keys share a pitch. The board grows or shrinks by one key.
+enum HubRail {
+    static let height = CGFloat(MI_HUB_BAR_HEIGHT)
+    static let radius = CGFloat(MI_HUB_BAR_RADIUS)
+    static let keyHeight = CGFloat(MI_HUB_KEY_HEIGHT)
+    static let keyRadius = CGFloat(MI_HUB_KEY_RADIUS)
+    static let inset = CGFloat(MI_HUB_KEY_INSET)
+    static let pitch = CGFloat(MI_HUB_PITCH)
+    static let unit = CGFloat(MI_HUB_UNIT)
+    static let lampInset = CGFloat(MI_HUB_LAMP_INSET)
+    static let lampWidth = CGFloat(MI_HUB_LAMP_WIDTH)
+    static let leading = CGFloat(MI_HUB_LEADING)
+    static let trailing = CGFloat(MI_HUB_TRAILING)
+    static let margin = CGFloat(MI_HUB_MARGIN)
+    static let shoulder: CGFloat = 6
+    static let center = height/2
+    static let moduleTop = margin/2
+    static let moduleHeight = height-2*moduleTop
+    static let trackTop = height-margin/2-1
+    static let markSize = CGFloat(MI_HUB_MARK_SIZE)
+    static let clipScale = CGFloat(MI_HUB_CLIP_SCALE)
+    static let clipTint = CGFloat(MI_HUB_CLIP_TINT)
+    static let badgeOffset = CGPoint(x:9,y:-8.15)
+    // Only the glyph defines its centre; lamps and numbering are overlays.
+    static func glyphCenter(_ key: NSRect) -> CGPoint { CGPoint(x:key.midX,y:key.midY) }
+    static func board(_ slot:NSRect) -> NSRect {
+        NSRect(x:slot.minX+inset,y:slot.midY-keyHeight/2,width:slot.width-2*inset,height:keyHeight)
+    }
+    static func key(_ slot:NSRect, index:Int, count:Int) -> NSRect {
+        let row = board(slot)
+        guard index >= 0, index < count else { return .zero }
+        return NSRect(x:row.minX+CGFloat(index)*pitch,y:row.minY,width:pitch,height:row.height)
+    }
+    static func pageSize(_ count: Int) -> Int { count > 4 ? 3 : 4 }
+
+    // A wheel notch visits the adjacent boundary, including a one-port
+    // module and the shorter stop at the end of an overflowing strip.
+    static func wheelStop(_ layout: MIHubLayout, from offset: Double, forward: Bool) -> Double {
+        var previous = 0.0
+        for cell in 1...max(1,layout.units) {
+            let next = mi_hub_clamp(layout,mi_hub_prefix(layout,cell))
+            if forward && next > offset { return next }
+            if !forward && next >= offset { return previous }
+            previous = next
+        }
+        return forward ? layout.maxScroll : previous
+    }
+}
+
+// Resolve the physical socket from its configured title before falling
+// back to VCP codes. Some panels expose USB-C on the usual DP channel.
+struct HubPort: Equatable {
+    enum Family: Hashable { case dp, hdmi, usbC, dvi, vga, other }
+    let family: Family
+    var number: Int?
+    private static let pattern = try! NSRegularExpression(
+        pattern:#"(?i)(?<![a-z])(display[\s_‑–-]*port|dp|hdmi|usb[\s_‑–-]*c|type[\s_‑–-]*c|dvi|vga)(?![a-z])(?:[\s_#(‑–-]*([1-9])(?!\d|\.\d))?"#)
+    private static func type(of input: InputSource, titan: Bool) -> (Family,Int?) {
+        var named: Family?
+        for text in [input.title,input.short] {
+            let name = text as NSString
+            guard let match = pattern.firstMatch(in:text,range:NSRange(location:0,length:name.length)) else { continue }
+            let numbered = match.range(at:2).location != NSNotFound
+            let token = name.substring(with:match.range(at:1)).uppercased()
+            let family: Family
+            switch token {
+            case "VGA": family = .vga
+            case "DVI": family = .dvi
+            case "HDMI": family = .hdmi
+            case "DP": family = .dp
+            default: family = token.hasPrefix("DISPLAY") ? .dp : .usbC
+            }
+            if let named, named != family { break }
+            named = family
+            if numbered { return (family,Int(name.substring(with:match.range(at:2)))) }
+        }
+        if let named { return (named,nil) }
+        switch input.code {
+        case 1,2: return (.vga,nil)
+        case 3,4: return (.dvi,nil)
+        case 15 where titan: return (.usbC,nil)
+        case 15,16: return (.dp,nil)
+        case 17,18: return (.hdmi,nil)
+        case 0x100: return (.usbC,nil)
+        default: return (.other,nil)
+        }
+    }
+    static func resolve(_ model: PanelModel, monitorKey: String = "") -> [HubPort] {
+        let title = model.headerTitle.uppercased()
+        let titan = monitorKey.uppercased() == "LHC907D" || title.contains("LHC907D") || title.contains("泰坦军团")
+        let sockets = model.inputs.map { type(of:$0,titan:titan) }
+        var result = sockets.map { HubPort(family:$0.0,number:nil) }
+        // Group across every page. Named HDMI 2 retains its physical
+        // number even if HDMI 1 is listed second or on another page.
+        let groups = Dictionary(grouping:sockets.indices,by:{ sockets[$0].0 })
+        for group in groups.values where group.count > 1 {
+            let counts = Dictionary(grouping:group.compactMap { sockets[$0].1 },by:{ $0 })
+            var used = Set<Int>()
+            for i in group {
+                if let number = sockets[i].1, counts[number]?.count == 1 {
+                    result[i].number = number
+                    used.insert(number)
+                }
+            }
+            var next = 1
+            for i in group where result[i].number == nil {
+                while used.contains(next) { next += 1 }
+                result[i].number = next
+                used.insert(next)
+            }
+        }
+        return result
+    }
+}
+
+// One driver per visible surface. Retain the link via a cancellation
+// closure so macOS 12/13 never need to instantiate a macOS 14-only type.
+// A relay lets the clock tear down even if its client closes mid-frame.
+final class HubFrameClock: NSObject {
+    private final class Relay: NSObject {
+        let draw: () -> Void
+        init(_ draw: @escaping () -> Void) { self.draw = draw }
+        @objc func tick(_ sender: AnyObject) { draw() }
+    }
+    private var invalidate: (() -> Void)?
+    var isRunning: Bool { invalidate != nil }
+    static func interval(for rate: Int) -> TimeInterval {
+        1.0 / Double(rate > 0 ? rate : 60)
+    }
+    func start(on view: NSView, _ draw: @escaping () -> Void) {
+        guard !isRunning else { return }
+        let relay = Relay(draw)
+        if #available(macOS 14.0, *) {
+            // The default frame rate follows the display hosting the view,
+            // including ProMotion and the system's power-saving policy.
+            let link = view.displayLink(target: relay, selector: #selector(Relay.tick(_:)))
+            invalidate = { link.invalidate() }
+            link.add(to: .main, forMode: .common)
+        } else {
+            let rate = view.window?.screen?.maximumFramesPerSecond ?? 60
+            let timer = Timer(timeInterval: Self.interval(for:rate), target:relay,
+                              selector:#selector(Relay.tick(_:)), userInfo:nil, repeats:true)
+            invalidate = { timer.invalidate() }
+            RunLoop.main.add(timer, forMode:.common)
+        }
+    }
+    func stop() { invalidate?(); invalidate = nil }
+    deinit { invalidate?() }
 }
 
 // The wings precede the drop. Text arrives after the cutout has cleared
 // it. Exit uses the same curves in reverse, so a mid-motion click is safe.
 enum HubMotion {
+    static let hoverDelay: TimeInterval = 0.065
+    static let leaveDelay = TimeInterval(MI_HUB_LEAVE_MS) / 1000
+    static let openDuration: TimeInterval = 0.210
+    static let closeDuration: TimeInterval = 0.140
+    static let resizeDuration: TimeInterval = 0.165
+    static func boardWidth(from start: Double, to end: Double, at t: CGFloat) -> Double {
+        // Even widths keep the centre fixed and the sockets pixel-aligned.
+        let width = start + (end-start)*Double(phase(t,from:0,to:1))
+        return (width/2).rounded()*2
+    }
+
+    // Reversals start exactly where the silhouette is now. Its remaining
+    // travel time scales with distance, including a very short aborted reveal.
+    static func duration(from start: CGFloat, to end: CGFloat) -> TimeInterval {
+        Double(abs(end-start)) * (end > start ? openDuration : closeDuration)
+    }
+    static func fraction(elapsed: TimeInterval, duration: TimeInterval) -> CGFloat {
+        guard duration > 0 else { return 1 }
+        return CGFloat(min(1,max(0,elapsed/duration)))
+    }
+    static func travel(_ t: CGFloat, opening: Bool = true) -> CGFloat {
+        // Spread already eases out at full width. On the way back, spend
+        // more frames on the last few centimetres and land at zero speed.
+        if !opening {
+            let remaining = 1-t
+            return 1-remaining*remaining*(1+0.4*t)
+        }
+        return t + (phase(t,from:0,to:1)-t)*0.35
+    }
+    static func easeOut(_ t: CGFloat) -> CGFloat {
+        let p = 1-t
+        return 1-p*p*p
+    }
     static func phase(_ t: CGFloat, from: CGFloat, to: CGFloat) -> CGFloat {
         let p = min(1, max(0, (t-from)/(to-from)))
         return p*p*(3-2*p)
@@ -602,9 +929,14 @@ enum HubMotion {
         return 1 + p*p*(1.42*p+0.42)
     }
     static func depth(_ t: CGFloat) -> CGFloat { settle((t-0.09)/0.91) }
+    static func lift(_ t: CGFloat) -> CGFloat {
+        phase(t, from:0, to:0.36) * (1-phase(t, from:0.36, to:1))
+    }
 }
 
 private final class HubPanel: NSPanel {
+    private var hintPanel: NSPanel?
+    private var lastHint: String?
     override var canBecomeMain: Bool { false }
     override var canBecomeKey: Bool { true }
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
@@ -622,66 +954,199 @@ private final class HubPanel: NSPanel {
         level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         appearance = NSAppearance(named: .darkAqua)
-        contentView = surface
+        // Only blur the silhouette. Keep the visual effect below the
+        // controls so the mask never cuts off the external shadow.
+        let host = NSView(frame: surface.frame)
+        host.wantsLayer = true
+        let material = NSVisualEffectView(frame: host.bounds)
+        material.material = .hudWindow
+        material.blendingMode = .behindWindow
+        material.state = .active
+        host.addSubview(material)
+        host.addSubview(surface)
+        contentView = host
+        surface.backdrop = material
         setFrame(frame, display: false)
+    }
+
+    // On a display without a notch there is no blank camera row for hints.
+    // A separate, click-through label must not enlarge the hover target.
+    func updateHint(_ text: String?) {
+        guard lastHint != text else { return }
+        lastHint = text
+        guard let text, !text.isEmpty else {
+            hintPanel?.orderOut(nil)
+            return
+        }
+        let panel = hintPanel ?? NSPanel(contentRect: .zero, styleMask: [.borderless,.nonactivatingPanel],
+                                         backing: .buffered, defer: false)
+        if hintPanel == nil {
+            panel.isReleasedWhenClosed = false
+            panel.backgroundColor = .clear
+            panel.isOpaque = false
+            panel.hasShadow = false
+            panel.hidesOnDeactivate = false
+            panel.ignoresMouseEvents = true
+            panel.animationBehavior = .none
+            panel.level = level
+            panel.collectionBehavior = [.canJoinAllSpaces,.fullScreenAuxiliary,.ignoresCycle]
+            panel.contentView = NSView()
+            panel.contentView?.wantsLayer = true
+            panel.contentView?.layer?.cornerRadius = 14
+            panel.contentView?.layer?.backgroundColor = NSColor(srgbRed:0.08,green:0.12,blue:0.17,alpha:0.97).cgColor
+            hintPanel = panel
+        }
+        let label = NSTextField(labelWithString:text)
+        label.font = .systemFont(ofSize:12,weight:.medium)
+        label.textColor = .white
+        label.alignment = .center
+        label.lineBreakMode = .byTruncatingMiddle
+        label.maximumNumberOfLines = 1
+        label.sizeToFit()
+        let width = min(frame.width,ceil(label.frame.width)+26)
+        panel.setFrame(NSRect(x:floor(frame.midX-width/2),y:frame.minY-28,width:width,height:28),display:false)
+        label.frame = NSRect(x:10,y:floor((28-label.frame.height)/2),width:width-20,height:label.frame.height)
+        panel.contentView?.subviews = [label]
+        panel.orderFrontRegardless()
+    }
+
+    override func close() {
+        hintPanel?.close()
+        hintPanel = nil
+        super.close()
     }
 }
 
 final class HubSurface: NSView, NSDraggingSource {
-    static let height: CGFloat = 144 // 134pt body and 10pt shadow
-    static let detailHeight: CGFloat = 188
+    static let height: CGFloat = HubRail.height + 10 // lower shadow
     private let g = Glass(dark: true)
     private var ink: NSColor { g.color(0xf6f7fa) }
-    private var muted: NSColor { g.color(0xa7acb8) }
+    private var muted: NSColor { g.color(0xc9d5e2) }
     private var accent: NSColor { g.color(0x78bdff) }
     private var mint: NSColor { g.color(0x62d9b1) }
-    private let anchor: HubAnchor
+    private var anchor: HubAnchor
+    func containsTrigger(_ point: NSPoint, mode: HubHover, size: HubTriggerSize) -> Bool {
+        anchor.hit(point, mode:mode, size:size)
+    }
     private let camera: NSRect?
-    private let inset: CGFloat
+    private var inset: CGFloat { anchor.moduleInset }
     private var targets = [(NSRect, HubAction)]()
     private var tracking: NSTrackingArea?
     private var pointer: NSPoint?
     private var pressed: (action: HubAction, point: NSPoint)?
-    private var pageStart = 0
+    private(set) var shelfStart: Int?
+    private var inputStart = 0
+    private var temporaryShelf = false
+    private(set) var hoverHint: String?
+    private var keyboardAction: HubAction?
+    private var shelfIndex: Int32 {
+        mi_hub_index(geometry.order, temporaryShelf ? HubModule.capacity.rawValue : HubModule.shelf.rawValue)
+    }
     private var draggingIn = false
     private var dragWarningUntil: TimeInterval = 0
     private var draggingOut = false
-    private var expanded: CGFloat = 0
-    private var reveal: CGFloat = 0
-    private var detailTimer: Timer?
-    private var hoverTimer: Timer?
+    private var coolingAction: HubAction?
+    private var coolingAmount: CGFloat = 0
+    private var hotAction: HubAction?
+    private var hotAmount: CGFloat = 0
     private var hovered: Int32?
     private var keyboardIndex: Int32?
     private var lastPageTurn: TimeInterval = 0
-    private var scrollTimer: Timer?
     private var snapTimer: Timer?
     private var destination: Double = 0
     private(set) var offset: Double = 0
     private var targetClip: NSRect?
     private var geometry: MIHubLayout { anchor.layout }
     private var slotCount: Int32 { geometry.count + max(0, geometry.visible - geometry.units) }
-    private var viewport: NSRect { box(26,36,bounds.width-52,83) }
-    private var gearRect: NSRect { box(bounds.width-54,3,28,28) }
-    private var detailWidth: CGFloat { min(676, bounds.width-64) }
-    private var detailLeft: CGFloat { (bounds.width-detailWidth)/2 }
-    private var detailRight: CGFloat { detailLeft+detailWidth }
-    private var overGear = false
-    private var gearHeat: CGFloat = 0
+    private var viewport: NSRect {
+        box(HubRail.shoulder+HubRail.leading, HubRail.moduleTop,
+            CGFloat(geometry.width)-HubRail.leading-HubRail.trailing, HubRail.moduleHeight)
+    }
+    private var markRect: NSRect {
+        box(HubRail.shoulder+(HubRail.leading-HubRail.keyHeight)/2,HubRail.margin,HubRail.keyHeight,HubRail.keyHeight)
+    }
+    private(set) var floatingHint: String?
+    fileprivate weak var backdrop: NSVisualEffectView? { didSet { updateMask() } }
+    private var overOrbit = false
+    private var orbitHeat: CGFloat = 0
     private var warmth = [Int32: CGFloat]()
     private var selectedFiles = Set<String>()
     var isDragging: Bool { draggingIn || draggingOut }
-    private var switchTimer: Timer?
-    private var switchPositions = [ClipboardKind: CGFloat]()
+    var showsClipboard: Bool {
+        let index = mi_hub_index(geometry.order, HubModule.clipboard.rawValue)
+        return index >= 0 && !section(index).intersection(viewport).isEmpty
+    }
+    private var releasingKey: HubAction?
+    private var pressure: CGFloat = 0
+    private var keyLevels = [ClipboardKind: CGFloat]()
+    private var ports = [HubPort]()
+    private var monitorKey = ""
+    private var sourceLevels = [UInt16:CGFloat]()
+    private var pageTravel: CGFloat = 0
+    private(set) var trackingMenu = false
     var snapshot = HubSnapshot() {
         didSet {
-            if oldValue.enabled != snapshot.enabled { animateSwitches(from: oldValue.enabled) }
+            let old = oldValue.model, model = snapshot.model
+            if old.inputs.count != model.inputs.count || old.inputs.isEmpty {
+                fitInputs(model.inputs.count)
+            }
+            let changed = old.monitors != model.monitors || old.monIndex != model.monIndex ||
+                old.inputs.map(\.code) != model.inputs.map(\.code)
+            let limit = HubRail.pageSize(model.inputs.count)
+            let portsChanged = changed || monitorKey != Store.selectedKey ||
+                old.inputs.map(\.title) != model.inputs.map(\.title) || old.inputs.map(\.short) != model.inputs.map(\.short)
+            if portsChanged {
+                monitorKey = Store.selectedKey
+                ports = HubPort.resolve(model,monitorKey:monitorKey)
+            }
+            if old.currentCode != model.currentCode || changed {
+                let page = ((model.selectedSeg ?? 0)/limit)*limit
+                if changed || page != inputStart || model.selectedSeg == nil { stopSourceMotion() }
+                else if let selected = model.selectedSeg, let previous = old.selectedSeg {
+                    animateSource(from:old.inputs[previous].code,to:model.inputs[selected].code)
+                }
+                inputStart = page
+            }
+            if changed { targets.removeAll(keepingCapacity:true) }
+            if changed || oldValue.peerAddress != snapshot.peerAddress || oldValue.canEnable != snapshot.canEnable {
+                pressed = nil
+                keyboardAction = nil
+            }
+            if let first = shelfStart, first >= snapshot.files.count {
+                let step = shelfIndex < 0 ? 1 : shelfStep(in:section(shelfIndex).intersection(viewport))
+                shelfStart = max(0,snapshot.files.count-1)/step*step
+            }
+            if !selectedFiles.isEmpty { selectedFiles.formIntersection(snapshot.files.map(\.id)) }
+            if oldValue.enabled != snapshot.enabled { animateKeyLevels(from: oldValue.enabled) }
+            // The model poll is independent of the frame clock. Refreshing
+            // an unchanged snapshot must not repaint a stationary toolbar.
+            let warningExpired = dragWarningUntil > 0 && ProcessInfo.processInfo.systemUptime >= dragWarningUntil
+            if warningExpired { dragWarningUntil = 0 }
+            let sourcesChanged = portsChanged || old.currentCode != model.currentCode ||
+                old.currentLabel != model.currentLabel || old.selfCode != model.selfCode ||
+                oldValue.onlinePeerCode != snapshot.onlinePeerCode
+            let shelfChanged = oldValue.files != snapshot.files || oldValue.sharing != snapshot.sharing ||
+                oldValue.importNotice != snapshot.importNotice || oldValue.shelfStatus != snapshot.shelfStatus
+            let linkChanged = oldValue.online != snapshot.online || oldValue.peerAddress != snapshot.peerAddress ||
+                oldValue.enabled != snapshot.enabled || oldValue.canEnable != snapshot.canEnable ||
+                oldValue.clipStatus != snapshot.clipStatus || oldValue.currentClip != snapshot.currentClip
+            if sourcesChanged || shelfChanged || linkChanged || warningExpired ||
+                reducedTransparency != NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency {
+                needsDisplay = true
+            }
         }
     }
     var onAction: ((HubAction) -> Void)?
     var onDrop: (([URL]) -> Bool)?
-    var message: String?
-    var progress: CGFloat = 1 { didSet { needsDisplay = true } }
-    private(set) var page: HubPage?
+    var message: String? { didSet { if message != oldValue { needsDisplay = true } } }
+    var progress: CGFloat = 1 {
+        didSet {
+            guard oldValue != progress else { return }
+            outline = nil
+            updateMask()
+            needsDisplay = true
+        }
+    }
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -689,125 +1154,221 @@ final class HubSurface: NSView, NSDraggingSource {
     init(anchor: HubAnchor) {
         self.anchor = anchor
         camera = anchor.camera
-        inset = anchor.topPadding
         super.init(frame: NSRect(origin: .zero, size: anchor.window.size))
         bounds = anchor.canvas
         registerForDraggedTypes([.fileURL])
     }
     required init?(coder: NSCoder) { fatalError() }
 
-    private func animateSwitches(from oldMask: Int32) {
-        switchTimer?.invalidate()
-        guard page == .clipboard, g.motion else {
-            switchPositions.removeAll()
-            needsDisplay = true
+    // A change of display may add or remove ports. Resize the board and
+    // window around the same anchor, keeping every icon at its native size.
+    private var resizing: Bool { transitions[.resize] != nil }
+    private func fitInputs(_ count: Int) {
+        let old = geometry
+        guard old.inputs != Int32(count) else { return }
+        transitions[.resize] = nil
+        let modules = HubModules(order:old.order,shelfUnits:old.shelfUnits)
+        let index = mi_hub_index(old.order,HubModule.display.rawValue)
+        let visible = index >= 0 && viewport.contains(section(index))
+        let goal = anchor.configured(modules,inputCount:count)
+        let layout = goal.layout
+        guard index >= 0, old.displayWidth != layout.displayWidth else {
+            anchor = goal
             return
         }
-        // A rapid second click reverses the thumb at its current position.
-        var start = switchPositions
-        for kind in ClipboardKind.allCases where start[kind] == nil {
-            start[kind] = oldMask & kind.rawValue != 0 ? 1 : 0
+        snapTimer?.invalidate()
+        transitions[.scroll] = nil
+        let keepRight = old.maxScroll > 0 && offset == old.maxScroll
+        var next = keepRight ? layout.maxScroll : mi_hub_snap(layout,offset)
+        if visible { next = mi_hub_reveal(layout,index,next) }
+        offset = next
+        destination = next
+        pressed = nil
+        keyboardAction = nil
+        targets.removeAll(keepingCapacity:true)
+        hotAction = nil
+        coolingAction = nil
+        toolTip = nil
+        (window as? HubPanel)?.updateHint(nil)
+        guard old.maxScroll == 0, layout.maxScroll == 0, progress == 1,
+              window?.isVisible == true, !isDragging, g.motion else {
+            applyGeometry(goal)
+            return
         }
-        switchPositions = start
-        let origins = start
-        let began = ProcessInfo.processInfo.systemUptime
-        let timer = Timer(timeInterval: 1.0/60, repeats: true) { [weak self] timer in
-            guard let self else { timer.invalidate(); return }
-            let elapsed = CGFloat(ProcessInfo.processInfo.systemUptime-began)
-            let t = HubMotion.phase(elapsed, from: 0, to: 0.18)
+        anchor = goal.sized(old.displayWidth)
+        animate(.resize, for:HubMotion.resizeDuration) { [weak self] t in
+            guard let self else { return }
+            let width = HubMotion.boardWidth(from:old.displayWidth,to:layout.displayWidth,at:t)
+            if t >= 1 { self.applyGeometry(goal) }
+            else if self.geometry.displayWidth != width { self.applyGeometry(goal.sized(width)) }
+        }
+    }
+
+    private func applyGeometry(_ newAnchor: HubAnchor) {
+        anchor = newAnchor
+        let area = anchor.window
+        if let panel = window as? HubPanel {
+            if panel.frame != area { panel.setFrame(area,display:false) }
+        } else if let window, window.contentView === self {
+            window.setContentSize(area.size)
+        }
+        frame = NSRect(origin:.zero,size:area.size)
+        bounds = anchor.canvas
+        backdrop?.frame = frame
+        outline = nil
+        updateMask()
+        if pointer != nil, let window, window.isVisible {
+            pointer = convert(window.mouseLocationOutsideOfEventStream,from:nil)
+        }
+        needsDisplay = true
+    }
+
+    // All simultaneous transitions share one frame, one clock read and one
+    // invalidation. A new target replaces the pending track in-place.
+    private enum Track: CaseIterable { case reveal, resize, scroll, hover, release, source, levels, page }
+    private struct Transition {
+        let began: CFTimeInterval
+        let duration: TimeInterval
+        let update: (CGFloat) -> Void
+    }
+    private let clock = HubFrameClock()
+    private var transitions = [Track:Transition]()
+
+    private func animate(_ track: Track, for duration: TimeInterval, _ update: @escaping (CGFloat) -> Void) {
+        guard window?.isVisible == true, g.motion, duration > 0 else {
+            transitions[track] = nil
+            update(1)
+            needsDisplay = true
+            if transitions.isEmpty { clock.stop() }
+            return
+        }
+        transitions[track] = Transition(began:CACurrentMediaTime(),duration:duration,update:update)
+        clock.start(on:self) { [weak self] in self?.advance() }
+    }
+    private func advance() {
+        let now = CACurrentMediaTime()
+        let motion = g.motion
+        for track in Track.allCases {
+            guard let step = transitions[track] else { continue }
+            let t = motion ? HubMotion.fraction(elapsed:now-step.began,duration:step.duration) : 1
+            if t >= 1 { transitions[track] = nil }
+            step.update(t)
+        }
+        needsDisplay = true
+        if transitions.isEmpty { clock.stop() }
+    }
+    fileprivate func stopAnimations() {
+        snapTimer?.invalidate()
+        transitions.removeAll()
+        clock.stop()
+    }
+    fileprivate func reveal(_ open: Bool, finished: @escaping () -> Void) {
+        let start = progress, end: CGFloat = open ? 1 : 0
+        animate(.reveal, for:HubMotion.duration(from:start,to:end)) { [weak self] fraction in
+            guard let self else { return }
+            self.progress = fraction >= 1 ? end : start+(end-start)*HubMotion.travel(fraction,opening:open)
+            if fraction >= 1 { finished() }
+        }
+    }
+
+    // Reduce Motion keeps the change in contrast but skips the physical motion.
+    private func releaseKey(_ action: HubAction) {
+        switch action {
+        case .source, .export, .toggle, .add, .browse, .inputs, .settings: break
+        default: return
+        }
+        releasingKey = action
+        pressure = 1
+        animate(.release, for:0.14) { [weak self] t in
+            self?.pressure = 1-HubMotion.settle(t)
+            if t >= 1 { self?.releasingKey = nil }
+        }
+    }
+
+    private func stopSourceMotion() {
+        transitions[.source] = nil
+        sourceLevels.removeAll()
+    }
+    private func animateSource(from previous: UInt16, to selected: UInt16) {
+        let initial = sourceLevels.isEmpty ? [previous:CGFloat(1)] : sourceLevels
+        stopSourceMotion()
+        guard progress == 1 else { return }
+        sourceLevels = initial
+        sourceLevels[selected] = initial[selected] ?? 0
+        animate(.source, for:0.18) { [weak self] fraction in
+            guard let self else { return }
+            let t = HubMotion.phase(fraction,from:0,to:1)
+            // Only fade between actual sources. Crossing an intervening
+            // socket never lights it up.
+            for (code,level) in initial { self.sourceLevels[code] = level*(1-t) }
+            self.sourceLevels[selected] = t+(initial[selected] ?? 0)*(1-t)
+            if t >= 1 { self.sourceLevels.removeAll() }
+        }
+    }
+    private func turnShelf(to first:Int) {
+        let shift: CGFloat = first > (shelfStart ?? 0) ? 5 : -5
+        shelfStart = first
+        pageTravel = shift
+        animate(.page, for:0.15) { [weak self] t in
+            self?.pageTravel = shift*(1-HubMotion.easeOut(t))
+        }
+    }
+
+    private func animateKeyLevels(from oldMask: Int32) {
+        guard progress == 1, showsClipboard else {
+            transitions[.levels] = nil
+            keyLevels.removeAll()
+            return
+        }
+        // A second click reverses the fade from the currently visible shade.
+        for kind in ClipboardKind.allCases where keyLevels[kind] == nil {
+            keyLevels[kind] = oldMask & kind.rawValue != 0 ? 1 : 0
+        }
+        let origins = keyLevels
+        animate(.levels, for:0.18) { [weak self] fraction in
+            guard let self else { return }
+            let t = HubMotion.phase(fraction,from:0,to:1)
             for kind in ClipboardKind.allCases {
                 let target: CGFloat = self.snapshot.enabled & kind.rawValue != 0 ? 1 : 0
                 let origin = origins[kind] ?? target
-                self.switchPositions[kind] = origin+(target-origin)*t
+                self.keyLevels[kind] = origin+(target-origin)*t
             }
-            if t >= 1 || self.page != .clipboard {
-                self.switchPositions.removeAll()
-                timer.invalidate()
-            }
-            self.needsDisplay = true
+            if t >= 1 { self.keyLevels.removeAll() }
         }
-        switchTimer = timer
-        RunLoop.main.add(timer, forMode: .common)
-    }
-
-    private func resize(_ amount: CGFloat) {
-        guard expanded != amount else { return }
-        expanded = amount
-        let frame = anchor.panelFrame(amount)
-        if let window { window.setFrame(frame, display: false) }
-        else { setFrameSize(frame.size) }
-        bounds = anchor.logicalFrame(amount)
-    }
-
-    func select(_ next: HubPage?, animated: Bool) {
-        detailTimer?.invalidate()
-        detailTimer = nil
-        let start = expanded
-        let target: CGFloat = next == nil ? 0 : 1
-        let switchPage = page != nil && page != next && next != nil
-        if let next { page = next }
-        let startReveal = switchPage ? 0 : reveal
-        needsDisplay = true
-        guard animated, g.motion else {
-            page = next
-            reveal = target
-            resize(target)
-            return
-        }
-        let began = ProcessInfo.processInfo.systemUptime
-        let timer = Timer(timeInterval: 1.0/60, repeats: true) { [weak self] timer in
-            guard let self else { timer.invalidate(); return }
-            let elapsed = ProcessInfo.processInfo.systemUptime-began
-            let t = CGFloat(min(1, elapsed/(switchPage ? 0.16 : next == nil ? 0.19 : 0.29)))
-            let eased = next == nil ? HubMotion.phase(t, from: 0, to: 1) : HubMotion.settle(t)
-            self.resize(start+(target-start)*eased)
-            let fade = HubMotion.phase(t, from: next == nil || switchPage ? 0 : 0.18, to: next == nil ? 0.72 : 1)
-            self.reveal = startReveal+(target-startReveal)*fade
-            if t >= 1 {
-                self.page = next
-                self.resize(target)
-                timer.invalidate()
-            }
-            self.needsDisplay = true
-        }
-        detailTimer = timer
-        RunLoop.main.add(timer, forMode: .common)
     }
 
     private func updateHover() {
         let next = hit(viewport) ? (0..<slotCount).first { hit(section($0)) } : nil
-        let gear = hit(gearRect)
-        guard next != hovered || gear != overGear else { return }
-        hovered = next
-        overGear = gear
-        hoverTimer?.invalidate()
-        if !g.motion {
-            for page in 0..<slotCount { warmth[page] = page == next ? 1 : 0 }
-            return
+        let orbit = hit(markRect)
+        let action = pointer.flatMap { self.action(at: $0) }
+        let changed = action != hotAction
+        guard next != hovered || orbit != overOrbit || changed else { return }
+        needsDisplay = true
+        if changed {
+            let initial = action == coolingAction ? coolingAmount : 0
+            coolingAction = hotAction
+            coolingAmount = hotAmount
+            hotAction = action
+            hotAmount = initial
+            if case .export(let file)? = action { toolTip = file.name }
+            else { toolTip = nil }
         }
-        let timer = Timer(timeInterval: 1.0/60, repeats: true) { [weak self] timer in
-            guard let self else { timer.invalidate(); return }
-            var active = false
+        hovered = next
+        overOrbit = orbit
+        let heat = hotAmount, cool = coolingAmount, mark = orbitHeat, start = warmth
+        animate(.hover, for:0.145) { [weak self] fraction in
+            guard let self else { return }
+            let t = HubMotion.easeOut(fraction)
+            self.hotAmount = heat+(1-heat)*t
+            self.coolingAmount = cool*(1-t)
+            if fraction >= 1 { self.coolingAction = nil }
             for item in 0..<self.slotCount {
                 let goal: CGFloat = item == next ? 1 : 0
-                let old = self.warmth[item] ?? 0
-                let distance = goal-old
-                if abs(distance) > 0.015 {
-                    self.warmth[item] = old + distance*0.3
-                    active = true
-                } else { self.warmth[item] = goal }
+                let old = start[item] ?? 0
+                self.warmth[item] = old+(goal-old)*t
             }
-            let angleTarget: CGFloat = gear ? 1 : 0
-            let distance = angleTarget-self.gearHeat
-            if abs(distance) > 0.015 {
-                self.gearHeat += distance*0.28
-                active = true
-            } else { self.gearHeat = angleTarget }
-            self.needsDisplay = true
-            if !active { timer.invalidate() }
+            self.orbitHeat = mark+((orbit ? 1 : 0)-mark)*t
         }
-        hoverTimer = timer
-        RunLoop.main.add(timer, forMode: .common)
     }
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -819,54 +1380,161 @@ final class HubSurface: NSView, NSDraggingSource {
     }
     override func mouseEntered(with event: NSEvent) { mouseMoved(with: event) }
     override func mouseMoved(with event: NSEvent) {
+        if pointer == nil && keyboardAction != nil { needsDisplay = true }
         pointer = convert(event.locationInWindow, from: nil)
         updateHover()
-        needsDisplay = true
     }
     override func mouseExited(with event: NSEvent) { pointer = nil; updateHover(); needsDisplay = true }
     private func hit(_ box: NSRect) -> Bool {
         guard let pointer, targetClip?.contains(pointer) != false else { return false }
         return box.contains(pointer)
     }
-    private func target(_ rect: NSRect, _ action: HubAction) {
+    private func highlight(_ action: HubAction, in rect: NSRect, radius: CGFloat) {
+        guard hit(rect) else { return }
+        let fraction = hotAction == action ? hotAmount : 1
+        g.flat(rect,radius,g.color(0xffffff,0.07*fraction))
+    }
+    private func target(_ rect: NSRect, _ action: HubAction, hint: String? = nil) {
+        guard !resizing else { return }
         let clipped = targetClip.map { rect.intersection($0) } ?? rect
-        if !clipped.isEmpty { targets.append((clipped, action)) }
+        guard !clipped.isEmpty else { return }
+        targets.append((clipped, action))
+        if hit(clipped) || (keyboardAction == action && pointer == nil) { hoverHint = hint }
     }
     func action(at point: NSPoint) -> HubAction? {
-        targets.last { $0.0.contains(point) }?.1
+        guard !resizing, progress >= 0.95 else { return nil }
+        return targets.last { $0.0.contains(point) }?.1
     }
     override func mouseDown(with event: NSEvent) {
+        guard !resizing else { return }
+        if event.modifierFlags.contains(.control) { rightMouseDown(with:event); return }
         let p = convert(event.locationInWindow, from: nil)
         keyboardIndex = nil
+        keyboardAction = nil
         pressed = action(at: p).map { ($0, p) }
+        if pressed == nil { selectedFiles.removeAll() }
+        needsDisplay = true
     }
     override func mouseUp(with event: NSEvent) {
         let p = convert(event.locationInWindow, from: nil)
-        defer { pressed = nil }
+        defer { pressed = nil; needsDisplay = true }
         guard let pressed, action(at: p) == pressed.action else { return }
-        switch pressed.action {
-        case .browse(let next):
-            pageStart = next
-            needsDisplay = true
-        case .export(let file):
-            if event.modifierFlags.contains(.command) {
-                if !selectedFiles.insert(file.id).inserted { selectedFiles.remove(file.id) }
-                needsDisplay = true
-            } else if page != .shelf {
+        activate(pressed.action, extending: event.modifierFlags.contains(.command), doubleClick: event.clickCount > 1)
+    }
+    private var selection: [HubFile] { snapshot.files.filter { selectedFiles.contains($0.id) } }
+    private func activate(_ action: HubAction, extending: Bool = false, doubleClick: Bool = false) {
+        releaseKey(action)
+        switch action {
+        case .browse(let first):
+            turnShelf(to:first)
+            keyboardAction = nil
+        case .inputs(let first):
+            stopSourceMotion()
+            inputStart = first
+            keyboardAction = nil
+        case .capacity:
+            if temporaryShelf {
+                temporaryShelf = false
                 selectedFiles.removeAll()
-                onAction?(.page(.shelf))
-            } else if event.clickCount > 1 {
+                shelfStart = nil
+                keyboardAction = nil
+            } else { showShelf(animated: true, first: shelfStart) }
+        case .export(let file):
+            guard snapshot.files.contains(file) else { return }
+            if extending {
+                if !selectedFiles.insert(file.id).inserted { selectedFiles.remove(file.id) }
+            } else if doubleClick {
                 NSWorkspace.shared.activateFileViewerSelecting([file.url])
-            } else {
-                selectedFiles = [file.id]
-                needsDisplay = true
-            }
-        default: onAction?(pressed.action)
+            } else { selectedFiles = [file.id] }
+        default: onAction?(action)
         }
+        needsDisplay = true
+    }
+    var monitorActions: [(title:String,action:HubAction)] {
+        let model = snapshot.model
+        guard model.monitors.count > 1 else { return [] }
+        return model.monitors.enumerated().map { n,name in
+            let duplicate = model.monitors.indices.contains { $0 != n && model.monitors[$0] == name }
+            let title = name.isEmpty ? "显示器 \(n+1)" : (duplicate ? "\(n+1)  " + name : name)
+            let suffix = n == model.sharedMonitorIndex ? " · 共享" : ""
+            return (title + suffix,HubAction.monitor(n))
+        }
+    }
+
+    // Secondary actions stay available without stealing space from the
+    // four one-click inputs. The menu also works on keyboards via Shift-F10.
+    func contextActions(at p: NSPoint) -> [(title:String, action:HubAction)] {
+        guard viewport.contains(p), let i = (0..<slotCount).first(where:{ section($0).contains(p) }) else { return [] }
+        var results = [(title:String,action:HubAction)]()
+        switch module(at:i) {
+        case .display:
+            let model = snapshot.model
+            results.append(contentsOf:monitorActions)
+            if model.canMirror {
+                results.append((model.isMirrored ? "恢复扩展桌面" : "镜像到内建屏",.mirror))
+            }
+            results.append(("工具台设置",.settings))
+        case .shelf:
+            if case .export(let file)? = action(at:p) {
+                let items = selectedFiles.contains(file.id) ? selection : [file]
+                results.append(("移除 \(items.count) 个暂存副本",.clear(items)))
+            }
+            results.append(("添加文件",.add))
+            if temporaryShelf { results.append(("返回暂存容量",.capacity)) }
+        case .clipboard, .device: results.append(("互联与同步",.connection))
+        default: break
+        }
+        results.append(("编辑模块布局",.editLayout))
+        return results
+    }
+    private var chosenCommand: Int?
+    @objc private func chooseCommand(_ item: NSMenuItem) { chosenCommand = item.tag }
+    private func showMenu(at point:NSPoint) {
+        guard !trackingMenu, !isDragging, !resizing, progress >= 0.95 else { return }
+        let commands = contextActions(at:point)
+        guard !commands.isEmpty else { return }
+        let menu = NSMenu()
+        menu.appearance = NSAppearance(named:.darkAqua)
+        menu.font = NSFont.menuFont(ofSize:12)
+        let monitors = snapshot.model.monitors
+        for (index,command) in commands.enumerated() {
+            if index > 0, index == monitors.count, case .monitor = commands[0].action {
+                menu.addItem(.separator())
+            }
+            let item = menu.addItem(withTitle:command.title,action:#selector(chooseCommand(_:)),keyEquivalent:"")
+            if case .monitor(let selected) = command.action, snapshot.model.monIndex == selected { item.state = .on }
+            item.target = self
+            item.tag = index
+        }
+        pressed = nil
+        chosenCommand = nil
+        trackingMenu = true
+        menu.popUp(positioning:nil,at:point,in:self)
+        trackingMenu = false
+        if let index = chosenCommand, commands.indices.contains(index), window?.isVisible == true {
+            if case .monitor(let indexValue) = commands[index].action {
+                guard monitors == snapshot.model.monitors, indexValue != snapshot.model.monIndex else { return }
+            }
+            activate(commands[index].action)
+        }
+    }
+    override func rightMouseDown(with event: NSEvent) {
+        showMenu(at:convert(event.locationInWindow,from:nil))
+    }
+    // When the shelf is absent, an explicit click on capacity borrows just
+    // that slot for this session. Never change the saved module layout.
+    func showShelf(animated: Bool, first: Int? = nil) {
+        if shelfIndex < 0 && mi_hub_index(geometry.order, HubModule.capacity.rawValue) >= 0 {
+            temporaryShelf = true
+        }
+        guard shelfIndex >= 0 else { return }
+        shelfStart = first
+        focus(shelfIndex, animated: animated)
     }
     override func cancelOperation(_ sender: Any?) { onAction?(.dismiss) }
     private func module(at index: Int32) -> HubModule? {
-        HubModule(rawValue: mi_hub_id(geometry.order, index))
+        if temporaryShelf && index == shelfIndex { return .shelf }
+        return HubModule(rawValue: mi_hub_id(geometry.order, index))
     }
     private func setOffset(_ value: Double) {
         guard value != offset else { return }
@@ -877,92 +1545,120 @@ final class HubSurface: NSView, NSDraggingSource {
     }
     private func scroll(to goal: Double, animated: Bool) {
         snapTimer?.invalidate()
+        snapTimer = nil
         destination = mi_hub_clamp(geometry, goal)
-        scrollTimer?.invalidate()
-        guard animated, g.motion, destination != offset else {
+        let start = offset
+        guard animated, destination != start else {
+            transitions[.scroll] = nil
             setOffset(destination)
             return
         }
-        let start = offset
-        let began = ProcessInfo.processInfo.systemUptime
-        let timer = Timer(timeInterval: 1.0/60, repeats: true) { [weak self] timer in
-            guard let self else { timer.invalidate(); return }
-            let t = min(1, (ProcessInfo.processInfo.systemUptime - began) / 0.19)
-            let fraction = 1 - pow(1-t, 3)
-            self.setOffset(start + (self.destination - start) * fraction)
-            if t >= 1 { timer.invalidate() }
+        animate(.scroll, for:0.17) { [weak self] t in
+            guard let self else { return }
+            let eased = Double(HubMotion.easeOut(t))
+            self.setOffset(t >= 1 ? self.destination : start+(self.destination-start)*eased)
         }
-        scrollTimer = timer
-        RunLoop.main.add(timer, forMode: .common)
     }
     func scroll(horizontal: CGFloat, vertical: CGFloat, precise: Bool) {
         let delta = abs(horizontal) > abs(vertical) ? horizontal : vertical
         guard delta != 0, geometry.maxScroll > 0, !isDragging else { return }
         keyboardIndex = nil
-        let value = precise ? Double(delta) : (delta > 0 ? Double(MI_HUB_UNIT) : -Double(MI_HUB_UNIT))
-        scroll(to: (precise ? offset : destination) - value, animated: !precise)
+        keyboardAction = nil
+        if !precise {
+            scroll(to:HubRail.wheelStop(geometry,from:destination,forward:delta < 0),animated:true)
+            return
+        }
+        scroll(to:offset-Double(delta),animated:false)
         let timer = Timer(timeInterval: 0.155, repeats: false) { [weak self] _ in
             self?.settleScroll(animated: true)
         }
         snapTimer = timer
         RunLoop.main.add(timer, forMode: .common)
     }
+    // The whole strip owns both axes. Only when every module already
+    // fits does the same gesture page through the visible file shelf.
+    func scrollShelf(delta: CGFloat, timestamp: TimeInterval) {
+        guard geometry.maxScroll == 0, shelfIndex >= 0, !isDragging,
+              delta != 0, timestamp-lastPageTurn > 0.32 else { return }
+        let step = shelfStep(in:section(shelfIndex))
+        let next = max(0,(shelfStart ?? 0) + (delta > 0 ? -step : step))
+        guard next != (shelfStart ?? 0), next < snapshot.files.count else { return }
+        pressed = nil
+        activate(.browse(next))
+        lastPageTurn = timestamp
+    }
     func settleScroll(animated: Bool) {
-        let unit = Double(MI_HUB_UNIT)
-        let goal = (destination/unit).rounded()*unit
+        snapTimer?.invalidate()
+        snapTimer = nil
+        let goal = mi_hub_snap(geometry,destination)
         if goal != destination || !animated { scroll(to: goal, animated: animated) }
-    }
-    override func scrollWheel(with event: NSEvent) {
-        let y = convert(event.locationInWindow, from: nil).y
-        if page == .shelf, y >= inset+134, abs(event.scrollingDeltaY) > abs(event.scrollingDeltaX) {
-            guard !isDragging, event.momentumPhase.isEmpty, event.timestamp-lastPageTurn > 0.32 else { return }
-            let limit = detailWidth < 600 ? 6 : 8
-            let next = pageStart + (event.scrollingDeltaY > 0 ? -limit : limit)
-            if next >= 0, next < snapshot.files.count {
-                pageStart = next
-                lastPageTurn = event.timestamp
-                needsDisplay = true
-            }
-            return
-        }
-        scroll(horizontal: event.scrollingDeltaX, vertical: event.scrollingDeltaY,
-               precise: event.hasPreciseScrollingDeltas)
-    }
-    private func focus(_ index: Int32) {
-        keyboardIndex = index
-        scroll(to: mi_hub_reveal(geometry, index, offset), animated: true)
         needsDisplay = true
     }
-    func resume(_ preferred: HubPage) {
-        let slots = 0..<slotCount
-        let index = slots.first { module(at: $0)?.page == preferred } ?? 0
-        focus(index)
-        onAction?(module(at: index)?.action ?? .editLayout)
+    override func scrollWheel(with event: NSEvent) {
+        guard !resizing, progress >= 0.95 else { return }
+        let x = event.scrollingDeltaX, y = event.scrollingDeltaY
+        if geometry.maxScroll == 0 {
+            guard event.momentumPhase.isEmpty else { return }
+            scrollShelf(delta:abs(x)>abs(y) ? x : y, timestamp:event.timestamp)
+            return
+        }
+        scroll(horizontal:x, vertical:y, precise:event.hasPreciseScrollingDeltas)
+    }
+    private func focus(_ index: Int32, animated: Bool = true) {
+        keyboardIndex = index
+        keyboardAction = index == -1 ? .settings : nil
+        if index >= 0 { scroll(to:mi_hub_reveal(geometry,index,offset),animated:animated) }
+        needsDisplay = true
+    }
+    // Left/right and Tab visit modules, up/down cycle the actual live
+    // controls in that module. Never activate a stale control after a refresh.
+    private var focusedActions: [HubAction] {
+        guard let index = keyboardIndex else { return [] }
+        if index == -1 { return [.settings] }
+        let area = section(index)
+        var result = [HubAction]()
+        for (rect, action) in targets where area.contains(NSPoint(x:rect.midX,y:rect.midY)) {
+            if !result.contains(action) { result.append(action) }
+        }
+        return result
     }
     override func keyDown(with event: NSEvent) {
+        guard !isDragging, (!resizing && progress >= 0.95) || event.keyCode == UInt16(kVK_Escape) else { return }
         switch event.keyCode {
+        case UInt16(kVK_F10) where event.modifierFlags.contains(.shift):
+            let area = targets.first(where:{ $0.1 == keyboardAction })?.0 ?? section(keyboardIndex ?? 0)
+            showMenu(at:NSPoint(x:area.midX,y:area.midY))
+        case UInt16(kVK_ANSI_Comma) where event.modifierFlags.contains(.command): onAction?(.settings)
         case UInt16(kVK_Escape): onAction?(.dismiss)
-        case UInt16(kVK_Return), UInt16(kVK_Space), UInt16(kVK_DownArrow):
-            if let index = keyboardIndex {
-                onAction?(module(at: index)?.action ?? .editLayout)
-            } else if page == nil { onAction?(.resume) }
-        case UInt16(kVK_UpArrow): onAction?(.collapse)
+        case UInt16(kVK_Delete), UInt16(kVK_ForwardDelete):
+            if !selectedFiles.isEmpty, !event.isARepeat { onAction?(.clear(selection)) }
+        case UInt16(kVK_Return), UInt16(kVK_Space):
+            guard !event.isARepeat, offset == destination else { return }
+            if let action = keyboardAction, focusedActions.contains(action) {
+                activate(action, extending: event.modifierFlags.contains(.command))
+            } else if keyboardIndex == nil { focus(0) }
+            else { keyboardAction = focusedActions.first; needsDisplay = true }
+        case UInt16(kVK_DownArrow), UInt16(kVK_UpArrow):
+            if keyboardIndex == nil { focus(0) }
+            let actions = focusedActions
+            guard !actions.isEmpty else { return }
+            let back = event.keyCode == UInt16(kVK_UpArrow)
+            let previous = keyboardAction.flatMap { actions.firstIndex(of: $0) } ?? (back ? 0 : -1)
+            keyboardAction = actions[(previous+actions.count+(back ? -1 : 1)) % actions.count]
+            needsDisplay = true
         case UInt16(kVK_LeftArrow), UInt16(kVK_RightArrow), UInt16(kVK_Tab):
             let back = event.keyCode == UInt16(kVK_LeftArrow) ||
                 (event.keyCode == UInt16(kVK_Tab) && event.modifierFlags.contains(.shift))
-            let active = keyboardIndex ?? (0..<slotCount).first { page != nil && module(at: $0)?.page == page }
-            let i: Int32 = active.map { ($0+slotCount+(back ? -1 : 1)) % slotCount } ?? (back ? slotCount-1 : 0)
-            focus(i)
-            if let detail = module(at: i)?.page, page != nil && page != detail { onAction?(.page(detail)) }
+            let index = keyboardIndex ?? (back ? 0 : -1)
+            // -1 is the fixed Orbit settings control and never scrolls.
+            let next = index + (back ? -1 : 1)
+            focus(next < -1 ? slotCount-1 : next >= slotCount ? -1 : next)
         default: super.keyDown(with: event)
         }
     }
 
-    // When the shelf is hidden only an explicitly opened shelf detail can
-    // accept a drop. Never import into an invisible (possibly shared) area.
-    var allowsDrop: Bool {
-        mi_hub_index(geometry.order, HubModule.shelf.rawValue) >= 0 || (page == .shelf && reveal == 1)
-    }
+    // A hidden and potentially shared shelf never accepts implicit drops.
+    var allowsDrop: Bool { shelfIndex >= 0 }
     private func accept(_ info: NSDraggingInfo) -> NSDragOperation {
         guard !draggingOut, info.draggingSourceOperationMask.contains(.copy),
               info.draggingPasteboard.types?.contains(.fileURL) == true else { return [] }
@@ -972,10 +1668,8 @@ final class HubSurface: NSView, NSDraggingSource {
             return []
         }
         if !draggingIn {
-            let shelf = mi_hub_index(geometry.order, HubModule.shelf.rawValue)
             settleScroll(animated: false)
-            scroll(to: mi_hub_reveal(geometry, shelf, offset), animated: false)
-            if page != nil && page != .shelf { select(.shelf, animated: true) }
+            scroll(to: mi_hub_reveal(geometry, shelfIndex, offset), animated: false)
         }
         draggingIn = true
         needsDisplay = true
@@ -991,7 +1685,7 @@ final class HubSurface: NSView, NSDraggingSource {
               let files = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self],
                            options: [.urlReadingFileURLsOnly: true]) as? [URL], !files.isEmpty else { return false }
         let accepted = onDrop?(files) ?? false
-        if accepted { pageStart = 0 }
+        if accepted { shelfStart = 0; selectedFiles.removeAll() }
         return accepted
     }
     override func mouseDragged(with event: NSEvent) {
@@ -999,7 +1693,7 @@ final class HubSurface: NSView, NSDraggingSource {
         let point = convert(event.locationInWindow, from: nil)
         guard hypot(point.x-pressed.point.x, point.y-pressed.point.y) > 3 else { return }
         self.pressed = nil
-        let files = selectedFiles.contains(item.id) ? snapshot.files.filter { selectedFiles.contains($0.id) } : [item]
+        let files = selectedFiles.contains(item.id) ? selection : [item]
         let drags = files.enumerated().map { index, file -> NSDraggingItem in
             let drag = NSDraggingItem(pasteboardWriter: file.url as NSURL)
             let icon = HubFileIcons.image(file)
@@ -1034,24 +1728,20 @@ final class HubSurface: NSView, NSDraggingSource {
         (text as NSString).draw(in: NSRect(x: rect.minX, y: (rect.midY-height/2).rounded(),
                                          width: rect.width, height: height+2), withAttributes: attrs)
     }
-    private func icon(_ name: String, _ rect: NSRect, _ action: HubAction, tint: NSColor? = nil) {
-        target(rect, action)
-        if hit(rect) { g.flat(rect, 7, g.color(0xffffff, 0.09)) }
-        let diameter = min(16, rect.height-6)
-        g.symbol(name, NSRect(x: rect.midX-diameter/2, y: rect.midY-diameter/2,
-                              width: diameter, height: diameter), hit(rect) ? ink : tint ?? muted)
-    }
-    private func link(_ title: String, _ rect: NSRect, _ action: HubAction, emphasis: Bool = false) {
-        target(rect, action)
-        if hit(rect) { g.flat(rect, 7, g.color(0xffffff, 0.08)) }
-        label(title, in: rect, size: 12, weight: .medium, color: hit(rect) ? ink : emphasis ? accent : muted,
-              alignment: .center)
+    private func icon(_ name: String, _ rect: NSRect, _ action: HubAction, hint: String,
+                      tint: NSColor? = nil) {
+        target(rect, action, hint: hint)
+        highlight(action,in:rect,radius:6)
+        let (face,_,_) = controlFace(rect,action)
+        let size: CGFloat = name == "plus" ? 15 : 13
+        let dim = size*face.width/rect.width
+        g.symbol(name,NSRect(x:face.midX-dim/2,y:face.midY-dim/2,width:dim,height:dim),hit(rect) ? ink : tint ?? muted)
     }
 
-    override func draw(_ dirtyRect: NSRect) {
-        targets.removeAll()
-        NSGraphicsContext.saveGraphicsState()
-        defer { NSGraphicsContext.restoreGraphicsState() }
+    // The material mask and foreground must always share the same outline.
+    private var outline: NSBezierPath?
+    private func silhouette() -> NSBezierPath {
+        if let outline { return outline }
         let w = min(bounds.width, (camera?.width ?? 145)+20)
         let h = camera?.height ?? 5
         let open = progress
@@ -1059,8 +1749,8 @@ final class HubSurface: NSView, NSDraggingSource {
         let bottom = h+(bounds.height-h-10)*HubMotion.depth(open)
         let left = (bounds.width-width)/2
         let right = bounds.width-left
-        let radius = min(26, bottom/3)
-        let shoulder = min(10, bottom/3)
+        let radius = min(HubRail.radius, bottom/3)
+        let shoulder = min(HubRail.shoulder, bottom/3)
         let path = NSBezierPath()
         path.move(to: NSPoint(x: left, y: 0))
         path.curve(to: NSPoint(x: left+shoulder, y: shoulder),
@@ -1079,39 +1769,64 @@ final class HubSurface: NSView, NSDraggingSource {
                    controlPoint1: NSPoint(x: right-shoulder, y: 0.36*shoulder),
                    controlPoint2: NSPoint(x: right-0.64*shoulder, y: 0))
         path.close()
+        outline = path
+        return path
+    }
+
+    private func updateMask() {
+        guard let backdrop else { return }
+        backdrop.isHidden = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+        guard !backdrop.isHidden else { return }
+        let path = silhouette()
+        let mask = NSImage(size: bounds.size, flipped:true) { _ in
+            NSColor.black.setFill()
+            path.fill()
+            return true
+        }
+        mask.resizingMode = .stretch
+        backdrop.maskImage = mask
+    }
+
+    private var reducedTransparency = false
+    override func draw(_ dirtyRect: NSRect) {
+        targets.removeAll(keepingCapacity:true)
+        hoverHint = nil
+        floatingHint = nil
+        NSGraphicsContext.saveGraphicsState()
+        defer { NSGraphicsContext.restoreGraphicsState() }
+        let reduce = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+        if reducedTransparency != reduce {
+            reducedTransparency = reduce
+            updateMask()
+        }
+        NSGraphicsContext.current?.cgContext.clear(bounds)
+        let path = silhouette()
+        let open = progress, bottom = path.bounds.maxY
         NSGraphicsContext.saveGraphicsState()
         let shadow = NSShadow()
         shadow.shadowOffset = NSSize(width: 0, height: -2)
-        shadow.shadowColor = g.color(0, 0.36)
-        shadow.shadowBlurRadius = 6
+        shadow.shadowColor = g.color(0, 0.20)
+        shadow.shadowBlurRadius = 7
         shadow.set()
-        NSColor.black.setFill()
+        // The material only softens the desktop behind this matte surface.
+        g.color(0x222429,reduce ? 1 : 0.95).setFill()
         path.fill()
         NSGraphicsContext.restoreGraphicsState()
         path.addClip()
-        NSGradient(starting: g.color(0x030304), ending: g.color(0x151619))?.draw(
-            in: NSRect(x: 0, y: 0, width: bounds.width, height: 130+inset), angle: 90)
-        g.color(0x151619).setFill()
-        box(0,130,bounds.width,bounds.height).fill()
-        g.color(0xffffff,0.08).setStroke()
-        path.lineWidth = 1
-        path.stroke()
-
-        let chrome = HubMotion.phase(open, from: 0.30, to: 0.77)
-        let body = HubMotion.phase(open, from: 0.42, to: 1)
-        drawGroup(alpha: chrome, shift: -3*(1-chrome)) { drawHeader() }
-        drawGroup(alpha: body, shift: -9*(1-body)) { drawOverview() }
-        guard let page, reveal > 0 else { return }
-        drawGroup(alpha: reveal * body, shift: -8*(1-reveal)) {
-            g.color(0xffffff, 0.085).setFill()
-            box(detailLeft,130,detailWidth,1).fill()
-            icon("chevron.up", box(detailRight-29,142,29,28), .collapse)
-            switch page {
-            case .shelf: drawShelf()
-            case .display: drawDisplay()
-            case .clipboard: drawClipboard()
-            }
+        // Preserve an opaque black lip around the physical camera.
+        if let camera {
+            NSGradient(starting:g.color(0x030405),ending:g.color(0x030405,0))?.draw(
+                from:NSPoint(x:0,y:camera.height-4),to:NSPoint(x:0,y:min(bottom+16,camera.height+42)),
+                options:.drawsBeforeStartingLocation)
         }
+
+        let chrome = HubMotion.phase(open, from: 0.22, to: 0.72)
+        let body = HubMotion.phase(open, from: 0.30, to: 0.92)
+        drawGroup(alpha: body, shift: -9*(1-body)) { drawOverview() }
+        drawGroup(alpha: chrome, shift: -3*(1-chrome)) { drawHeader() }
+        // The file or module under a stationary pointer can change after a
+        // wheel gesture, a page turn or a synchronisation update.
+        if pointer != nil && progress >= 0.95 { updateHover() }
     }
 
     private func drawGroup(alpha: CGFloat, shift: CGFloat, content: () -> Void) {
@@ -1119,298 +1834,505 @@ final class HubSurface: NSView, NSDraggingSource {
         ctx.saveGState()
         ctx.setAlpha(alpha)
         ctx.translateBy(x: 0, y: shift)
-        ctx.beginTransparencyLayer(auxiliaryInfo: nil)
+        if alpha < 1 { ctx.beginTransparencyLayer(auxiliaryInfo: nil) }
         content()
-        ctx.endTransparencyLayer()
+        if alpha < 1 { ctx.endTransparencyLayer() }
         ctx.restoreGState()
     }
     private func section(_ index: Int32) -> NSRect {
-        box(CGFloat(mi_hub_x(geometry, index, offset)), 36, CGFloat(mi_hub_width(geometry, index)), 83)
+        box(HubRail.shoulder+CGFloat(mi_hub_x(geometry, index, offset)), HubRail.moduleTop,
+            CGFloat(mi_hub_width(geometry, index)), HubRail.moduleHeight)
     }
 
     private func drawHeader() {
-        if let ctx = NSGraphicsContext.current?.cgContext {
-            ctx.saveGState()
-            ctx.translateBy(x: 35, y: inset+17)
-            ctx.scaleBy(x: 0.80, y: 0.80)
-            ctx.rotate(by: -.pi/5)
-            ctx.setLineWidth(1.55)
-            ctx.setStrokeColor(accent.cgColor)
-            ctx.strokeEllipse(in: NSRect(x: -11, y: -5.8, width: 22, height: 11.6))
-            ctx.setFillColor(accent.cgColor)
-            ctx.fillEllipse(in: NSRect(x: -3.2, y: -3.2, width: 6.4, height: 6.4))
-            ctx.setFillColor(g.color(0xd5ecff).cgColor)
-            ctx.fillEllipse(in: NSRect(x: 6.1, y: -5.7, width: 4, height: 4))
-            ctx.restoreGState()
-        }
-        label("OrbitHub", in: box(49,3,92,28), size: 13, weight: .semibold, color: ink)
-        let right = bounds.width - 62
+        let mark = markRect
+        let (_,depth,_) = controlFace(mark,.settings)
+        let size = HubRail.markSize - (g.motion ? 1.25*depth : 0)
+        let tint = snapshot.online ? ink : muted
+        let heat = g.motion ? orbitHeat : (overOrbit ? CGFloat(1) : 0)
+        OrbitMark.draw(in:NSRect(x:mark.midX-size/2,y:mark.midY-size/2,width:size,height:size),
+                       color:tint.blended(withFraction:heat,of:accent) ?? tint)
+        g.color(0xffffff,0.13).setFill()
+        box(viewport.minX-1,HubRail.center-17,1,34).fill()
+        if keyboardIndex == -1 { g.flat(mark.insetBy(dx:2,dy:2),8,.clear,accent) }
+        let status = snapshot.online ? "已连接" : "离线"
+        target(mark,.settings,hint:"Orbit Hub · 设置 · " + status)
         let blocked = ProcessInfo.processInfo.systemUptime < dragWarningUntil
-        let brief = blocked ? "请先添加暂存区" : message ?? snapshot.importNotice
-        if let brief {
-            let start = (camera?.height ?? 0) > inset ? bounds.midX + (camera?.width ?? 0)/2 + 6 : 158
-            label(brief, in: box(start,3,right-start,28), size: 11, color: accent, alignment: .right)
-        } else {
-            (snapshot.online ? mint : muted).setFill()
-            NSBezierPath(ovalIn: box(right-55,14,6,6)).fill()
-            label(snapshot.online ? "已连接" : "离线", in: box(right-42,3,42,28), size: 11, color: muted)
-        }
-        let gear = gearRect
-        target(gear,.settings)
-        if let ctx = NSGraphicsContext.current?.cgContext {
-            ctx.saveGState()
-            ctx.translateBy(x: gear.midX, y: gear.midY)
-            ctx.rotate(by: gearHeat * 0.45)
-            g.symbol("gearshape",NSRect(x:-8,y:-8,width:16,height:16),overGear ? accent : muted)
-            ctx.restoreGState()
-        }
+        let notice = blocked ? "请先添加暂存区" : message ?? snapshot.importNotice
+        let selected = selectedFiles.isEmpty ? nil : "已选 \(selectedFiles.count) 项"
+        let brief = hoverHint ?? notice ?? selected
+        if let camera {
+            // Text stays clear of the camera. Long hints fit in the
+            // click-through label below the bar instead of over a key.
+            let gap = camera.width*max(1,bounds.width/anchor.frame.width)
+            let left:CGFloat = 22
+            let right = bounds.midX+gap/2+8
+            if bounds.midX-gap/2-left > 56 {
+                label(status,in:NSRect(x:left,y:0,width:54,height:inset),size:11,weight:.medium,color:muted)
+            }
+            if let brief {
+                let width = bounds.width-right-22
+                let length = (brief as NSString).size(withAttributes:[.font:NSFont.systemFont(ofSize:11.5)]).width
+                if length < width {
+                    label(brief,in:NSRect(x:right,y:0,width:width,height:inset),size:11.5,
+                          color:hoverHint == nil && notice != nil ? accent : muted,alignment:.right,filename:true)
+                } else if progress >= 0.95 { floatingHint = brief }
+            }
+        } else if progress >= 0.95 { floatingHint = brief }
     }
 
     private func drawOverview() {
         let area = viewport
         NSGraphicsContext.saveGraphicsState()
-        NSBezierPath(rect: area).addClip()
-        targetClip = area
+        // The clipboard warning lives above the keys. Expand the vertical
+        // clip only, so it remains interactive without entering the Orbit cell.
+        let clip = area.insetBy(dx:0,dy:-HubRail.moduleTop)
+        NSBezierPath(rect: clip).addClip()
+        // The fixed leading strip never scrolls or accepts module hits.
+        targetClip = clip
         for index in 0..<slotCount {
             let slot = section(index)
             guard slot.intersects(area) else { continue }
             let module = module(at: index)
             // The shelf can straddle the viewport after scrolling by one
-            // unit. Reflow its header, add button and complete file tiles
+            // unit. Reflow its add button and complete file tiles
             // within the visible columns; never leave half a drag target.
-            let rect = module == .shelf ? slot.intersection(area) : slot
-            guard rect.width >= 146 else { continue }
-            target(rect, module?.action ?? .editLayout)
-            let active = page != nil && module?.page == page
-            let heat = max(active ? 0.65 : 0, warmth[index] ?? 0)
-            let focus = keyboardIndex == index
-            if heat > 0 || focus {
-                g.flat(rect.insetBy(dx: 2, dy: 1), 12, g.color(0xffffff, heat*0.055),
-                       focus ? accent.withAlphaComponent(0.70) : nil)
+            var rect = slot
+            if module == .shelf && offset == destination && snapTimer == nil {
+                let visible = slot.intersection(area)
+                let units = floor(visible.width/HubRail.unit)
+                guard units >= 1 else { continue }
+                rect = visible
+                rect.size.width = units*HubRail.unit
+                if slot.minX < area.minX { rect.origin.x = visible.maxX-rect.width }
             }
-            if rect.minX > area.minX {
-                g.color(0xffffff, 0.105).setFill()
-                box(rect.minX, 45, 1, 64).fill()
+            let heat = warmth[index] ?? 0
+            let focus = keyboardIndex == index && keyboardAction == nil
+            if focus {
+                g.flat(rect.insetBy(dx: 2, dy: 1),10,.clear,accent.withAlphaComponent(0.70))
+            } else if heat > 0 && (module == .device || module == .capacity || module == nil) {
+                g.flat(rect.insetBy(dx:2,dy:1),10,g.color(0xffffff,heat*0.046))
+            }
+            let prior = index > 0 ? self.module(at:index-1) : nil
+            let adjacentBoards = (module == .display && prior == .clipboard) ||
+                                 (module == .clipboard && prior == .display)
+            if rect.minX > area.minX && !adjacentBoards {
+                let seam = box(rect.minX-0.5,HubRail.center-17,1,34)
+                g.color(0xffffff,0.12).setFill()
+                seam.fill()
             }
             guard let module else {
-                let r = rect.insetBy(dx: 9, dy: 9)
+                target(rect, .editLayout, hint: "编辑模块布局")
+                let r = HubRail.board(rect)
                 let edge = NSBezierPath(roundedRect: r, xRadius: 10, yRadius: 10)
                 edge.setLineDash([4,4],count:2,phase:0)
                 g.color(0xffffff, 0.15).setStroke()
                 edge.stroke()
-                g.symbol("plus", box(r.midX-41,70,15,15), accent)
-                label("添加模块", in: box(r.midX-19,62,66,31), size: 13, weight: .medium, color: muted)
+                g.symbol("plus",box(r.midX-41,HubRail.center-7.5,15,15),accent)
+                label("添加模块",in:box(r.midX-19,HubRail.center-15.5,66,31),size:13,weight:.medium,color:muted)
                 continue
             }
-            let tint = active ? accent : muted
-            let x = rect.minX
-            g.symbol(module.symbol, box(x+9,45,16,16), tint)
-            let title = module == .display && !snapshot.model.monitors.isEmpty ? snapshot.model.headerTitle : module.label
-            label(title, in: box(x+30,38,rect.width-41,29), size: 13, weight: .medium, color: tint)
-            if module == .shelf {
-                let hidden = Int(((rect.minX - slot.minX) / CGFloat(MI_HUB_UNIT)).rounded())
-                drawShelfOverview(rect, tint: tint, hiddenUnits: hidden)
-                continue
-            }
-            let value: String
             switch module {
-            case .display:
-                let model = snapshot.model
-                value = model.selectedSeg.map { model.inputs[$0].short } ?? model.currentLabel
-            case .clipboard: value = clipboardSummary
-            case .device:
-                value = snapshot.online ? (snapshot.peerAddress.isEmpty ? "已连接" : snapshot.peerAddress) : "离线"
-            case .capacity:
-                let used = snapshot.files.reduce(UInt64(0)) { $0 + $1.size }
-                value = used == 0 ? "0 MB" : ByteCountFormatter.string(fromByteCount: Int64(clamping: used),
-                                                                       countStyle: .binary)
-            case .shelf: continue
+            case .shelf:
+                let hidden = Int(((rect.minX - slot.minX) / CGFloat(MI_HUB_UNIT)).rounded())
+                drawShelf(rect, hiddenUnits: hidden)
+            case .display: drawDisplay(rect)
+            case .clipboard: drawClipboard(rect)
+            case .device, .capacity: drawSummary(module, rect)
             }
-            let arrow = module == .device ? "chevron.right" : (active ? "chevron.up" : "chevron.down")
-            let size: CGFloat = value.count > 12 ? 14 : value.count > 8 ? 16 : 19
-            label(value, in: box(x+8,69,131,42), size: size, weight: .semibold, color: ink)
-            g.symbol(arrow, box(rect.maxX-26,82,13,16), tint)
+        }
+        if let keyboardAction, let keyboardIndex, keyboardIndex >= 0 {
+            let slot = section(keyboardIndex)
+            for (rect, action) in targets where action == keyboardAction && rect.intersects(slot) {
+                g.flat(rect.insetBy(dx:0.5,dy:0.5),6,.clear,accent)
+                break
+            }
         }
         targetClip = nil
         NSGraphicsContext.restoreGraphicsState()
         if geometry.maxScroll > 0 {
-            let track = box(bounds.midX-42,123,84,3)
-            let width = track.width * CGFloat(geometry.visible) / CGFloat(geometry.units)
+            let track = box(area.midX-70,HubRail.trackTop,140,2)
+            let width = track.width * area.width / (area.width + CGFloat(geometry.maxScroll))
             let x = track.minX + (track.width-width)*CGFloat(offset/geometry.maxScroll)
-            g.flat(track,1.5,g.color(0xffffff,0.1))
-            g.flat(box(x,123,width,3),1.5,g.color(0xffffff,0.54))
+            g.flat(track,1,g.color(0xffffff,0.1))
+            g.flat(box(x,HubRail.trackTop,width,2),1,g.color(0xffffff,0.54))
         }
     }
 
-    private func drawShelfOverview(_ rect: NSRect, tint: NSColor, hiddenUnits: Int) {
+    private func drawSummary(_ module: HubModule, _ rect: NSRect) {
         let x = rect.minX
-        let count = String(snapshot.files.count)
-        label(count,in: box(x+76,38,30,29),size:12,color:tint)
-        let arrow = x+82+CGFloat(count.count)*8
-        g.symbol(page == .shelf ? "chevron.up" : "chevron.down",box(arrow,46,12,14), tint)
-        icon("plus", box(rect.maxX-34,39,28,28), .add, tint: accent)
-        let inner = box(x+9,70,rect.width-18,40)
-        if draggingIn || snapshot.files.isEmpty {
-            target(inner,.add)
-            g.flat(inner,10,g.color(0x78bdff, draggingIn ? 0.14 : hit(inner) ? 0.08 : 0.03))
-            let outline = NSBezierPath(roundedRect:inner, xRadius:10, yRadius:10)
-            outline.setLineDash([4,4],count:2,phase:0)
-            outline.lineWidth = 1
-            (draggingIn ? accent : g.color(0x424852)).setStroke()
-            outline.stroke()
-            g.symbol("arrow.down.to.line",box(inner.midX-55,82,16,16),accent)
-            label(draggingIn ? "松开以暂存" : "拖入或添加文件",in: box(inner.midX-31,70,102,40),size:13,
-                  weight:.medium,color:draggingIn ? ink : muted)
+        let y = HubRail.margin
+        let iconRect = box(x+12,HubRail.center-11,22,22)
+        g.symbol(module.symbol,iconRect,module == .device && snapshot.online ? mint : muted)
+        label(module.label,in:box(x+42,y-1,112,19),size:11.5,weight:.medium,color:muted)
+        if module == .device {
+            let value = snapshot.online ? (snapshot.peerAddress.isEmpty ? "已连接" : snapshot.peerAddress) : "离线"
+            target(rect,.connection,hint:"互联与同步 · " + value)
+            label(value,in:box(x+42,y+18,rect.width-68,24),size:12.5,weight:.medium,color:ink)
+            g.symbol("chevron.right",box(rect.maxX-22,HubRail.center-7,10,14),muted)
         } else {
-            let slots = max(1,Int((rect.width/CGFloat(MI_HUB_UNIT)).rounded())*2-1)
-            let step = (inner.width+8)/CGFloat(slots)
-            // Match the Windows preview. A left-clipped cell advances the
-            // sample by two files, keeping the visible tail in place.
-            let first = max(0, min(2*hiddenUnits, snapshot.files.count-slots))
-            for (i,file) in snapshot.files.dropFirst(first).prefix(slots).enumerated() {
-                fileTile(file, box(inner.minX+CGFloat(i)*step,70,step-8,40), compact: true)
-            }
-        }
-    }
-    private var clipboardSummary: String {
-        let value: String
-        if !snapshot.canEnable { value = snapshot.enabled == 0 ? "未连接" : "等待连接" }
-        else if snapshot.enabled == 0 { value = "已关闭" }
-        else if ["权限","允许","失败","无法","检查","不可用","不足"].contains(where: { snapshot.clipStatus.contains($0) }) {
-            value = "同步异常"
-        } else {
-            switch snapshot.enabled {
-            case ClipboardKind.image.rawValue: value = "仅图片"
-            case ClipboardKind.text.rawValue: value = "仅文本"
-            case ClipboardKind.files.rawValue: value = "仅文件"
-            case 7: value = "全部同步"
-            default: value = "部分同步"
-            }
-        }
-        return value
-    }
-
-    private func fileTile(_ file: HubFile, _ rect: NSRect, compact: Bool) {
-        let hover = hit(rect), selected = selectedFiles.contains(file.id)
-        target(rect,.export(file))
-        g.flat(rect,11,g.color(selected ? 0x223a51 : hover ? 0x30343b : 0x222328),
-               selected ? accent.withAlphaComponent(0.65) : nil)
-        let x = rect.minX
-        let size: CGFloat = compact ? 26 : 32
-        let frame = NSRect(x: x+6, y: rect.midY-size/2, width: size, height: size)
-        let image = HubFileIcons.image(file)
-        if image.isValid {
-            image.draw(in: frame, from: .zero, operation: .sourceOver, fraction: 1,
-                       respectFlipped: true, hints: nil)
-        } else { g.symbol("doc", frame.insetBy(dx: 3, dy: 3), accent) }
-        let textX = frame.maxX + 4
-        let name = NSRect(x:textX,y:rect.midY-(compact ? 11 : 20),
-                          width:rect.maxX-textX-(hover && !compact ? 26 : 6),height:22)
-        let stem = (file.name as NSString).deletingPathExtension
-        label(compact && !stem.isEmpty ? stem : file.name, in:name, size:compact ? 12 : 13,
-              weight:.medium, color:ink, filename:true)
-        if !compact {
-            let size = ByteCountFormatter.string(fromByteCount: Int64(clamping:file.size), countStyle:.file)
-            label(size, in:NSRect(x:textX,y:rect.midY,width:rect.maxX-textX-6,height:20),size:11,color:muted)
-            if hover {
-                icon("xmark",NSRect(x:rect.maxX-25,y:rect.minY+5,width:21,height:22),.clear(file))
+            target(rect,.capacity,hint:"查看暂存区 · 最多 4 GB")
+            let used = snapshot.files.reduce(0.0) { $0 + Double($1.size) }
+            let value = used >= 1073741824 ? String(format:"%.1f GB",used/1073741824) :
+                used >= 1048576 ? String(format:"%.1f MB",used/1048576) : String(format:"%.0f KB",used/1024)
+            let line = rect.width-54
+            label(value,in:box(x+42,y+17,line,21),size:14,weight:.semibold,color:ink)
+            g.flat(box(x+42,y+HubRail.keyHeight-3,line,3),1.5,g.color(0x393b43))
+            if used > 0 {
+                let width = min(line,max(3,CGFloat(used/4294967296)*line))
+                g.flat(box(x+42,y+HubRail.keyHeight-3,width,3),1.5,mint)
             }
         }
     }
 
-    private func drawShelf() {
-        let count = snapshot.files.count
-        let cols = detailWidth < 600 ? 3 : 4
-        let limit = 2*cols
-        pageStart = min(pageStart, max(0, (count-1)/limit*limit))
-        let left = detailLeft, right = detailRight
-        let shares = min(196, detailWidth*0.33)
-        let end = right - (count > limit ? 201 : 89)
-        label(snapshot.sharing, in:box(left,141,shares,30),size:13,weight:.medium,color:ink)
-        label(snapshot.importNotice ?? snapshot.shelfStatus, in:box(left+shares+6,141,end-left-shares-6,30),
-              size:12,color:muted)
-        icon("plus", box(right-71,142,28,28), .add, tint: accent)
-        if count > limit {
-            if pageStart > 0 { icon("chevron.left",box(right-195,144,24,24),.browse(pageStart-limit)) }
-            label("\(pageStart/limit+1) / \((count+limit-1)/limit)",in:box(right-169,141,56,30),size:12,
-                  color:muted,alignment:.center)
-            if pageStart+limit < count { icon("chevron.right",box(right-111,144,24,24),.browse(pageStart+limit)) }
+    private func shade(_ off: Int, _ on: Int, _ level: CGFloat) -> NSColor {
+        if level <= 0 { return g.color(off) }
+        if level >= 1 { return g.color(on) }
+        return g.color(off).blended(withFraction:level,of:g.color(on)) ?? g.color(off)
+    }
+
+    // Movement affects the artwork only, never its pointer or keyboard target.
+    private func controlFace(_ rect: NSRect, _ action: HubAction) -> (NSRect,CGFloat,CGFloat) {
+        let isPressed = pressed.map { $0.action == action && rect.contains($0.point) } ?? false
+        let down: CGFloat = isPressed ? 1 : releasingKey == action ? pressure : 0
+        let hover: CGFloat = hotAction == action && hit(rect) ? hotAmount : (coolingAction == action ? coolingAmount : 0)
+        let amount: CGFloat = g.motion ? down*0.02 : 0
+        let face = rect.insetBy(dx:rect.width*amount,dy:rect.height*amount)
+        return (face,down,hover)
+    }
+
+    // A whole module has one surface. Hits stay separate but even a
+    // hovered, selected or pressed key never receives its own backplate.
+    private var boardColor: NSColor { g.color(0x292c32) }
+    private func drawBoard(_ rect:NSRect) {
+        let board = HubRail.board(rect)
+        let outline = NSBezierPath(roundedRect:board,xRadius:HubRail.keyRadius,yRadius:HubRail.keyRadius)
+        boardColor.setFill()
+        outline.fill()
+        outline.lineWidth = 0.8
+        g.color(0xffffff,0.08).setStroke()
+        outline.stroke()
+    }
+
+    private func glyphFrame(_ tile:NSRect, _ action:HubAction) -> NSRect {
+        let (_,pressure,heat) = controlFace(tile,action)
+        guard g.motion else { return tile }
+        let inset = HubRail.keyHeight*(pressure*0.11-heat*0.05)/2
+        // No position change from selection, peer status or numbering.
+        return tile.insetBy(dx:inset,dy:inset).offsetBy(dx:0,dy:pressure*0.65)
+    }
+
+    private func lamp(_ tile:NSRect, _ color:NSColor, level:CGFloat, width:CGFloat = HubRail.lampWidth) {
+        guard level > 0 else { return }
+        let led = NSRect(x:tile.midX-width/2,y:tile.maxY-HubRail.lampInset-1,width:width,height:2)
+        g.flat(led.insetBy(dx:-1.8,dy:-2.24),3.24,color.withAlphaComponent(0.062*level))
+        g.flat(led.insetBy(dx:-0.9,dy:-1.12),2.12,color.withAlphaComponent(0.14*level))
+        let core = color.blended(withFraction:0.15,of:.white) ?? color
+        g.flat(led,1,core.withAlphaComponent(level))
+    }
+
+    private func drawDisplay(_ rect: NSRect) {
+        let model = snapshot.model
+        let count = model.inputs.count
+        let step = HubRail.pageSize(count)
+        let paged = count > 4
+        let columns = paged ? 4 : count
+        let next = inputStart+step
+        if hit(rect) { hoverHint = model.headerTitle + " · " + model.currentLabel + " · 右键管理" }
+        drawBoard(rect)
+        let clip = resizing
+        if clip {
+            NSGraphicsContext.saveGraphicsState()
+            NSBezierPath(roundedRect:HubRail.board(rect),xRadius:HubRail.keyRadius,yRadius:HubRail.keyRadius).addClip()
         }
-        if count == 0 || draggingIn {
-            let empty = box(left,183,detailWidth,119)
-            target(empty,.add)
-            g.flat(empty,14,g.color(0x78bdff, draggingIn ? 0.14 : hit(empty) ? 0.09 : 0.045))
-            g.symbol("tray.and.arrow.down",box(bounds.midX-14,207,28,28),accent)
-            label(draggingIn ? "松开以暂存" : "拖入文件或点击添加",
-                  in:box(left,243,detailWidth,26),size:14,color:ink,alignment:.center)
+        defer { if clip { NSGraphicsContext.restoreGraphicsState() } }
+        if count == 0 {
+            label(model.monitors.isEmpty ? "未连接显示器" : "暂无输入源",in:HubRail.board(rect),
+                  size:12,color:muted,alignment:.center)
             return
         }
-        let step = (detailWidth+8)/CGFloat(cols)
-        for (i,file) in snapshot.files.dropFirst(pageStart).prefix(limit).enumerated() {
-            fileTile(file,box(left+CGFloat(i%cols)*step,181+CGFloat(i/cols)*66,step-8,58),compact:false)
+        let page = model.inputs.dropFirst(inputStart).prefix(step)
+        let active = model.selectedSeg.map { $0-inputStart }
+        let peerCode = snapshot.onlinePeerCode
+        let blue = g.color(0xa5d7ff)
+        for (index,input) in page.enumerated() {
+            let tile = HubRail.key(rect,index:index,count:columns)
+            let action = HubAction.source(input.code)
+            let peer = input.code == peerCode
+            var hint = model.headerTitle + " · " + input.title
+            if input.code == model.selfCode { hint += " · 本机" }
+            if peer { hint += " · 对端在线" }
+            if active == index { hint += " · 当前输入" }
+            target(tile,action,hint:hint + " · 右键管理")
+            let level = sourceLevels[input.code] ?? (active == index ? 1 : 0)
+            let tint = hit(tile) ? ink : g.color(0xd5dbe4)
+            drawPort(ports[inputStart+index],in:glyphFrame(tile,action),ink:tint,fill:boardColor)
+            // One fixed indicator per socket, including intermediate animation frames.
+            let color = peer ? shade(0x74dfb8,0xffca86,level) : blue
+            lamp(tile,color,level:peer ? 1 : level)
+        }
+        if paged {
+            let first = next < count ? next : 0
+            let tile = HubRail.key(rect,index:3,count:4)
+            let action = HubAction.inputs(first)
+            target(tile,action,hint:first == 0 ? "返回首组输入源" : "下一组输入源")
+            let face = glyphFrame(tile,action)
+            let size = 13*face.height/HubRail.keyHeight
+            g.symbol(first == 0 ? "chevron.left" : "chevron.right",
+                     NSRect(x:face.midX-size/2,y:face.midY-size/2,width:size,height:size),hit(tile) ? ink : muted)
         }
     }
-    private func drawDisplay() {
-        let model = snapshot.model
-        let left = detailLeft, right = detailRight
-        let titleWidth = min(222,detailWidth*0.35)
-        label(model.headerTitle,in:box(left,141,titleWidth,30),size:13,weight:.medium,color:ink)
-        label(model.currentLabel,in:box(left+titleWidth+7,141,detailWidth-titleWidth-188,30),size:12,color:muted)
-        if model.monitors.count > 1 {
-            link("切换显示器",box(right-164,142,100,28),.monitor((model.monIndex+1)%model.monitors.count),emphasis:true)
-        } else if model.canMirror {
-            link(model.isMirrored ? "恢复扩展" : "镜像到内建屏",box(right-175,142,120,28),.mirror,emphasis:true)
+
+    // Geometry mirrors windows/hub_key_art.h, including the small number
+    // disk. Draw paths in logical units so 1×, ultrawide and Retina all
+    // get native strokes, with no font or SF Symbol substitutions.
+    private func drawPort(_ port: HubPort, in face:NSRect, ink:NSColor, fill:NSColor) {
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        ctx.saveGState()
+        defer { ctx.restoreGState() }
+        // Never nudge the socket to make room for its corner number.
+        let center = HubRail.glyphCenter(face)
+        ctx.translateBy(x:center.x,y:center.y)
+        ctx.scaleBy(x:face.height/HubRail.keyHeight,y:face.height/HubRail.keyHeight)
+        ctx.setLineWidth(1.72)
+        ctx.setLineJoin(.round)
+        ctx.setLineCap(.round)
+        ctx.setStrokeColor(ink.cgColor)
+        ctx.setFillColor(ink.cgColor)
+        func move(_ x:CGFloat,_ y:CGFloat) { ctx.move(to:CGPoint(x:x,y:y)) }
+        func line(_ x:CGFloat,_ y:CGFloat) { ctx.addLine(to:CGPoint(x:x,y:y)) }
+        func shell(_ width:CGFloat,_ height:CGFloat,_ radius:CGFloat,_ y:CGFloat=0) {
+            let r = CGRect(x:-width/2,y:y-height/2,width:width,height:height)
+            ctx.addPath(CGPath(roundedRect:r,cornerWidth:radius,cornerHeight:radius,transform:nil))
         }
-        let cols = min(4,max(1,model.inputs.count))
-        let width = (detailWidth+8)/CGFloat(cols)-8
-        let height: CGFloat = model.inputs.count > 4 ? 58 : 123
-        for (i,input) in model.inputs.prefix(8).enumerated() {
-            let x = left+CGFloat(i%cols)*(width+8)
-            let y = 181+CGFloat(i/cols)*66
-            let rect = box(x,y,width,height)
-            let chosen = input.code == model.currentCode
-            target(rect,.source(input.code))
-            g.flat(rect,11,g.color(chosen ? 0x20364b : hit(rect) ? 0x33363b : 0x232428),
-                   chosen ? accent.withAlphaComponent(0.6) : nil)
-            let sub = input.code == model.selfCode ? "本机" : input.code == model.peerCode ? "对端" : ""
-            let cy = y+height/2
-            label(input.short, in: box(x+14,cy-23,width-28,26), size:15,weight:.semibold,
-                  color:chosen ? accent : ink, alignment:.center)
-            label(sub.isEmpty ? (chosen ? "当前输入" : "切换") : sub,in:box(x+14,cy+4,width-28,18),
-                  size:12,color:chosen ? accent : muted,alignment:.center)
-            if chosen { g.symbol("checkmark",box(x+width-27,y+9,15,15),accent) }
+        switch port.family {
+        case .dp:
+            move(-8.3,-5.85); line(4.95,-5.85); line(9.8,-1); line(9.8,4.35)
+            ctx.addQuadCurve(to:CGPoint(x:8.3,y:5.85),control:CGPoint(x:9.8,y:5.85))
+            line(-8.3,5.85)
+            ctx.addQuadCurve(to:CGPoint(x:-9.8,y:4.35),control:CGPoint(x:-9.8,y:5.85))
+            line(-9.8,-4.35)
+            ctx.addQuadCurve(to:CGPoint(x:-8.3,y:-5.85),control:CGPoint(x:-9.8,y:-5.85))
+            ctx.closePath()
+            move(-5.35,0.8); line(5.35,0.8)
+        case .hdmi:
+            move(-8.9,-5.3); line(8.9,-5.3)
+            ctx.addQuadCurve(to:CGPoint(x:10,y:-4.2),control:CGPoint(x:10,y:-5.3))
+            line(10,1.1); line(5.8,5.3); line(-5.8,5.3); line(-10,1.1); line(-10,-4.2)
+            ctx.addQuadCurve(to:CGPoint(x:-8.9,y:-5.3),control:CGPoint(x:-10,y:-5.3))
+            ctx.closePath()
+            move(-5.25,-0.45); line(5.25,-0.45)
+        case .usbC:
+            shell(20,10.6,5.3); move(-4.75,0); line(4.75,0)
+        case .vga:
+            move(-10,-5.8); line(10,-5.8); line(7.3,5.8); line(-7.3,5.8); ctx.closePath()
+            for row in [-1.85,1.85] {
+                for i in -1...1 {
+                    ctx.fillEllipse(in:CGRect(x:CGFloat(i*4)-0.96,y:CGFloat(row)-0.96,width:1.92,height:1.92))
+                }
+            }
+        case .dvi:
+            shell(20,11.6,2.1); move(-6.4,0); line(-3.2,0)
+            for i in 0...2 { move(CGFloat(3*i),-1.7); line(CGFloat(3*i),1.7) }
+        case .other:
+            shell(19,12,2.1,-1); move(0,5); line(0,8); move(-3.5,8); line(3.5,8)
         }
-        if model.inputs.isEmpty {
-            label("未检测到显示器",in:box(left,181,detailWidth,124),size:14,color:muted,alignment:.center)
+        ctx.strokePath()
+        guard let number = port.number else { return }
+        ctx.translateBy(x:HubRail.badgeOffset.x,y:HubRail.badgeOffset.y)
+        // Roman strokes, hand-hinted at 1×, match the connector artwork
+        // on Windows. VII and VIII need a slightly wider background.
+        let roman = ["","I","II","III","IV","V","VI","VII","VIII","IX"]
+        guard (1..<roman.count).contains(number) else { return }
+        let half: CGFloat = number == 8 ? 6.25 : number == 7 ? 5.55 : 4.7
+        let disk = NSRect(x:-half,y:-4.7,width:2*half,height:9.4)
+        g.flat(disk.insetBy(dx:-0.85,dy:-0.85),5.55,fill)
+        g.flat(disk,4.7,ink.withAlphaComponent(0.72))
+        let digits = roman[number]
+        let pitch:CGFloat = 2.08
+        let width:CGFloat = digits.reduce(-pitch) { $0 + pitch + ($1 == "I" ? 0 : 3) }
+        let h:CGFloat = number <= 3 ? 1.94 : 1.8
+        ctx.setStrokeColor(fill.cgColor)
+        ctx.setLineWidth(number <= 2 ? 1.35 : 1.12)
+        var left = -width/2
+        let scale = abs(ctx.ctm.a)
+        if (0.85...1.22).contains(scale), number != 5 {
+            let stem = left + ((6...8).contains(number) ? 3+pitch : 0)
+            let x = ctx.ctm.tx + scale*stem
+            left += (floor(x)+0.5-x)/scale
+        }
+        for digit in digits {
+            move(left,-h)
+            if digit == "I" { line(left,h) }
+            else if digit == "V" { line(left+1.5,h); line(left+3,-h) }
+            else { line(left+3,h); move(left+3,-h); line(left,h) }
+            left += pitch + (digit == "I" ? 0 : 3)
+        }
+        ctx.strokePath()
+    }
+
+    private func drawClipArt(_ kind:ClipboardKind, in face:NSRect, level:CGFloat, ink:NSColor, fill:NSColor) {
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        ctx.saveGState()
+        defer { ctx.restoreGState() }
+        let center = HubRail.glyphCenter(face)
+        ctx.translateBy(x:center.x,y:center.y)
+        let scale = face.height/HubRail.keyHeight * HubRail.clipScale
+        ctx.scaleBy(x:scale,y:scale)
+        ctx.setStrokeColor(ink.cgColor)
+        ctx.setFillColor(ink.cgColor)
+        ctx.setLineJoin(.round)
+        ctx.setLineCap(.round)
+        ctx.setLineWidth(1.72)
+        func move(_ x:CGFloat,_ y:CGFloat) { ctx.move(to:CGPoint(x:x,y:y)) }
+        func line(_ x:CGFloat,_ y:CGFloat) { ctx.addLine(to:CGPoint(x:x,y:y)) }
+        func curve(_ x1:CGFloat,_ y1:CGFloat,_ x2:CGFloat,_ y2:CGFloat,_ x:CGFloat,_ y:CGFloat) {
+            ctx.addCurve(to:CGPoint(x:x,y:y),control1:CGPoint(x:x1,y:y1),control2:CGPoint(x:x2,y:y2))
+        }
+        switch kind {
+        case .image:
+            let photo = CGRect(x:-9.6,y:-8.2,width:19.2,height:16.4)
+            ctx.addPath(CGPath(roundedRect:photo,cornerWidth:3.1,cornerHeight:3.1,transform:nil))
+            move(-9,5.9); line(-3.9,0.9); line(-0.6,4.1); line(4.3,-1.3); line(9.4,4)
+            ctx.fillEllipse(in:CGRect(x:-5.7,y:-4.5,width:3.4,height:3.4))
+        case .text:
+            move(-10.35,6.65); line(-5.4,-6.65); line(-4.85,-6.65); line(0.1,6.65)
+            move(-8.6,2); line(-1.6,2)
+            move(3.4,-1.3); curve(3.9,-2.8,5.6,-3.4,7,-3.2); curve(8.9,-3.1,10,-2.1,10,-0.2)
+            line(10,6.7); move(10,0.9); line(6.1,1.4); curve(3.8,1.7,3.1,2.8,3.1,4.2)
+            curve(3.1,6,4.8,7,6.5,6.8); curve(8.1,6.7,9.5,5.4,10,4.2)
+        case .files:
+            move(-9.9,-4.8); curve(-9.9,-6.5,-8.8,-7.6,-7.1,-7.6)
+            line(-3.6,-7.6); curve(-1.7,-7.6,-1.7,-6.6,-0.1,-5.2)
+            line(7.1,-5.2); curve(8.8,-5.2,9.9,-4.1,9.9,-2.4)
+            line(9.9,5); curve(9.9,6.7,8.8,7.8,7.1,7.8)
+            line(-7.1,7.8); curve(-8.8,7.8,-9.9,6.7,-9.9,5)
+            ctx.closePath()
+            move(-9.7,-2); line(9.7,-2)
+        }
+        ctx.strokePath()
+        if level < 1 {
+            let span = 9.6*(1-level)
+            ctx.setStrokeColor(fill.cgColor)
+            ctx.setLineWidth(4.4)
+            move(-span,span); line(span,-span); ctx.strokePath()
+            ctx.setStrokeColor(ink.cgColor)
+            ctx.setLineWidth(1.72)
+            move(-span,span); line(span,-span); ctx.strokePath()
         }
     }
-    private func drawClipboard() {
-        label("剪贴板同步",in:box(detailLeft,141,100,30),size:13,weight:.medium,color:ink)
-        label(snapshot.clipStatus,in:box(detailLeft+106,141,detailWidth-161,30),size:12,color:muted)
-        let kinds: [(ClipboardKind,String,String,String)] = [
-            (.image,"photo","图片","截图和单张静态图片"),
-            (.text,"text.alignleft","文本","可能含口令和验证码"),
-            (.files,"doc","文件","超过 50 MB 时确认发送")
+
+    private func drawClipboard(_ rect: NSRect) {
+        drawBoard(rect)
+        if hit(rect) { hoverHint = snapshot.clipHeaderHint }
+        let options: [(ClipboardKind,Int,String)] = [
+            (.image,0x91cbff,"截图和单张静态图片"),
+            (.text,0xc9b6ff,"可能含口令和验证码"),
+            (.files,0xffca86,"超过 50 MB 时确认发送")
         ]
-        for (i,entry) in kinds.enumerated() {
-            let (kind,symbol,name,detail) = entry
-            let step = (detailWidth+8)/3
-            let x = detailLeft+CGFloat(i)*step
-            let rect = box(x,181,step-8,123)
+        for (index,option) in options.enumerated() {
+            let (kind,color,note) = option
+            let tile = HubRail.key(rect,index:index,count:3)
             let on = snapshot.enabled & kind.rawValue != 0
             let allowed = on || snapshot.canEnable
-            if allowed { target(rect,.toggle(kind)) }
-            g.flat(rect,13,g.color(allowed && hit(rect) ? 0x32343a : 0x232428))
-            g.symbol(symbol,box(x+15,199,22,22),on ? accent : muted)
-            label(name,in:box(x+15,233,rect.width-30,24),size:15,weight:.semibold,color:ink)
-            label(detail,in:box(x+15,259,rect.width-24,24),size:rect.width < 180 ? 11 : 12,color:muted)
-            let amount = switchPositions[kind] ?? (on ? 1 : 0)
-            let track = box(rect.maxX-54,200,38,20)
-            g.flat(track,10,g.color(0x51535a))
-            if amount > 0 { g.flat(track,10,mint.withAlphaComponent(amount)) }
-            let thumb = box(rect.maxX-52+18*amount,202,16,16)
-            g.flat(thumb,8,allowed ? ink : muted)
-            if amount > 0 { g.flat(thumb,8,g.color(0x14332b,amount)) }
+            let action: HubAction = allowed ? .toggle(kind) : .connection
+            let hint = allowed ? (on ? "关闭" : "开启") + kind.hubLabel + "同步 · " + note
+                               : kind.hubLabel + "同步 · " + snapshot.clipStatus + " · 打开设置"
+            target(tile,action,hint:hint)
+            let level = keyLevels[kind] ?? (on ? 1 : 0)
+            let face = glyphFrame(tile,action)
+            let active = shade(0xd5dbe4,color,HubRail.clipTint)
+            let inactive = g.color(allowed ? 0x929eaf : 0x778292)
+            let tint = inactive.blended(withFraction:level,of:active) ?? (on ? active : inactive)
+            drawClipArt(kind,in:face,level:level,ink:tint,fill:boardColor)
+            lamp(tile,g.color(color),level:level,width:HubRail.lampWidth*0.5*(1+level))
+        }
+        if snapshot.clipWarning {
+            let warning = box(rect.midX-32,0,64,HubRail.margin)
+            target(warning,.connection,hint:snapshot.clipHeaderHint)
+            g.flat(box(rect.midX-2,HubRail.margin/2-2,4,4),2,snapshot.canEnable ? g.color(0xffbe75) : muted)
+        }
+    }
+
+    // Three positions per standard unit. Reserve one for adding files,
+    // and a second for paging only when the current shelf overflows.
+    private func capacity(in rect: NSRect) -> Int {
+        rect.isEmpty ? 1 : max(1,Int((rect.width/CGFloat(MI_HUB_UNIT)).rounded())*3-1)
+    }
+    private func shelfStep(in rect:NSRect) -> Int {
+        let count = capacity(in:rect)
+        return snapshot.files.count > count ? max(1,count-1) : count
+    }
+    private func drawShelf(_ rect: NSRect, hiddenUnits:Int) {
+        let files = snapshot.files
+        let count = files.count
+        let slots = shelfStep(in:rect)
+        let first = count <= capacity(in:rect) ? 0 :
+            min(max(0,count-1),shelfStart ?? max(0,min(3*hiddenUnits,count-slots)))
+        let last = min(first+slots,count)
+        // Keep one continuous rhythm across the whole shelf. The extra
+        // insets of each segment belong on the two outer edges.
+        let margin = (rect.width/HubRail.unit).rounded()*HubRail.inset
+        let edge = rect.maxX-margin-HubRail.pitch+6
+        let auxiliary = temporaryShelf || (!selectedFiles.isEmpty && !draggingIn)
+        let add = box(edge,auxiliary ? HubRail.center-24 : HubRail.margin,36,auxiliary ? 23 : HubRail.keyHeight)
+        if hit(rect) { hoverHint = "\(count) 项 · " + snapshot.sharing + " · " + snapshot.shelfStatus }
+        icon("plus",add,.add,hint:"添加文件 · " + snapshot.sharing,tint:ink)
+        if temporaryShelf {
+            icon("chevron.left",box(edge,HubRail.center+1,36,23),.capacity,hint:"返回暂存容量")
+        } else if auxiliary {
+            let chosen = selection
+            icon("trash",box(edge,HubRail.center+1,36,23),.clear(chosen),hint:"移除选中的 \(chosen.count) 个暂存副本",tint:g.color(0xffa699))
+        }
+        if draggingIn || files.isEmpty {
+            let drop = box(rect.minX+margin,HubRail.margin,rect.width-2*margin-HubRail.pitch,HubRail.keyHeight)
+            target(drop,.add,hint:snapshot.sharing)
+            g.flat(drop,8,g.color(0x96ceff,draggingIn ? 0.17 : hit(drop) ? 0.09 : 0.045))
+            if draggingIn {
+                let outline = NSBezierPath(roundedRect:drop,xRadius:8,yRadius:8)
+                outline.setLineDash([4,4],count:2,phase:0)
+                accent.setStroke()
+                outline.stroke()
+            }
+            label(draggingIn ? "松开以暂存" : "拖入文件",in:drop,size:12,weight:.medium,
+                  color:draggingIn ? ink : muted,alignment:.center)
+            return
+        }
+        if first > 0 || count > slots {
+            let range = "\(first+1)–\(last) / \(count)"
+            if first > 0 {
+                icon("chevron.left",box(edge-53,HubRail.margin,22,HubRail.keyHeight),.browse(max(0,first-slots)),hint:"上一组 · " + range)
+            }
+            if last < count {
+                icon("chevron.right",box(edge-29,HubRail.margin,22,HubRail.keyHeight),.browse(last),hint:"下一组 · " + range)
+            }
+        }
+        for (i,file) in files[first..<last].enumerated() {
+            let x = rect.minX + margin + CGFloat(i)*HubRail.pitch
+            fileTile(file,box(x+3,HubRail.margin,HubRail.pitch-6,HubRail.keyHeight))
+        }
+    }
+    private func fileTile(_ file: HubFile, _ rect: NSRect) {
+        let action = HubAction.export(file)
+        let selected = selectedFiles.contains(file.id)
+        target(rect,action,hint:file.name + " · " + file.sizeLabel)
+        let (face,down,hover) = controlFace(rect,action)
+        if selected {
+            g.flat(face,8,g.color(0x8cceff,0.16),g.color(0xb8e2ff,0.55))
+        } else if hover > 0 || down > 0 {
+            g.flat(face,8,g.color(0xffffff,0.07*hover+0.04*down))
+        }
+        let d = face.height*CGFloat(MI_HUB_ICON_CANVAS)/HubRail.keyHeight
+        let lift:CGFloat = g.motion ? 2*hover : 0
+        let frame = NSRect(x:face.midX-d/2+pageTravel,y:face.midY-d/2-lift,width:d,height:d)
+        let image = HubFileIcons.image(file)
+        if image.isValid {
+            image.draw(in:frame,from:.zero,operation:.sourceOver,fraction:1,respectFlipped:true,hints:nil)
+        } else { g.symbol("doc",frame.insetBy(dx:3,dy:3),muted) }
+        if selected {
+            let badge = NSRect(x:frame.maxX-10,y:frame.maxY-10,width:12,height:12)
+            g.flat(badge,6,g.color(0xc0e8ff))
+            g.symbol("checkmark",badge.insetBy(dx:2.5,dy:2.5),g.color(0x102839))
         }
     }
 }
@@ -1419,6 +2341,7 @@ final class HubSurface: NSView, NSDraggingSource {
 
 final class DesktopHub {
     let preferences = HubPreferences()
+    let handoff = HubHandoff()
     let shelf = HubShelf()
     var display: () -> PanelModel = { PanelModel() }
     var perform: (HubAction) -> Void = { _ in }
@@ -1428,17 +2351,24 @@ final class DesktopHub {
     var unavailableDisplay: (() -> CGDirectDisplayID?)?
     private let hotKey = HubHotKey()
     private var pulse: Timer?
-    private var motion: Timer?
+    private var hoverPulse: Timer?, dwell: Timer?
+    private var sampledPoint: NSPoint?
+    private var movingUntil: TimeInterval = 0
+    private var lastBlocked: CGDirectDisplayID?
+    private var triggerMode: HubHover = .off
+    private var triggerSize: HubTriggerSize = .standard
+    private var targets = [HubTriggerScreen]()
+    private(set) var triggerScreens = [HubTriggerScreen]()
     private var panel: HubPanel?
     private var surface: HubSurface?
     private var globalEvent: Any?
     private var localEvent: Any?
     private var hoverActivated = false
     private var lastTrigger: NSRect?
-    private var enteredAt: TimeInterval = 0
     private var exitedAt: TimeInterval?
     private var suppressUntilLeave = false
     private var closing = false
+    private var closingDeadline: TimeInterval = 0
     private var modal = false
     private var nextSample: TimeInterval = 0
     private var feedbackUntil: TimeInterval = 0
@@ -1447,15 +2377,29 @@ final class DesktopHub {
     var hotKeyActive: Bool { hotKey.registered }
     var shortcutConflict: Bool { shortcutConfigured && preferences.shortcut != .off && !hotKeyActive }
     var visible: Bool { panel != nil && !closing }
+    private var blockedID: CGDirectDisplayID? { triggerScreens.count > 1 ? unavailableDisplay?() : nil }
+    private var canHover: Bool {
+        guard let blocked = blockedID else { return !targets.isEmpty }
+        return targets.contains { $0.id != blocked }
+    }
     var mustKeepMenu: Bool {
-        !hotKeyActive && (shortcutConflict || preferences.hover == .off ||
-            (preferences.hover == .notch && !NSScreen.screens.contains { HubAnchor($0).camera != nil }))
+        !hotKeyActive && (shortcutConflict || !canHover)
     }
 
     func start() {
         hotKey.action = { [weak self] in self?.toggle() }
+        handoff.excludedScreen = { [weak self] in self?.blockedID }
+        handoff.panelBusy = { [weak self] in self?.panel != nil || self?.modal == true }
+        handoff.reservedArea = { [weak self] point in
+            guard let self else { return false }
+            return self.targets.contains { $0.anchor.hit(point,mode:self.triggerMode,size:self.triggerSize) }
+        }
         shelf.update()
         applyPreferences()
+        handoff.start()
+    }
+    private func startPulse() {
+        guard pulse == nil else { return }
         let timer = Timer(timeInterval: 0.055, repeats: true) { [weak self] _ in self?.sample() }
         timer.tolerance = 0.009
         pulse = timer
@@ -1463,24 +2407,71 @@ final class DesktopHub {
     }
     func stop() {
         closeImmediately()
-        pulse?.invalidate()
-        pulse = nil
+        stopTriggers()
+        handoff.stop()
         hotKey.stop()
         shelf.stop()
     }
     func applyPreferences() {
+        hotKey.stop()
+        handoff.reserveToolbar(preferences.shortcut)
         hotKey.apply(preferences.shortcut)
         shortcutConfigured = true
-        updateIcon()
-        if hoverActivated && preferences.hover == .off { dismiss() }
+        configureTriggers()
     }
     func screensChanged() {
         closeImmediately()
+        configureTriggers()
+    }
+    private func cancelDwell() {
+        dwell?.invalidate()
+        dwell = nil
+        lastTrigger = nil
+    }
+    private func stopTriggers() {
+        cancelDwell()
+        hoverPulse?.invalidate()
+        hoverPulse = nil
+        sampledPoint = nil
+    }
+    func configureTriggers() {
+        stopTriggers()
+        suppressUntilLeave = false
+        triggerScreens = HubTriggerScreen.connected()
+        triggerMode = preferences.hover
+        triggerSize = preferences.triggerSize
+        let selected = preferences.triggerScreens
+        handoff.updateScreens(triggerScreens, selected:selected)
+        targets = triggerScreens.filter { $0.matches(selected, mode:triggerMode) }
+        if hoverActivated && visible { dismiss() }
         updateIcon()
+        guard !targets.isEmpty else { return }
+        // Sample the pointer only. No event tap, input monitoring, or
+        // per-tick display enumeration. Stay at low cadence when parked.
+        let timer = Timer(timeInterval:0.07, repeats:true) { [weak self] timer in
+            guard let self, self.panel == nil else { return }
+            if !self.hotKeyActive && self.targets.count == 1 && self.triggerScreens.count > 1 {
+                let blocked = self.blockedID
+                if blocked != self.lastBlocked { self.updateIcon() }
+            }
+            let point = NSEvent.mouseLocation
+            let now = ProcessInfo.processInfo.systemUptime
+            if self.sampledPoint != point {
+                self.sampledPoint = point
+                self.movingUntil = now + 0.18
+            }
+            if now < self.movingUntil {
+                timer.fireDate = Date(timeIntervalSinceNow:0.018)
+                self.checkTrigger()
+            }
+        }
+        timer.tolerance = 0.003
+        hoverPulse = timer
+        RunLoop.main.add(timer, forMode:.common)
     }
     func updateIcon() {
-        let hasNotch = NSScreen.screens.contains { HubAnchor($0).camera != nil }
-        onMenuVisibility(preferences.needsIcon(hotKeyAvailable: hotKeyActive, hasNotch: hasNotch))
+        lastBlocked = blockedID
+        onMenuVisibility(preferences.needsIcon(hotKeyAvailable:hotKeyActive, hasTrigger:canHover))
     }
     func toggle() {
         if visible { dismiss() }
@@ -1503,16 +2494,28 @@ final class DesktopHub {
         if !visible { present(); temporary = true }
         feedbackUntil = ProcessInfo.processInfo.systemUptime+3
         surface?.message = text
-        surface?.needsDisplay = true
     }
 
     private func sample() {
         let now = ProcessInfo.processInfo.systemUptime
         guard !modal && NSApp.modalWindow == nil else { return }
-        if panel == nil && preferences.hover == .off { return }
         let point = NSEvent.mouseLocation
         if let panel, let surface {
-            guard !closing else { return }
+            // A large trigger can overhang a compact panel on either side.
+            let inTrigger = hoverActivated && surface.containsTrigger(point, mode:triggerMode, size:triggerSize)
+            if closing {
+                // A hidden view can lose display-link callbacks on a Space
+                // switch. Do not leave a stale panel or event monitor behind.
+                if now >= closingDeadline { closeImmediately() }
+                else if hoverActivated && !suppressUntilLeave && (panel.frame.contains(point) || inTrigger) {
+                    exitedAt = nil
+                    closing = false
+                    animate(open:true)
+                }
+                return
+            }
+            guard !surface.trackingMenu else { return }
+            panel.updateHint(surface.floatingHint)
             if now >= nextSample {
                 if now > feedbackUntil {
                     if temporary && !surface.isDragging { dismiss(); return }
@@ -1521,36 +2524,57 @@ final class DesktopHub {
                 refresh()
             }
             guard hoverActivated, !surface.isDragging, NSEvent.pressedMouseButtons == 0 else { return }
-            if panel.frame.insetBy(dx: -3, dy: -3).contains(point) { exitedAt = nil }
+            if inTrigger || panel.frame.insetBy(dx: -3, dy: -3).contains(point) { exitedAt = nil }
             else if let began = exitedAt {
-                if now-began > 0.20 { dismiss() }
+                if now-began >= HubMotion.leaveDelay { dismiss(allowReentry:true) }
             } else { exitedAt = now }
             return
         }
-        let trigger = preferences.hover
-        guard trigger != .off else { return }
-        guard let screen = HubAnchor.screen(at: point),
-              HubAnchor(screen).hit(point, mode: trigger), usable(screen) else {
-            lastTrigger = nil
+    }
+
+    private func checkTrigger(dwelled:Bool = false) {
+        guard panel == nil && !modal && NSApp.modalWindow == nil else { cancelDwell(); return }
+        let point = NSEvent.mouseLocation
+        guard let screen = targets.first(where:{ $0.anchor.hit(point,mode:triggerMode,size:triggerSize) }),
+              screen.id == nil || screen.id != blockedID else {
+            if lastTrigger != nil { cancelDwell() }
             suppressUntilLeave = false
             return
         }
         guard !suppressUntilLeave else { return }
-        if lastTrigger != screen.frame {
-            enteredAt = now
-            lastTrigger = screen.frame
-        }
-        // A drag to the notch should feel immediate. Ordinary menu travel
-        // must pause briefly before it opens the tools.
-        let dragging = NSEvent.pressedMouseButtons & 1 != 0
-        if now-enteredAt >= (dragging ? 0.05 : 0.17) {
-            show(on: HubAnchor(screen), hover: true)
+        // Check the live location at the deadline, even if the pointer
+        // stopped moving. A drag may enter immediately.
+        if NSEvent.pressedMouseButtons & 1 != 0 || (dwelled && lastTrigger == screen.anchor.frame) {
+            cancelDwell()
+            show(on:screen.anchor, hover:true)
+        } else if lastTrigger != screen.anchor.frame {
+            cancelDwell()
+            lastTrigger = screen.anchor.frame
+            let timer = Timer(fire:Date(timeIntervalSinceNow:HubMotion.hoverDelay), interval:0, repeats:false) {
+                [weak self] _ in self?.checkTrigger(dwelled:true)
+            }
+            dwell = timer
+            RunLoop.main.add(timer, forMode:.common)
         }
     }
 
     private func show(on screenAnchor: HubAnchor, hover: Bool) {
-        let anchor = screenAnchor.configured(preferences.modules)
         guard !modal && NSApp.modalWindow == nil && surface?.isDragging != true else { return }
+        let model = display()
+        let anchor = screenAnchor.configured(preferences.modules,inputCount:model.inputs.count)
+        // Toggle twice while retracting: keep the visible material and
+        // scroll position, and reverse from the current frame.
+        if closing, let panel, let surface, panel.frame == anchor.window {
+            closing = false
+            hoverActivated = hover
+            temporary = false
+            exitedAt = nil
+            lastTrigger = nil
+            if !hover { panel.makeKeyAndOrderFront(nil); panel.makeFirstResponder(surface) }
+            refresh(model)
+            animate(open:true)
+            return
+        }
         closeImmediately()
         onPresent()
         let surface = HubSurface(anchor: anchor)
@@ -1562,6 +2586,7 @@ final class DesktopHub {
             self.refresh()
             return added
         }
+        surface.progress = 0
         let panel = HubPanel(surface: surface, frame: anchor.window)
         surface.bounds = anchor.canvas
         self.panel = panel
@@ -1571,8 +2596,8 @@ final class DesktopHub {
         self.exitedAt = nil
         self.lastTrigger = nil
         self.closing = false
-        surface.progress = 0
-        refresh()
+        startPulse()
+        refresh(model)
         if hover { panel.orderFrontRegardless() }
         else { panel.makeKeyAndOrderFront(nil); panel.makeFirstResponder(surface) }
         let clicks: NSEvent.EventTypeMask = [.leftMouseDown,.rightMouseDown,.otherMouseDown]
@@ -1586,15 +2611,15 @@ final class DesktopHub {
         animate(open: true)
     }
     private func outsideClick() {
-        guard !modal, let surface, !surface.isDragging else { return }
+        guard !modal, let surface, !surface.isDragging, !surface.trackingMenu else { return }
         dismiss()
     }
-    private func refresh() {
+    private func refresh(_ initial: PanelModel? = nil) {
         guard let surface else { return }
         nextSample = ProcessInfo.processInfo.systemUptime + 0.32
         shelf.refresh()
         var data = HubSnapshot()
-        data.model = display()
+        data.model = initial ?? display()
         data.online = Link.online
         data.peerAddress = Link.peerIp
         data.files = shelf.items
@@ -1603,47 +2628,35 @@ final class DesktopHub {
         data.importNotice = shelf.importNotice
         data.canEnable = ClipboardSync.canEnable
         data.clipStatus = ClipboardSync.status
+        if surface.showsClipboard { data.currentClip = ImageClipboard.currentKind(on:.general) }
         for kind in ClipboardKind.allCases where ClipboardSync.isEnabled(kind) { data.enabled |= kind.rawValue }
         surface.snapshot = data
-        surface.needsDisplay = true
     }
 
     private func animate(open: Bool) {
-        motion?.invalidate()
-        guard let surface else { return }
-        let start = surface.progress, end: CGFloat = open ? 1 : 0
-        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion || start == end {
-            surface.progress = end
-            if !open { closeImmediately() }
-            return
+        surface?.reveal(open) { [weak self] in
+            if !open { self?.closeImmediately() }
         }
-        let began = ProcessInfo.processInfo.systemUptime
-        let timer = Timer(timeInterval: 1.0/60, repeats: true) { [weak self, weak surface] timer in
-            guard let self, let surface else { timer.invalidate(); return }
-            let elapsed = ProcessInfo.processInfo.systemUptime-began
-            let t = CGFloat(min(1, elapsed/(open ? 0.32 : 0.21)))
-            surface.progress = start+(end-start)*t
-            if t >= 1 {
-                timer.invalidate()
-                if !open { self.closeImmediately() }
-            }
-        }
-        motion = timer
-        RunLoop.main.add(timer, forMode: .common)
     }
-    func dismiss() {
+    func dismiss(allowReentry: Bool = false) {
         guard !closing, panel != nil, surface?.isDragging != true else { return }
-        suppressUntilLeave = true
+        panel?.updateHint(nil)
+        suppressUntilLeave = !allowReentry
         closing = true
+        closingDeadline = ProcessInfo.processInfo.systemUptime+HubMotion.closeDuration+0.15
         animate(open: false)
     }
     func closeImmediately() {
+        cancelDwell()
+        sampledPoint = nil
+        movingUntil = 0
+        pulse?.invalidate()
+        pulse = nil
         if let globalEvent { NSEvent.removeMonitor(globalEvent) }
         if let localEvent { NSEvent.removeMonitor(localEvent) }
         globalEvent = nil
         localEvent = nil
-        motion?.invalidate()
-        motion = nil
+        surface?.stopAnimations()
         panel?.orderOut(nil)
         panel?.close()
         panel = nil
@@ -1655,32 +2668,31 @@ final class DesktopHub {
         modal = true
         closeImmediately()
         NSApp.activate(ignoringOtherApps: true)
-        let editor = HubLayoutEditor(preferences.modules)
+        let editor = HubLayoutEditor(preferences.modules,inputCount:Config.inputs.count)
         if let modules = editor.run() { preferences.modules = modules }
         modal = false
     }
     private func invoke(_ action: HubAction) {
         temporary = false
         switch action {
-        case .page(let page):
-            preferences.page = page
-            surface?.select(surface?.page == page ? nil : page, animated: true)
-        case .collapse: surface?.select(nil, animated: true)
-        case .resume: surface?.resume(preferences.page)
         case .dismiss: dismiss()
         case .monitor, .mirror:
             perform(action)
         case .toggle(let kind):
             let enable = !ClipboardSync.isEnabled(kind)
-            guard !enable || ClipboardSync.canEnable else { return }
+            guard let seen = surface?.snapshot,
+                  (seen.enabled & kind.rawValue == 0) == enable,
+                  !enable || (seen.canEnable && ClipboardSync.canEnable && seen.peerAddress == Link.peerIp)
+            else { refresh(); return }
             ClipboardSync.enable(enable, for: kind)
             perform(action)
         case .add, .clear:
             modal = true
+            var first = surface?.shelfStart
             let screen = panel?.screen
             closeImmediately()
             switch action {
-            case .clear(let file): shelf.remove(file)
+            case .clear(let files): shelf.remove(files)
             default:
                 let chooser = NSOpenPanel()
                 chooser.canChooseFiles = true
@@ -1689,12 +2701,12 @@ final class DesktopHub {
                 chooser.allowsMultipleSelection = true
                 chooser.prompt = "暂存"
                 NSApp.activate(ignoringOtherApps: true)
-                if chooser.runModal() == .OK { _ = shelf.add(chooser.urls) }
+                if chooser.runModal() == .OK && shelf.add(chooser.urls) { first = 0 }
             }
             modal = false
             if let screen {
                 show(on: HubAnchor(screen), hover: false)
-                surface?.select(.shelf, animated: false)
+                surface?.showShelf(animated: false, first: first)
             }
         case .editLayout:
             let screen = panel?.screen
@@ -1704,7 +2716,7 @@ final class DesktopHub {
             suppressUntilLeave = true
             closeImmediately()
             perform(action)
-        case .browse, .export: break
+        case .browse, .inputs, .capacity, .export: break
         }
         refresh()
     }

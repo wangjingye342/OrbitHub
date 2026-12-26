@@ -20,4 +20,10 @@ for path, key in windows_files.items():
     source = (root / path).read_text(encoding="utf-8-sig")
     if re.findall(rf'^\s*#define\s+{key}\s+"([^"]+)"', source, re.MULTILINE) != [version]:
         raise SystemExit(f"Expected {key} {version} in {path}")
+rc = (root / "windows/app.rc").read_text(encoding="utf-8-sig")
+for field in ("FileVersion", "ProductVersion"):
+    if re.findall(rf'VALUE\s+"{field}",\s*"([^"]+)"', rc) != [version]:
+        raise SystemExit(f"Expected {field} {version} in windows/app.rc")
+if (root / "channels/beta.txt").read_text(encoding="utf-8").strip() != "v" + version:
+    raise SystemExit("Update channel and packaged version disagree")
 print(version)

@@ -1,40 +1,61 @@
-# make_icon.py - 生成 app.ico（深色圆角底 + 白色双向箭头），供 windres 嵌入 exe
-from PIL import Image, ImageDraw
+"""Build the Windows application and installer icon. Requires Pillow."""
 
-S = 1024  # 先画大图再缩小，得到平滑边缘
+from pathlib import Path
+import sys
 
-
-def draw_icon(size):
-    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-    d = ImageDraw.Draw(img)
-    pad = int(size * 0.06)
-    r = int(size * 0.22)
-    d.rounded_rectangle([pad, pad, size - pad - 1, size - pad - 1], radius=r, fill=(32, 38, 48, 255))
-
-    def arrow(y, direction):
-        """direction=1 向右, -1 向左"""
-        cx = size / 2
-        w = size * 0.46          # 箭头总长
-        th = size * 0.075        # 箭杆粗细
-        head = size * 0.20       # 箭头三角长度
-        hh = size * 0.15         # 箭头三角半高
-        x0 = cx - w / 2
-        x1 = cx + w / 2
-        if direction > 0:
-            shaft = [(x0, y - th / 2), (x1 - head, y - th / 2), (x1 - head, y - hh), (x1, y),
-                     (x1 - head, y + hh), (x1 - head, y + th / 2), (x0, y + th / 2)]
-        else:
-            shaft = [(x1, y - th / 2), (x0 + head, y - th / 2), (x0 + head, y - hh), (x0, y),
-                     (x0 + head, y + hh), (x0 + head, y + th / 2), (x1, y + th / 2)]
-        d.polygon(shaft, fill=(255, 255, 255, 255))
-
-    arrow(size * 0.385, 1)
-    arrow(size * 0.615, -1)
-    return img
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / "shared"))
+from orbit_icon import ANGLE, CURVES, mark_image, orbit_icon
 
 
-big = draw_icon(S)
-big.save("app.ico", format="ICO",
-         sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)])
-big.resize((256, 256), Image.LANCZOS).save("icon_big.png")
-print("app.ico 已生成")
+def write_path():
+    """Generate GDI+ calls once. The Hub never decodes a bitmap during a frame."""
+    lines = [
+        "// Generated from shared/art/orbit-arc.svg by windows/make_icon.py",
+        "#pragma once",
+        "#include <gdiplus.h>",
+        "namespace OrbitMark {",
+        "inline bool draw(Gdiplus::Graphics &g, float cx, float cy, float size,",
+        "                 Gdiplus::Color ink = Gdiplus::Color(255, 232, 239, 247)) {",
+        "    using namespace Gdiplus;",
+        "    GraphicsPath path;",
+    ]
+    for curve in CURVES:
+        lines.append("    path.StartFigure();")
+        for start in range(0, len(curve)-1, 3):
+            coords = ", ".join(f"{x:.2f}f, {y:.2f}f" for x, y in curve[start:start+4])
+            lines.append(f"    path.AddBezier({coords});")
+        lines.append("    path.CloseFigure();")
+    lines.extend([
+        "    const auto state = g.Save();",
+        "    g.SetSmoothingMode(SmoothingModeAntiAlias);",
+        "    g.TranslateTransform(cx, cy);",
+        f"    g.RotateTransform({ANGLE:.2f}f);",
+        "    g.ScaleTransform(size / 32.f, size / 32.f);",
+        "    SolidBrush paint(ink);",
+        "    const bool ok = g.FillPath(&paint, &path) == Ok;",
+        "    g.Restore(state);",
+        "    return ok;",
+        "}",
+        "} // namespace OrbitMark",
+    ])
+    (HERE / "orbit_mark.h").write_bytes(("\n".join(lines) + "\n").encode("ascii"))
+
+
+def main():
+    # Supply exact bitmaps for common display scale factors. Asking Pillow to
+    # downsample a single 256 px master would lose the optical size adjustments.
+    sizes = (16, 20, 24, 28, 32, 40, 48, 56, 64, 80, 96, 128, 256)
+    write_path()
+    for filename, frames in [
+        ("app.ico", [orbit_icon(s, mac=False) for s in sizes]),
+        ("tray-dark.ico", [mark_image(s, "white") for s in sizes if s <= 64]),
+        ("tray-light.ico", [mark_image(s, "black") for s in sizes if s <= 64]),
+    ]:
+        frames[-1].save(HERE / filename, "ICO", append_images=frames[:-1],
+                        sizes=[frame.size for frame in frames])
+        print(f"{filename} 已生成，包含 {len(frames)} 个尺寸")
+
+
+if __name__ == "__main__":
+    main()

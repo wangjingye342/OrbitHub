@@ -8,6 +8,12 @@ struct ClipboardNotice {
     let icon: Icon
     let percent: Int
 
+    init(handoff message:String, warning:Bool) {
+        self.message = message
+        icon = warning ? .warning : .success
+        percent = -1
+    }
+
     static func fileFailure(_ code: Int32) -> String? {
         switch Int(code) {
         case Int(MI_CLIP_FILE_PERMISSION): return "文件读取权限不足"
@@ -230,6 +236,21 @@ private final class ClipboardPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
+struct ClipboardPose {
+    static let enter: TimeInterval = 0.160, exit: TimeInterval = 0.130
+    var opacity: CGFloat = 0
+    var drop: CGFloat = 12
+
+    func sample(elapsed: TimeInterval, remaining: TimeInterval, motion: Bool) -> ClipboardPose {
+        guard motion else { return ClipboardPose(opacity: 1, drop: 0) }
+        let rise = CGFloat(max(0, min(1, 1 - elapsed / Self.enter)))
+        let fade = CGFloat(max(0, min(1, 1 - elapsed / 0.115)))
+        let out = CGFloat(max(0, min(1, 1 - remaining / Self.exit)))
+        let alpha = (1 - (1 - opacity) * fade * fade) * (1 - out * out)
+        return ClipboardPose(opacity: alpha, drop: drop * rise * rise * rise + 8 * out * out)
+    }
+}
+
 final class ClipboardHUD {
     static let shared = ClipboardHUD()
     var unavailableDisplay: (() -> CGDirectDisplayID?)?
@@ -254,7 +275,16 @@ final class ClipboardHUD {
     private var firstEvent: TimeInterval = 0, shown: TimeInterval = 0, hideAt: TimeInterval = 0
     private var destination = NSPoint.zero
     private var animate = true
-    private var delay: Timer?, animation: Timer?
+    private var delay: Timer?, wake: Timer?
+    private var origin = ClipboardPose()
+    private let clock = HubFrameClock()
+
+    // Hardware status is independent of clipboard tokens. Never replace
+    // an approval prompt, an in-flight transfer or a queued notice.
+    func showHandoff(_ message:String, warning:Bool) {
+        guard prompt == nil, delay?.isValid != true, pill.notice?.icon != .progress else { return }
+        present(ClipboardNotice(handoff:message,warning:warning))
+    }
 
     func clear(through token: UInt64) {
         retired = max(retired, token)
@@ -265,8 +295,9 @@ final class ClipboardHUD {
     }
 
     private func dismiss() {
-        animation?.invalidate()
-        animation = nil
+        clock.stop()
+        wake?.invalidate()
+        wake = nil
         if pill.window?.isVisible == true { panel.orderOut(nil) }
         if prompt != nil {
             prompt = nil
@@ -348,36 +379,55 @@ final class ClipboardHUD {
         panel.ignoresMouseEvents = answer == nil
         destination = NSPoint(x: (frame.midX - pill.bounds.width / 2).rounded(),
                               y: (frame.minY + frame.height * 0.10 - PopupSizing.gutter).rounded())
+        animate = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         if !panel.isVisible {
-            animate = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            origin = ClipboardPose()
             shown = now
-            panel.alphaValue = animate ? 0 : 1
+            panel.alphaValue = animate ? 0.01 : 1
             panel.setFrameOrigin(destination)
             panel.orderFrontRegardless()
+        } else if now > hideAt - ClipboardPose.exit {
+            origin = origin.sample(elapsed: now - shown, remaining: hideAt - now, motion: animate)
+            shown = now
         }
         pill.notice = item
         // Also retire a missing terminal event after the transport timeout.
         hideAt = now + (answer != nil ? 30 : item.icon == .progress ? 45 : item.icon == .success ? 1.05 : 2.1)
+        scheduleWake(at: animate ? hideAt - ClipboardPose.exit : hideAt)
         refresh()
-        if animation == nil {
-            let timer = Timer(timeInterval: 1 / 30.0, repeats: true) { [weak self] _ in self?.refresh() }
-            animation = timer
-            RunLoop.main.add(timer, forMode: .common)
+    }
+
+    // Keep an independent deadline even if the display link becomes
+    // suspended (for example while the panel is covered by another Space).
+    private func scheduleWake(at time: TimeInterval) {
+        wake?.invalidate()
+        let wait = max(0, time - ProcessInfo.processInfo.systemUptime)
+        let timer = Timer(fire: Date(timeIntervalSinceNow: wait), interval: 0, repeats: false) { [weak self] _ in
+            guard let self else { return }
+            if time < self.hideAt { self.scheduleWake(at: self.hideAt) }
+            self.refresh()
         }
+        wake = timer
+        RunLoop.main.add(timer, forMode: .common)
     }
 
     private func refresh() {
         let now = ProcessInfo.processInfo.systemUptime
         guard now < hideAt else { dismiss(); return }
-        let rise = animate ? CGFloat(min(1, (now - shown) / 0.15)) : 1
-        let alpha = min(1 - (1 - rise) * (1 - rise), CGFloat((hideAt - now) / 0.18))
+        let elapsed = now - shown, remaining = hideAt - now
+        let pose = origin.sample(elapsed: elapsed, remaining: remaining, motion: animate)
+        let alpha = max(0.01, pose.opacity)
         if panel.alphaValue != alpha { panel.alphaValue = alpha }
-        let y = destination.y - 6 * (1 - rise) * (1 - rise)
-        if panel.frame.origin != NSPoint(x: destination.x, y: y.rounded()) {
-            panel.setFrameOrigin(NSPoint(x: destination.x, y: y.rounded()))
-        }
-        if animate, let notice = pill.notice, notice.icon == .progress, notice.percent < 0 {
-            pill.angle = CGFloat((now - shown) * 360)
+        let scale = panel.backingScaleFactor
+        let y = ((destination.y - pose.drop) * scale).rounded() / scale
+        let point = NSPoint(x: destination.x, y: y)
+        if panel.frame.origin != point { panel.setFrameOrigin(point) }
+        let spin = pill.notice?.icon == .progress && (pill.notice?.percent ?? 0) < 0
+        if animate && spin { pill.angle = CGFloat(elapsed * 400) }
+        if animate && (spin || elapsed < ClipboardPose.enter || remaining <= ClipboardPose.exit) {
+            clock.start(on: pill) { [weak self] in self?.refresh() }
+        } else {
+            clock.stop()
         }
     }
 }

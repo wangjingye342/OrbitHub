@@ -215,6 +215,28 @@ let fileMessages = [MI_CLIP_FILE_PERMISSION, MI_CLIP_FILE_OFFLINE, MI_CLIP_FILE_
     return notice.message
 }
 precondition(Set(fileMessages).count == fileMessages.count)
+do {
+    let origin = ClipboardPose()
+    let still = origin.sample(elapsed: 0, remaining: 0.01, motion: false)
+    precondition(still.opacity == 1 && still.drop == 0)
+    for hz in [60, 120, 144, 240] {
+        var last = origin
+        for elapsed in stride(from: 0.0, through: ClipboardPose.enter, by: 0.1 / Double(hz)) {
+            let p = origin.sample(elapsed: elapsed, remaining: 1, motion: true)
+            precondition(p.opacity >= last.opacity && p.opacity <= 1 && p.drop <= last.drop && p.drop >= 0)
+            last = p
+        }
+        last = origin.sample(elapsed: ClipboardPose.enter, remaining: 1, motion: true)
+        precondition(last.opacity == 1 && last.drop == 0)
+        for elapsed in stride(from: 0.0, through: ClipboardPose.exit, by: 0.1 / Double(hz)) {
+            let p = origin.sample(elapsed: 1, remaining: ClipboardPose.exit - elapsed, motion: true)
+            precondition(p.opacity <= last.opacity && p.opacity >= 0 && p.drop >= last.drop && p.drop <= 8)
+            let resumed = p.sample(elapsed: 0, remaining: 1, motion: true)
+            precondition(abs(resumed.opacity - p.opacity) < 0.0001 && resumed.drop == p.drop)
+            last = p
+        }
+    }
+}
 let hud = ClipboardHUD()
 func notifyHUD(_ token: UInt64, _ phase: Int32, _ kind: ClipboardKind, _ result: Int32 = 0) {
     hud.update(token: token, phase: phase, kind: kind.rawValue, percent: -1, result: result)

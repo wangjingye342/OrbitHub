@@ -22,6 +22,8 @@ jobs:
           python3 tests/check_wire.py ./wire-test
           clang -std=c11 -O2 tests/hub-layout.c -o hub-layout
           ./hub-layout
+          clang -std=c11 -O2 tests/handoff.c shared/handoff.c -o handoff-test
+          ./handoff-test
           clang -O2 tests/pair.c shared/pair.c shared/wire.c shared/monocypher/monocypher.c -o pair-test
           ./pair-test
 
@@ -65,14 +67,16 @@ jobs:
           cat tests/preview.swift tests/mac-hub.swift >> "$tmp/main.swift"
           clang -c shared/clipboard.c -o "$tmp/clipboard.o"
           clang -c shared/wire.c -o "$tmp/wire.o"
+          clang -c shared/handoff.c -o "$tmp/handoff.o"
+          clang -c macos/handoff_hid.c -o "$tmp/handoff-hid.o"
           clang -fobjc-arc -c macos/Sources/HDR.m -o "$tmp/HDR.o"
           clang -c shared/pair.c -o "$tmp/pair.o"
           clang -c shared/monocypher/monocypher.c -o "$tmp/monocypher.o"
           for file in shelf shelf_sync shelf_store; do
             clang++ -std=c++17 -c "shared/$file.cpp" -o "$tmp/$file.o"
           done
-          swiftc -import-objc-header shared/wire.h "$tmp"/*.o "$tmp/main.swift" \
-            macos/Sources/{DisplayMemory,Permissions,ClipboardItems,ImageClipboard,ClipboardHUD,Glass,Hub,Settings,Update}.swift -lc++ -framework Carbon -framework ImageIO -framework Cocoa -framework IOKit -framework CoreGraphics -lz -o "$tmp/render"
+          swiftc -D HUB_PREVIEW -import-objc-header shared/wire.h "$tmp"/*.o "$tmp/main.swift" \
+            macos/Sources/{DisplayMemory,Permissions,ClipboardItems,ImageClipboard,ClipboardHUD,Glass,Hub,Handoff,Settings,Update}.swift -lc++ -framework Carbon -framework ImageIO -framework Cocoa -framework IOKit -framework CoreGraphics -lz -o "$tmp/render"
           "$tmp/render"
       - uses: actions/upload-artifact@v4
         if: always() && !cancelled()
@@ -155,6 +159,12 @@ jobs:
           echo "GCC_DIR=$(cygpath -w /ucrt64/bin)" >> "$GITHUB_ENV"
           gcc -std=c11 -O2 tests/hub-layout.c -o hub-layout.exe
           ./hub-layout.exe
+          gcc -std=c11 -O2 tests/handoff.c shared/handoff.c -o handoff-test.exe
+          ./handoff-test.exe
+          g++ -std=c++17 -O2 -static tests/handoff-gate.cpp -o handoff-gate.exe
+          ./handoff-gate.exe
+          g++ -std=c++17 -O2 -static tests/handoff-windows.cpp -o handoff-control.exe -luser32
+          ./handoff-control.exe
           gcc -O2 tests/pair.c shared/pair.c shared/wire.c shared/monocypher/monocypher.c -lbcrypt -o pair-test.exe
           ./pair-test.exe
           gcc -O2 tests/display.c -o display-test.exe -luser32
@@ -188,9 +198,12 @@ jobs:
           ./shelf-sync-test.exe
           g++ -std=c++17 -O2 -static tests/hub-editor.cpp -o hub-editor.exe -lgdiplus -lgdi32 -luser32
           ./hub-editor.exe
+          g++ -std=c++17 -O2 -static tests/hub-trigger.cpp -o hub-trigger.exe -lgdiplus -lgdi32 -luser32 -ladvapi32
+          ./hub-trigger.exe
           g++ -std=c++17 -O2 -static tests/hub-icons.cpp -o hub-icons.exe -lgdiplus -lgdi32 -luser32 -lshell32 -lole32 -luuid
           ./hub-icons.exe
-          g++ -std=c++17 -O2 -static tests/hub.cpp -o hub-test.exe -lgdiplus -lgdi32 -luser32 -lshell32 -lole32 -luuid -ladvapi32 -lcomdlg32
+          (cd windows && windres app.rc -O coff -o ../hub-test.res)
+          g++ -std=c++17 -O2 -static tests/hub.cpp hub-test.res -o hub-test.exe -lgdiplus -lgdi32 -luser32 -lshell32 -lole32 -luuid -ladvapi32 -lcomdlg32
           ./hub-test.exe
       - name: Test Windows update channels
         run: |
@@ -208,6 +221,8 @@ jobs:
           python tests/image-settings.py
           if ($LASTEXITCODE) { exit 1 }
           python tests/routing.py
+          if ($LASTEXITCODE) { exit 1 }
+          python tests/monitor-selection.py
 
       - name: Build
         run: |

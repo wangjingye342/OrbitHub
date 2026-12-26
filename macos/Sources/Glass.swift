@@ -16,6 +16,40 @@ enum PopupSizing {
     static let gutter: CGFloat = 12
 }
 
+// The menu item, panel and Hub tint the same transparent 4x silhouette.
+// AppKit previews run unbundled from the repo or a temporary build directory.
+enum OrbitMark {
+    private static let mask: NSImage? = {
+        #if HUB_PREVIEW
+        let asset = "shared/art/orbit-arc.png"
+        let url = FileManager.default.fileExists(atPath: asset)
+          ? URL(fileURLWithPath: asset)
+          : URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent().appendingPathComponent(asset)
+        guard let image = NSImage(contentsOf: url) else { preconditionFailure("Missing " + asset) }
+        return image
+        #else
+        guard let url = Bundle.main.url(forResource: "orbit-arc", withExtension: "png") else {
+            return NSImage(systemSymbolName: "globe", accessibilityDescription: "Orbit Hub")
+        }
+        return NSImage(contentsOf: url)
+        #endif
+    }()
+
+    static func draw(in rect: NSRect, color: NSColor) {
+        guard let mask, let ctx = NSGraphicsContext.current?.cgContext else { return }
+        ctx.saveGState()
+        ctx.beginTransparencyLayer(auxiliaryInfo: nil)
+        ctx.interpolationQuality = .high
+        mask.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1,
+                  respectFlipped: true, hints: nil)
+        ctx.setBlendMode(.sourceIn)
+        ctx.setFillColor(color.cgColor)
+        ctx.fill(rect)
+        ctx.endTransparencyLayer()
+        ctx.restoreGState()
+    }
+}
+
 struct Glass {
     let dark: Bool
     var ink: NSColor { color(dark ? 0xf3f3f5 : 0x202125) }
@@ -78,8 +112,14 @@ struct Glass {
         }
         NSGraphicsContext.restoreGraphicsState()
     }
-    func brand(_ r: NSRect) {
-        symbol("arrow.left.arrow.right",r.insetBy(dx:5,dy:5),color(0x4385dc))
+    func wordmark(at center: NSPoint, suffix: String = "") {
+        OrbitMark.draw(in: NSRect(x: center.x - 11.5, y: center.y - 11.5,
+                                 width: 23, height: 23), color: ink)
+        let text = ("Orbit Hub" + suffix) as NSString
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font:NSFont.systemFont(ofSize:14.5,weight:.bold), .foregroundColor:ink]
+        let y = (center.y - text.size(withAttributes:attrs).height/2).rounded()
+        text.draw(at:NSPoint(x:center.x+17,y:y),withAttributes:attrs)
     }
     func monitor(_ y: CGFloat) {
         let p = NSBezierPath(roundedRect:NSRect(x:23,y:y,width:38,height:25),xRadius:3.5,yRadius:3.5)
@@ -94,7 +134,8 @@ struct Glass {
     }
 }
 
-// Keep the full segment clickable, while centering the symbol and label as a unit.
+// The sidebar and the compact tab strip use the same page IDs, buttons,
+// animated selection position and keyboard navigation.
 enum SettingsSection: Int, CaseIterable {
     case hub, display, link, general
 
@@ -108,47 +149,64 @@ enum SettingsSection: Int, CaseIterable {
     }
     var symbol: String {
         switch self {
-        case .hub: return "square.grid.2x2"
+        case .hub: return "rectangle.split.2x1"
         case .display: return "display"
-        case .link: return "wifi"
+        case .link: return "link"
         case .general: return "gearshape"
         }
     }
 }
 
 private final class TabButton: NSButton {
+    var sidebar = false
+    var isCurrent = false
+    override func keyDown(with event:NSEvent) {
+        if (123...126).contains(event.keyCode), let tabs = superview as? SettingsTabs {
+            tabs.keyDown(with:event)
+        } else { super.keyDown(with:event) }
+    }
     override func draw(_ dirtyRect:NSRect) {
         let g = Glass(dark:effectiveAppearance.bestMatch(from:[.aqua,.darkAqua]) == .darkAqua)
-        let tint = contentTintColor == .labelColor ? g.ink : g.sub
+        let focus = g.color(g.dark ? 0xa5eaff : 0x125794)
+        let tint = sidebar ? (isCurrent ? focus : g.ink) : (isCurrent ? g.ink : g.sub)
         let attrs: [NSAttributedString.Key:Any] = [
             .font:font ?? NSFont.systemFont(ofSize:13), .foregroundColor:tint]
         let size = (title as NSString).size(withAttributes:attrs)
-        let x = (bounds.width-size.width-23)/2
+        let x = sidebar ? CGFloat(12) : (bounds.width-size.width-23)/2
         if isHighlighted { g.highlight(bounds) }
         g.symbol(SettingsSection.allCases[tag].symbol,NSRect(x:x,y:bounds.midY-8,width:16,height:16),tint)
-        (title as NSString).draw(at:NSPoint(x:x+23,y:bounds.midY-size.height/2),withAttributes:attrs)
+        (title as NSString).draw(at:NSPoint(x:x+(sidebar ? 25 : 23),y:(bounds.midY-size.height/2).rounded()),withAttributes:attrs)
+        if sidebar && isCurrent {
+            focus.setFill()
+            NSBezierPath(ovalIn:NSRect(x:bounds.maxX-15,y:bounds.midY-2.5,width:5,height:5)).fill()
+        }
     }
 }
 
 final class SettingsTabs: NSView {
     var onSelect: ((Int) -> Void)?
     private var timer: Timer?
-    private var items: [NSButton] = []
+    private var items: [TabButton] = []
+    let sidebar: Bool
     private var position: CGFloat = 0
     private var hover = -1
     private var area: NSTrackingArea?
     private(set) var selected = 0
     private var glass: Glass { Glass(dark: effectiveAppearance.bestMatch(from:[.aqua,.darkAqua]) == .darkAqua) }
     override var acceptsFirstResponder: Bool { true }
+    override var isFlipped: Bool { true }
 
-    init(selected: Int) {
+    init(selected: Int, sidebar: Bool = false) {
+        self.sidebar = sidebar
         super.init(frame:.zero)
         for (i,section) in SettingsSection.allCases.enumerated() {
             let title = section.title
             let button = TabButton(title:title,target:self,action:#selector(pick(_:)))
             button.isBordered = false
+            button.sidebar = sidebar
             button.tag = i
             button.setAccessibilityLabel(title)
+            button.setAccessibilityRole(.radioButton)
             items.append(button)
             addSubview(button)
         }
@@ -158,11 +216,18 @@ final class SettingsTabs: NSView {
     deinit { timer?.invalidate() }
     @objc private func pick(_ sender:NSButton) { onSelect?(sender.tag) }
     override func keyDown(with event:NSEvent) {
-        if event.keyCode==123 || event.keyCode==124 {
-            onSelect?((selected+(event.keyCode==123 ? items.count-1 : 1))%items.count)
+        if (123...126).contains(event.keyCode) {
+            let backwards = event.keyCode == 123 || event.keyCode == 126
+            let next = (selected+(backwards ? items.count-1 : 1))%items.count
+            onSelect?(next)
+            window?.makeFirstResponder(items[next])
         } else { super.keyDown(with:event) }
     }
     private func segment(_ index:CGFloat) -> NSRect {
+        if sidebar {
+            let height = bounds.height/CGFloat(max(1,items.count))
+            return NSRect(x:0,y:height*index+2,width:bounds.width,height:max(0,height-4))
+        }
         let width = max(0,(bounds.width-8)/CGFloat(max(1,items.count)))
         return NSRect(x:4+index*width,y:4,width:width,height:max(0,bounds.height-8))
     }
@@ -184,10 +249,11 @@ final class SettingsTabs: NSView {
     }
     override func mouseExited(with event:NSEvent) { hover = -1; needsDisplay = true }
     func select(_ index:Int,animate:Bool = true) {
+        guard items.indices.contains(index) else { return }
         selected = index
         for (i,button) in items.enumerated() {
             button.font = .systemFont(ofSize:13,weight:index == i ? .semibold : .regular)
-            button.contentTintColor = index == i ? .labelColor : .secondaryLabelColor
+            button.isCurrent = index == i
             button.setAccessibilityValue(index == i ? 1 : 0)
             button.needsDisplay = true
         }
@@ -209,9 +275,14 @@ final class SettingsTabs: NSView {
     }
     override func draw(_ dirtyRect:NSRect) {
         let g = glass
-        g.track(bounds)
+        if !sidebar { g.track(bounds) }
         if hover>=0 && hover != selected { g.highlight(segment(CGFloat(hover))) }
-        g.slider(segment(position))
+        if sidebar {
+            g.flat(segment(position),10,g.color(g.dark ? 0xe3f6ff : 0x166fbe,g.dark ? 0.115 : 0.10))
+        } else { g.slider(segment(position)) }
+        if window?.firstResponder === self {
+            g.flat(segment(CGFloat(selected)).insetBy(dx:1,dy:1),9,.clear,.keyboardFocusIndicatorColor)
+        }
     }
 }
 
@@ -369,8 +440,7 @@ final class PanelView: NSView {
         let translation = NSAffineTransform()
         translation.translateX(by:0,yBy:slide)
         translation.concat()
-        g.brand(NSRect(x:13,y:10,width:32,height:32))
-        text("OrbitHub",48,9,170,34,15,g.ink,.semibold)
+        g.wordmark(at:NSPoint(x:26,y:26))
         let online = !model.peerIp.isEmpty
         if statusPill.contains(pointer) { g.highlight(statusPill) }
         g.color(online ? (g.dark ? 0x4cedb7 : 0x009872) : (model.shared ? 0xf39d39 : 0x8498b5)).setFill()

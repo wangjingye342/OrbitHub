@@ -12,7 +12,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir "$work/macos"
 cp -R shared "$work/"
-cp -R macos/{Sources,AppIcon.icns,Info.plist,build.sh} "$work/macos/"
+cp -R macos/{Sources,AppIcon.icns,Info.plist,build.sh,handoff_hid.c} "$work/macos/"
 echo "==> 正在本机编译 OrbitHub"
 ARCH="$(uname -m)" /bin/bash "$work/macos/build.sh"
 codesign --verify --deep --strict "$work/macos/MonitorInput.app"
@@ -25,17 +25,18 @@ xcrun clang++ -std=c++17 -O2 tests/shelf-store.cpp shared/shelf_store.cpp -o "$w
 "$work/store"
 xcrun clang++ -std=c++17 -DMI_SHELF_TEST -O2 tests/shelf-sync.cpp shared/{shelf,shelf_sync,shelf_store}.cpp "$work/monocypher.o" -o "$work/sync"
 "$work/sync"
-for unit in wire pair clipboard; do
+for unit in wire pair clipboard handoff; do
     xcrun clang -c "shared/$unit.c" -o "$work/$unit.o"
 done
 for unit in shelf shelf_store shelf_sync; do
     xcrun clang++ -std=c++17 -c "shared/$unit.cpp" -o "$work/$unit.o"
 done
 xcrun clang -fobjc-arc -c macos/Sources/HDR.m -o "$work/HDR.o"
+xcrun clang -c macos/handoff_hid.c -o "$work/handoff_hid.o"
 sed '/^let app = NSApplication.shared/,$d' macos/Sources/main.swift > "$work/main.swift"
 cat tests/preview.swift tests/mac-hub.swift >> "$work/main.swift"
-xcrun swiftc -import-objc-header shared/wire.h "$work"/*.o "$work/main.swift" \
-    macos/Sources/{DisplayMemory,Permissions,ClipboardItems,ImageClipboard,ClipboardHUD,Glass,Hub,Settings,Update}.swift \
+xcrun swiftc -D HUB_PREVIEW -import-objc-header shared/wire.h "$work"/*.o "$work/main.swift" \
+    macos/Sources/{DisplayMemory,Permissions,ClipboardItems,ImageClipboard,ClipboardHUD,Glass,Hub,Handoff,Settings,Update}.swift \
     -lc++ -framework Carbon -framework ImageIO -framework Cocoa -framework IOKit -framework CoreGraphics -lz -o "$work/render"
 mkdir "$out/Previews"
 (cd "$out/Previews" && "$work/render")

@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" role="img" aria-label="Orbit Hub">
+<style>svg{color:#21252c}@media(prefers-color-scheme:dark){svg{color:#f5f8ff}}</style>
+<g transform="translate(16 16) rotate(-24)" fill="currentColor">
+  <path d="M-9.85-1.25a9.94 9.94 0 0 1 19.7 0C5.6 .6-5.6 .6-9.85-1.25Z"/>
+  <path d="M-11.35-4.23C-19.65-2.4-18.14 3.5-8.2 5.5a9.88 9.88 0 0 0 16.4 0C18.14 3.5 19.65-2.4 11.35-4.23c3 1.73 3.97 3.01.43 4.77C6.3 3.26-6.3 3.26-11.78.54c-3.54-1.76-2.57-3.04.43-4.77Z"/>
+</g>
+</svg>

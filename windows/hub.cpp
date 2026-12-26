@@ -15,14 +15,20 @@
 #include <string>
 #include <vector>
 #include "hub.h"
+#include "motion_clock.h"
 #include "glass.h"
 #include "clipitems.h"
 #include "renamebox.h"
 #include "../shared/shelf.h"
 #include "../shared/hub_layout.h"
 #include "hub_icons.h"
+#include "hub_art.h"
+#include "hub_key_art.h"
+#include "hub_menu.h"
+#include "orbit_mark.h"
 #include "hub_modules.h"
 #include "hub_editor.h"
+#include "hub_trigger.h"
 
 namespace {
 using namespace Glass;
@@ -34,20 +40,42 @@ using Clock=ULONGLONG;
 
 constexpr WCHAR registry[]=L"Software\\MonitorInputSwitcher";
 constexpr int hotKeyId=0x2F41, pollTimer=1, animationTimer=2;
-constexpr float unit=MI_HUB_UNIT, gutter=MI_HUB_MARGIN;
-constexpr float minWidth=unit*MI_HUB_MIN_UNITS+2*gutter, detailMaxWidth=740, height=134, detailHeight=188, pad=14;
+constexpr UINT frameMessage=WM_APP+0x387;
+constexpr float openMs=210.f,closeMs=140.f,interactiveAt=.96f,dockMs=165.f;
+constexpr UINT edgePollMs=24,edgeDelayMs=58;
+HubTrigger::Preferences trigger;
+OrbitMotion::FrameClock frames;
+constexpr float unit=MI_HUB_UNIT, gutter=MI_HUB_LEADING;
+constexpr float minWidth=unit*MI_HUB_MIN_UNITS+MI_HUB_FIXED_WIDTH, height=MI_HUB_BAR_HEIGHT, inviteHeight=206, pad=14, hintSpace=34;
 constexpr uint32_t defaultOrder=MI_HUB_DEFAULT_ORDER;
 constexpr int defaultShelfUnits=2;
-constexpr int pageSize=8, previews=5;
-constexpr float expandedHeight=height+detailHeight;
-enum Edge { Top, TopLeft, TopRight, Left, Right, Bottom, Off };
-enum Tab { Shelf, Display, Clipboard, TabCount };
+constexpr int previews=8, portsPerPage=4;
+constexpr float center=height/2, moduleTop=MI_HUB_MARGIN/2.f, moduleHeight=height-2*moduleTop;
+constexpr float panelRadius=MI_HUB_BAR_RADIUS;
+constexpr float keyHeight=MI_HUB_KEY_HEIGHT, keyTop=center-keyHeight/2;
+constexpr float keyGap=MI_HUB_KEY_GAP, keyMargin=MI_HUB_KEY_INSET;
+constexpr int pageSize(int count) {return count>portsPerPage?portsPerPage-1:portsPerPage;}
 
+// Split a shared surface, without rounding or adding invisible dead zones.
+RectF groupBox(RectF module) {
+    return RectF(module.X+keyMargin,keyTop,module.Width-2*keyMargin,keyHeight);
+}
+RectF rowKey(RectF module,int count,int index) {
+    if(index<0 || index>=count || module.IsEmptyArea())return {};
+    auto group=groupBox(module);
+    const float pitch=(group.Width+keyGap)/count;
+    return RectF(group.X+pitch*index,keyTop,pitch-keyGap,keyHeight);
+}
+enum Edge { Top, TopLeft, TopRight, Left, Right, Bottom, Off };
 using namespace HubModules;
+using HubArt::Symbol;
 enum Mode { Local, Paired, Group };
-enum Target { Nothing, Settings, Browse, Add, Empty, Back, Next, Remove, DismissInvite, Collapse,
-              Cycle, Restore, Layout, Layout2, Layout3, Devices, Storage, TabBase=20, TileBase=30, PortBase=40, ClipBase=50,
-              PreviewBase=60, End=PreviewBase+previews };
+enum Target { Nothing, Settings, Browse, Empty, Back, Next, Remove, DismissInvite, ShelfReturn,
+              Restore, MoreInputs, Layout, Layout2, Layout3, Devices, Storage, ClipLink,
+              ShelfHint, DisplayHint, ClipHint, PortBase, ClipBase=PortBase+8, PreviewBase=ClipBase+3, End=PreviewBase+previews };
+constexpr bool displayTarget(int id) {
+    return id==DisplayHint || id==MoreInputs || (id>=PortBase && id<ClipBase);
+}
 const WCHAR *const edgeNames[]={L"顶部居中", L"顶部靠左", L"顶部靠右", L"左侧居中", L"右侧居中", L"底部居中", L"关闭边缘触发"};
 struct Shortcut { UINT modifiers,key; const WCHAR *name; };
 constexpr Shortcut shortcuts[]={
@@ -65,11 +93,15 @@ struct Placement {
     float originX;
     MIHubLayout layout=mi_hub_layout(defaultOrder,defaultShelfUnits,1920);
     float width() const {return float(layout.width);}
-    bool attached() const {return anchor==Top || anchor==TopLeft || anchor==TopRight || anchor==Off;}
-    float insetY() const {return attached()?0.f:pad;}
+    // Leave a pass-through gap at every edge, including the top. Context
+    // hints grow away from the chosen edge without moving the controls.
+    bool fromTop() const {return anchor==Top || anchor==TopLeft || anchor==TopRight || anchor==Off;}
+    float insetY(float bodyHeight=height) const {
+        return pad+(anchor==Bottom && bodyHeight==height?hintSpace:0.f);
+    }
     RECT bounds(float bodyHeight) const {
         RECT frame=area;
-        LONG pixels=LONG(ceil((bodyHeight+pad+insetY())*scale));
+        LONG pixels=LONG(ceil((bodyHeight+2*pad+(bodyHeight==height?hintSpace:0.f))*scale));
         LONG extra=std::max(0L,frame.bottom-frame.top-pixels);
         if(anchor==Bottom)frame.top+=extra;
         else if(anchor==Left || anchor==Right) {
@@ -80,9 +112,10 @@ struct Placement {
     bool covers(POINT p,float bodyHeight) const {
         RECT frame=bounds(bodyHeight),hit=corridor;
         int inset=int(scale*10);
-        if(attached())hit.bottom=frame.bottom-inset;
-        else if(anchor==Bottom)hit.top=frame.top+inset;
-        else {hit.top=frame.top+inset;hit.bottom=frame.bottom-inset;}
+        const LONG extra=bodyHeight==height?LONG(hintSpace*scale):0;
+        if(fromTop())hit.bottom=frame.bottom-inset-extra;
+        else if(anchor==Bottom)hit.top=frame.top+inset+extra;
+        else {hit.top=frame.top+inset;hit.bottom=frame.bottom-inset-extra;}
         return PtInRect(&hit,p);
     }
     float scale;
@@ -90,8 +123,8 @@ struct Placement {
 
 float panelScale(const MONITORINFO &screen,UINT dpi) {
     float desired=compactUltrawide(screen.rcMonitor,dpi)?1.08f:(dpi?dpi/96.f:1);
-    return std::min({desired,(screen.rcWork.right-screen.rcWork.left)/(minWidth+2*pad),
-        (screen.rcWork.bottom-screen.rcWork.top)/(expandedHeight+2*pad)});
+    return std::min({desired,(screen.rcWork.right-screen.rcWork.left)/(minWidth+MI_HUB_PITCH+2*pad),
+        (screen.rcWork.bottom-screen.rcWork.top)/(inviteHeight+2*pad)});
 }
 POINT anchor(const RECT &r,Edge edge) {
     LONG cx=r.left+(r.right-r.left)/2, cy=r.top+(r.bottom-r.top)/2;
@@ -100,20 +133,28 @@ POINT anchor(const RECT &r,Edge edge) {
     if(edge==TopRight)cx=r.right-(r.right-r.left)/6;
     return {cx,edge==Bottom?r.bottom-1:r.top};
 }
-bool inTrigger(const RECT &r,Edge edge,float scale,POINT p) {
-    if(edge==Off || !PtInRect(&r,p))return false;
-    POINT a=anchor(r,edge);
-    bool vertical=edge==Left || edge==Right;
-    return abs(p.x-a.x)<(vertical?3:66)*scale && abs(p.y-a.y)<(vertical?66:3)*scale;
+bool inTrigger(const RECT &r,Edge edge,float scale,POINT p,int span=240,int depth=7) {
+    if(edge==Off || scale<=0 || !PtInRect(&r,p))return false;
+    const POINT a=anchor(r,edge);
+    const bool vertical=edge==Left || edge==Right;
+    const LONG half=std::max(1L,LONG(lroundf(span*scale*.5f)));
+    const LONG inset=std::max(1L,LONG(lroundf(depth*scale)));
+    const LONG lo=vertical?r.top:r.left,hi=vertical?r.bottom:r.right;
+    const LONG size=std::min(2*half,hi-lo);
+    const LONG from=std::clamp((vertical?a.y:a.x)-half,lo,hi-size);
+    const LONG along=vertical?p.y:p.x;
+    return along>=from && along<from+size && abs(vertical?p.x-a.x:p.y-a.y)<inset;
 }
-Placement place(const MONITORINFO &screen,Edge edge,UINT dpi,uint32_t order=defaultOrder,int shelfUnits=defaultShelfUnits) {
+Placement place(const MONITORINFO &screen,Edge edge,UINT dpi,uint32_t order=defaultOrder,
+                int shelfUnits=defaultShelfUnits,int inputs=4,double displayWidth=0) {
     float scale=panelScale(screen,dpi);
     const RECT &r=screen.rcWork;
     POINT a=anchor(screen.rcMonitor,edge);
     if(scale<=0)return {};
-    auto layout=mi_hub_layout(order,shelfUnits,(r.right-r.left)/scale);
+    auto layout=mi_hub_layout_sized(order,shelfUnits,(r.right-r.left)/scale,inputs,
+        displayWidth>0?displayWidth:mi_hub_display_width(inputs));
     const float width=float(layout.width);
-    LONG w=LONG(floor((width+2*pad)*scale)),h=LONG(floor((expandedHeight+2*pad)*scale));
+    LONG w=LONG(floor((width+2*pad)*scale)),h=LONG(floor((inviteHeight+2*pad)*scale));
     LONG x=a.x-w/2,y=a.y-h/2;
     LONG inset=LONG(10*scale);
     x=std::clamp(x,r.left,r.right-w); y=std::clamp(y,r.top,r.bottom-h);
@@ -216,6 +257,10 @@ struct Panel {
     ULONG_PTR graphics=0;
     HubSnapshot model={},pressedModel={};
     Placement pos={};
+    MONITORINFO desktop={};
+    UINT dpi=96;
+    float dockProgress=1,fromWidth=0;
+    bool recheckTrigger=true;
     LayoutPrefs prefs;
     float scroll=0,scrollTarget=0;
     Clock snapAfter=0;
@@ -223,143 +268,192 @@ struct Panel {
     vector<File> files;
     std::set<string> selected;
     string pressedId;
-    int page=0, peers=0, hot=Nothing, down=Nothing, focus=-1;
-    Tab tab=Shelf;
+    int first=0, wheel=0, inputStart=0, peers=0, hot=Nothing, down=Nothing, focus=Nothing;
+    bool quickShelf=false, manualPage=false;
     Edge edge=Top;
     unsigned shortcut=0;
     bool registered=false,ole=false,dropTarget=false,dragging=false,dropping=false;
     bool visible=false,opening=false,hover=false,busy=false,animated=true,lockout=false;
     bool outsideClick=false;
-    bool expanded=false;
-    float progress=0,origin=0,detail=0,detailOrigin=0;
-    float warmth[End]={},switches[3]={};
-    Clock changed=0;
-    float bodyHeight() const {return inviteUntil?206:height+detailHeight*detail;}
+    float progress=0,origin=0;
+    bool translucent=true;
+    bool framePending=false,autoHide=false;
+    double began=0,lastFrame=0;
+    float duration=openMs;
+    float warmth[End]={},keyLight[3]={},keyDepth[End]={};
+    float portChange=1.f, fileChange=1.f;
+    DWORD previousPort=0;
+    int fileDirection=0;
+    DWORD clipSequence=0;
+    float bodyHeight() const {return inviteUntil?inviteHeight:height;}
     float width() const {return pos.width();}
-    float detailWidth() const {return std::min(width(),detailMaxWidth);}
-    float start() const {return (width()-detailWidth())/2;}
-    float end() const {return start()+detailWidth();}
-    bool detailed() const {return expanded && detail>.985f;}
-    Clock inviteUntil=0,began=0,entered=0,exited=0,updated=0,toastUntil=0,lastFrame=0;
+    Clock inviteUntil=0,entered=0,exited=0,updated=0,toastUntil=0;
+    bool leaveExpired(Clock now,bool inside) {
+        if(inside || !hover) {exited=0;return false;}
+        if(!exited)exited=now;
+        return now-exited>=MI_HUB_LEAVE_MS;
+    }
     HMONITOR tracked=nullptr;
     POINT press={};
     uint64_t revision=UINT64_MAX;
     wstring status,toast;
-    RectF viewport() const {return RectF(gutter,36,width()-2*gutter,83);}
+    RectF viewport() const {return RectF(gutter,moduleTop,width()-MI_HUB_FIXED_WIDTH,moduleHeight);}
     int placeholders() const {return std::max(0,int(MI_HUB_MIN_UNITS)-pos.layout.units);}
-    int slots() const {return pos.layout.count+placeholders();}
-    int target(int index) const {
-        int kind=mi_hub_id(pos.layout.order,index);
-        if(!kind)return Layout+index-pos.layout.count;
-        return kind==DevicesModule?Devices:kind==StorageModule?Storage:TabBase+kind-1;
+    bool showsClipboard() const {
+        return visible && !inviteUntil && module(ClipboardModule).IntersectsWith(viewport());
     }
+    bool showClipHint() const {
+        const int id=focus?focus:hot;
+        return (id==ClipHint || id==ClipLink) && showsClipboard();
+    }
+    float depth(int id) const {
+        return down==id?std::max(animated?.18f:1.f,keyDepth[id]):keyDepth[id];
+    }
+    float heat(int id) const {return std::min(1.f,warmth[id]);}
+    bool hasShelf() const {return mi_hub_index(pos.layout.order,ShelfModule)>=0 || quickShelf;}
+    int shelfKind() const {return quickShelf?StorageModule:ShelfModule;}
     RectF module(int kind) const {
         const auto &layout=pos.layout;
         int index=mi_hub_index(layout.order,kind);
         if(index<0)return {};
-        RectF r(float(mi_hub_x(layout,index,scroll)),36,float(mi_hub_width(layout,index)),83);
-        // While gliding, all tiles travel together. At a unit boundary a
-        // partially visible shelf becomes a complete, narrower shelf.
-        if(kind==ShelfModule && scroll==roundf(scroll/unit)*unit && !r.Intersect(viewport()))return {};
+        RectF r(float(mi_hub_x(layout,index,scroll)),moduleTop,float(mi_hub_width(layout,index)),moduleHeight);
+        // At rest the shelf needs room for a complete file/controls segment.
+        if(kind==ShelfModule && scroll==scrollTarget && !snapAfter) {
+            if(!r.Intersect(viewport()) || r.Width<unit)return {};
+            const float whole=floorf(r.Width/unit)*unit;
+            if(r.X==gutter)r.X+=r.Width-whole;
+            r.Width=whole;
+        }
         return r;
     }
-    int firstPreview(const RectF &shelf,int slots) const {
-        auto &layout=pos.layout;
-        double x=mi_hub_x(layout,mi_hub_index(layout.order,ShelfModule),scroll);
-        int hidden=int(lround((shelf.X-x)/unit));
-        return std::clamp(hidden*2,0,std::max(0,int(files.size())-slots));
+    int capacity() const {
+        return std::max(2,3*int(lroundf(module(shelfKind()).Width/unit))-1);
+    }
+    int slots() const {
+        const int n=capacity();
+        return int(files.size())>n?n-1:n;
+    }
+    int fileStart() const {
+        if(!manualPage && !quickShelf) {
+            const auto &layout=pos.layout;
+            int index=mi_hub_index(layout.order,ShelfModule);
+            if(index>=0) {
+                // Preserve the visible file positions when the left side
+                // of a multi-unit shelf scrolls out of the viewport.
+                auto shelf=module(ShelfModule);
+                int hidden=int(lround((shelf.X-mi_hub_x(layout,index,scroll))/unit));
+                return std::clamp(3*hidden,0,std::max(0,int(files.size())-slots()));
+            }
+        }
+        return int(files.size())<=capacity()?0:std::min(first,std::max(0,int(files.size())-1));
+    }
+    bool paged() const {return !dropping && int(files.size())>capacity();}
+    int fileIndex(int id) const {return fileStart()+id-PreviewBase;}
+    bool tile(int id) const {
+        return id>=PreviewBase && id<End && !rect(id).IsEmptyArea();
+    }
+    const File &file(int id) const {return files[fileIndex(id)];}
+    bool canToggle(int id) const {
+        return model.ready || (model.enabled & (1<<(id-ClipBase)));
+    }
+    bool clipIssue() const {
+        if(!model.ready)return true;
+        for(auto text:{L"失败",L"无法",L"检查",L"不可用",L"不足",L"不支持",L"上限",L"未开启",L"请更新",L"最多",L"请确认"})
+            if(wcsstr(model.clipStatus,text))return true;
+        return false;
     }
     RectF rect(int id) const {
         if(inviteUntil)return id==DismissInvite?RectF(width()/2-74,154,148,32):RectF();
-        if(id==Settings)return RectF(width()-57,1,34,32);
+        if(id==Settings)return RectF((gutter-keyHeight)/2,keyTop,keyHeight,keyHeight);
         if(id>=Layout && id<Layout+placeholders())
-            return RectF(gutter+unit*(pos.layout.units+id-Layout)+9,45,unit-18,65);
-        if(id==Devices || id==Storage || (id>=TabBase && id<TabBase+TabCount)) {
-            auto r=module(id==Devices?DevicesModule:id==Storage?StorageModule:id-TabBase+1);
-            if(r.Width)r.Inflate(-4,0);
+            return RectF(float(mi_hub_x(pos.layout,pos.layout.count+id-Layout,0))+keyMargin,keyTop,unit-2*keyMargin,keyHeight);
+        if(id==Devices || (id==Storage && !quickShelf)) {
+            auto r=module(id==Devices?DevicesModule:StorageModule);
+            if(r.Width)r.Inflate(-9,-3);
             return r;
         }
-        if(id==Browse || id==Empty || (id>=PreviewBase && id<End)) {
-            RectF shelf=module(ShelfModule);
-            if(!shelf.Width)return {};
-            if(id==Browse)return RectF(shelf.GetRight()-36,37,32,30);
-            RectF row(shelf.X+9,70,shelf.Width-18,40);
-            if(id==Empty)return files.empty() || dropping?row:RectF();
-            int slots=int(shelf.Width/unit)*2-1;
-            int i=id-PreviewBase-firstPreview(shelf,slots);
-            if(!dropping && i>=0 && i<slots && size_t(id-PreviewBase)<files.size()) {
-                float step=(row.Width+8)/slots;
-                return RectF(row.X+step*i,row.Y,step-8,row.Height);
-            }
-            return {};
+        if(id>=ClipBase && id<PreviewBase)
+            return rowKey(module(ClipboardModule),3,id-ClipBase);
+        if(displayTarget(id)) {
+            auto r=module(DisplayModule);
+            if(r.IsEmptyArea())return {};
+            if(id==DisplayHint)return !model.count?rowKey(r,1,0):RectF();
+            const bool pagedInputs=model.count>portsPerPage;
+            if(id==MoreInputs)return pagedInputs?RectF(r.X+keyMargin+3*MI_HUB_PITCH,keyTop,MI_HUB_PITCH,keyHeight):RectF();
+            const int index=id-PortBase-inputStart;
+            if(index<0 || index>=pageSize(model.count) || index+inputStart>=model.count)return {};
+            // Hold the 48-point pitch as adjacent modules move. The display
+            // housing clips ports being revealed during a width transition.
+            return RectF(r.X+keyMargin+index*MI_HUB_PITCH,keyTop,MI_HUB_PITCH,keyHeight);
         }
-        const float left=start(),right=end(),body=detailWidth();
-        if(id==Collapse)return RectF(right-60,139,32,32);
-        if(tab==Shelf) {
-            if(id==Add && (files.empty() || dropping))return RectF(left+28,179,body-56,120);
-            if(id>=TileBase && id<TileBase+pageSize) {
-                int i=id-TileBase;
-                float step=(body-48)/4;
-                if(size_t(page*pageSize+i)<files.size())return RectF(left+28+i%4*step,179+i/4*64,step-8,56);
+        if(id==Browse || id==Empty || id==Back || id==Next || id==Remove ||
+           id==ShelfReturn || (id>=PreviewBase && id<End)) {
+            auto r=module(shelfKind());
+            if(r.IsEmptyArea())return {};
+            const float outer=keyMargin*std::max(1.f,roundf(r.Width/unit));
+            const float right=r.GetRight()-outer-42;
+            const bool aux=quickShelf || (!selected.empty() && !dropping);
+            if(id==Browse)return RectF(right,aux?center-24:keyTop,36,aux?23:keyHeight);
+            if(id==ShelfReturn && quickShelf)return RectF(right,center+1,36,23);
+            if(id==Remove && aux && !quickShelf)return RectF(right,center+1,36,23);
+            if(id==Empty && (files.empty() || dropping))return RectF(r.X+14,keyTop,right-r.X-18,keyHeight);
+            if(paged()) {
+                if(id==Back && fileStart()>0)return RectF(right-53,keyTop,22,keyHeight);
+                if(id==Next && fileStart()+slots()<int(files.size()))return RectF(right-29,keyTop,22,keyHeight);
             }
-            if(id==Back && page>0)return RectF(right-185,139,32,32);
-            if(id==Next && size_t((page+1)*pageSize)<files.size())return RectF(right-101,139,32,32);
-            if(id==Remove && !selected.empty())return RectF(right-286,139,92,32);
-        } else if(tab==Display) {
-            if(id==Cycle && model.displayCount>1)return RectF(left+21,139,280,32);
-            if(id==Restore && model.restore)return RectF(right-187,139,118,32);
-            if(id>=PortBase && id<PortBase+model.count) {
-                int i=id-PortBase;
-                int columns=std::min(4,model.count);
-                float step=(body-48)/columns;
-                return RectF(left+28+i%columns*step,179+i/columns*64,step-8,model.count<=4?120:56);
+            const int i=id-PreviewBase;
+            if(!dropping && i>=0 && i<slots() && fileIndex(id)<int(files.size())) {
+                // File positions repeat exactly every unit, including after scrolling.
+                return RectF(r.X+outer+3+MI_HUB_PITCH*i,keyTop,42,keyHeight);
             }
-        } else if(tab==Clipboard) {
-            float step=(body-56)/3;
-            if(id>=ClipBase && id<ClipBase+3)return RectF(left+32+(id-ClipBase)*step,181,step-8,123);
         }
         return {};
     }
-    int hit(POINT p) const {
+    bool available(int id) const {
+        return id>Nothing && id<End && !rect(id).IsEmptyArea();
+    }
+    int hit(POINT p,bool hints=false) const {
         if(pos.scale<=0)return Nothing;
-        PointF mouse(p.x/pos.scale-pad,p.y/pos.scale-pos.insetY());
+        PointF mouse(p.x/pos.scale-pad,p.y/pos.scale-pos.insetY(bodyHeight()));
         if(inviteUntil)return rect(DismissInvite).Contains(mouse)?DismissInvite:Nothing;
         if(rect(Settings).Contains(mouse))return Settings;
-        // Use the same viewport for clipping and hit tests, including partial
-        // cards in motion. Nested actions precede their containing module.
         if(viewport().Contains(mouse)) {
-            for(int id:{Browse,Empty,Layout,Layout2,Layout3,Devices,Storage})
-                if(rect(id).Contains(mouse))return id;
-            for(int id=PreviewBase;id<End;id++)if(rect(id).Contains(mouse))return id;
-            for(int id=TabBase;id<TabBase+TabCount;id++)if(rect(id).Contains(mouse))return id;
-            return Nothing;
-        }
-        if(!detailed() || mouse.Y<height)return Nothing;
-        for(int id=PreviewBase-1;id>Nothing;id--) {
-            if(id>=ClipBase && id<ClipBase+3 && !model.ready && !(model.enabled&(1<<(id-ClipBase))))continue;
-            if(rect(id).Contains(mouse))return id;
+            for(int id=Browse;id<End;id++) {
+                auto target=rect(id);
+                if(!target.Contains(mouse))continue;
+                // A sliver of a neighboring group can be visible when a
+                // wider input row crosses a narrow viewport. Keep it inert.
+                if(target.Intersect(viewport()) && target.Width>=20)return id;
+            }
+            // Informational hover areas never receive clicks.
+            if(hints) {
+                if(module(ClipboardModule).Contains(mouse))return ClipHint;
+                if(module(DisplayModule).Contains(mouse))return DisplayHint;
+                if(module(shelfKind()).Contains(mouse))return ShelfHint;
+            }
         }
         return Nothing;
     }
-    bool hasShelf() const {
-        return mi_hub_index(pos.layout.order,ShelfModule)>=0 ||
-               (expanded && tab==Shelf && mi_hub_index(pos.layout.order,StorageModule)>=0);
+    // Context actions cover the module margins and any empty slots on
+    // the last page. Never extend a source's left-click target into them.
+    int contextTarget(POINT p) const {
+        const int id=hit(p,true);
+        if(id || inviteUntil || pos.scale<=0)return id;
+        const float x=p.x/pos.scale-pad,y=p.y/pos.scale-pos.insetY(bodyHeight());
+        return y>=0 && y<height && viewport().Contains(x,center) &&
+               module(DisplayModule).Contains(x,center)?DisplayHint:Nothing;
     }
-    bool tile(int id) const {
-        return ((id>=TileBase && id<TileBase+pageSize) || (id>=PreviewBase && id<End))
-            && !rect(id).IsEmptyArea();
-    }
-    const File &file(int id) const {return files[id>=PreviewBase?id-PreviewBase:page*pageSize+id-TileBase];}
     void resetFiles() {
         revision=UINT64_MAX;
         files.clear(); selected.clear();
-        status.clear(); toast.clear(); page=0; peers=0; inviteUntil=0;
+        status.clear(); toast.clear(); first=0;manualPage=false; peers=0; inviteUntil=0;
     }
 } ui;
 
 void render();
 void dismiss(bool immediate=false);
-void refresh();
+void refresh(bool draw=true);
+void kick();
 void notify(const WCHAR *s) {
     ui.toast=s;ui.toastUntil=GetTickCount64()+3400;
     if(ui.visible)render();
@@ -396,8 +490,8 @@ void refreshFiles() {
         }
         if(stamp!=mi_shelf_revision())return;
         ui.files.swap(files);ui.revision=stamp;
-        for(size_t i=0;i<std::min<size_t>(ui.files.size(),pageSize);i++)HubIcons::prefetch(ui.files[i].name);
-        ui.page=std::min(ui.page,ui.files.empty()?0:int((ui.files.size()-1)/pageSize));
+        for(size_t i=0;i<std::min<size_t>(ui.files.size(),previews);i++)HubIcons::prefetch(ui.files[i].name);
+        if(ui.first>=int(ui.files.size()))ui.first=ui.files.empty()?0:((int(ui.files.size())-1)/ui.slots())*ui.slots();
         for(auto i=ui.selected.begin();i!=ui.selected.end();) {
             if(std::none_of(ui.files.begin(),ui.files.end(),[&](const File &f){return f.id==*i;}))
                 i=ui.selected.erase(i);
@@ -407,22 +501,66 @@ void refreshFiles() {
     ui.peers=mi_shelf_peers();
     ui.status=fromUtf8(mi_shelf_status());
 }
-void refresh() {
+// A display selection changes dock geometry, never the trigger monitor.
+void layoutInputs(float progress) {
+    const double target=mi_hub_display_width(ui.model.count);
+    const double t=1-progress;
+    const double width=target+(ui.fromWidth-target)*t*t*t;
+    ui.pos=place(ui.desktop,ui.edge,ui.dpi,ui.prefs.order,ui.prefs.shelfUnits,ui.model.count,width);
+    ui.scroll=float(mi_hub_clamp(ui.pos.layout,ui.scroll));
+    ui.scrollTarget=float(mi_hub_clamp(ui.pos.layout,ui.scrollTarget));
+}
+void fitInputs() {
+    if(!ui.desktop.cbSize || ui.pos.layout.inputs==ui.model.count)return;
+    const auto &l=ui.pos.layout;
+    const auto next=place(ui.desktop,ui.edge,ui.dpi,ui.prefs.order,ui.prefs.shelfUnits,ui.model.count);
+    const int index=mi_hub_index(l.order,DisplayModule);
+    const bool adjust=index>=0 && l.displayWidth!=next.layout.displayWidth;
+    ui.fromWidth=float(l.displayWidth);
+    const bool tween=adjust && ui.opening && ui.visible && ui.animated && ui.progress>=interactiveAt &&
+                     !ui.inviteUntil && !l.maxScroll && !next.layout.maxScroll;
+    ui.dockProgress=tween?0.f:1.f;
+    if(adjust){ui.hot=ui.focus=Nothing;ui.snapAfter=0;}
+    layoutInputs(ui.dockProgress);
+    if(tween)kick();
+    else if(adjust && ui.opening && ui.pos.layout.maxScroll) {
+        ui.scroll=ui.scrollTarget=float(mi_hub_reveal(ui.pos.layout,index,ui.scrollTarget));
+    }
+}
+void refresh(bool draw) {
     HubSnapshot state={};
-    if(ui.read && ui.read(&state)) {
+    const bool showType=ui.showClipHint();
+    const DWORD sequence=showType ? GetClipboardSequenceNumber() : 0;
+    if(ui.read && ui.read(&state,showType)) {
+        ui.clipSequence=sequence;
+        ui.updated=GetTickCount64();
+        const bool changedDisplay=ui.model.selected!=state.selected || wcscmp(ui.model.key,state.key) ||
+                                  ui.model.count!=state.count;
+        if(!ui.opening || changedDisplay || ui.model.current!=state.current) {
+            ui.inputStart=0;
+            const int step=pageSize(state.count);
+            for(int i=0;i<state.count;i++)if(state.ports[i].code==state.current)
+                ui.inputStart=(i/step)*step;
+            ui.previousPort=ui.model.current;
+            ui.portChange=ui.opening && ui.animated && !changedDisplay?0.f:1.f;
+            if(ui.portChange<1.f)kick();
+        }
         ui.model=state;
-        if(!ui.opening || !ui.detailed() || ui.tab!=Clipboard || !ui.animated)
-            for(int i=0;i<3;i++)ui.switches[i]=float((state.enabled>>i)&1);
+        fitInputs();
+        if(!ui.opening || !ui.animated || !ui.showsClipboard())
+            for(int i=0;i<3;i++)ui.keyLight[i]=float((state.enabled>>i)&1);
         else for(int i=0;i<3;i++)
-            if(ui.switches[i]!=float((state.enabled>>i)&1))SetTimer(ui.hwnd,animationTimer,15,NULL);
+            if(ui.keyLight[i]!=float((state.enabled>>i)&1)) {
+                kick();break;
+            }
     }
     refreshFiles();
-    if(ui.visible)render();
+    if(draw && ui.visible)render();
 }
 
 
-const Color ink=rgb(0xf5f6f8),sub=rgb(0xaaaeb9),highlight=rgb(0x78bdff),mint=rgb(0x60dfb6);
-const Color surface=rgb(0x26282c),outlineColor=rgb(0xffffff,19),tint=rgb(0x20394e);
+const Color ink=rgb(0xf2f5fa),sub=rgb(0xc8cfd9),highlight=rgb(0xa5d7ff),mint=rgb(0x74dfb8);
+const Color outlineColor=rgb(0xf0f8ff,27),tint=rgb(0x253e54);
 
 float ease(float t) {
     t=std::clamp(t,0.f,1.f);
@@ -437,31 +575,15 @@ void label(Graphics &g,const WCHAR *text,RectF r,float size,Color c,bool bold=fa
     fmt.SetAlignment(align);fmt.SetLineAlignment(StringAlignmentCenter);
     g.DrawString(text,-1,&f,r,&fmt,&fill);
 }
-void glyph(Graphics &g,const WCHAR *icon,RectF r,float size,Color c) {
-    label(g,icon,r,size,c,false,StringAlignmentCenter,L"Segoe MDL2 Assets");
-}
 void hover(Graphics &g,int target,float radius=9) {
     if(ui.warmth[target]>0 && !ui.rect(target).IsEmptyArea())
         flat(g,ui.rect(target),radius,rgb(0xffffff,BYTE(ui.warmth[target]*16)));
 }
-void arrow(Graphics &g,float x,float y,bool up,Color c=sub) {
-    Pen pen(c,1.55f);pen.SetLineCap(LineCapRound,LineCapRound,DashCapRound);pen.SetLineJoin(LineJoinRound);
-    int d=up?-2:2;
-    PointF shape[]={{x-4,y-d},{x,y+d},{x+4,y-d}};
-    g.DrawLines(&pen,shape,3);
-}
-void orbit(Graphics &g,float x,float y) {
-    auto state=g.Save();g.TranslateTransform(x,y);g.RotateTransform(-32);
-    Pen line(highlight,1.6f);
-    g.DrawEllipse(&line,-11.5f,-5.8f,23.f,11.6f);
-    SolidBrush core(highlight),moon(ink),back(rgb(0x0b0d10));
-    g.FillEllipse(&core,-3.3f,-3.3f,6.6f,6.6f);
-    g.FillEllipse(&back,4.6f,-7.6f,6.8f,6.8f);
-    g.FillEllipse(&moon,5.7f,-6.5f,4.6f,4.6f);
-    g.Restore(state);
-}
-void fileIcon(Graphics &g,float x,float y,Color c) {
-    auto state=g.Save();g.TranslateTransform(x,y);
+void fileIcon(Graphics &g,RectF box,Color c) {
+    const float scale=box.Height*MI_HUB_ICON_BODY/(MI_HUB_ICON_CANVAS*20.f);
+    auto state=g.Save();
+    g.TranslateTransform(box.X+box.Width/2-7.5f*scale,box.Y+box.Height/2-10.f*scale);
+    g.ScaleTransform(scale,scale);
     GraphicsPath p;
     p.AddLine(2,0,10,0);p.AddLine(10,0,15,5);p.AddLine(15,5,15,18);
     p.AddArc(11,16,4,4,0,90);p.AddArc(0,16,4,4,90,90);p.AddArc(0,0,4,4,180,90);
@@ -472,114 +594,180 @@ void fileIcon(Graphics &g,float x,float y,Color c) {
     g.DrawLine(&line,4,10,11,10);g.DrawLine(&line,4,13,8,13);
     g.Restore(state);
 }
+wstring sizeLabel(uint64_t size) {
+    WCHAR buffer[32];
+    if(size>=(1ull<<30))swprintf(buffer,32,L"%.1f GB",size/1073741824.);
+    else if(size>=(1ull<<20))swprintf(buffer,32,L"%.1f MB",size/1048576.);
+    else if(size>=1024)swprintf(buffer,32,L"%.0f KB",size/1024.);
+    else swprintf(buffer,32,L"%llu B",(unsigned long long)size);
+    return buffer;
+}
 void drawFile(Graphics &g,const File &file,int id) {
     RectF r=ui.rect(id);
-    const bool on=ui.selected.count(file.id),compact=id>=PreviewBase;
-    r.Y-=ui.warmth[id]*1.6f;
-    flat(g,r,compact?10:12,on?tint:surface,on?highlight:outlineColor);
-    if(ui.warmth[id])flat(g,r,compact?10:12,rgb(0xffffff,BYTE(ui.warmth[id]*15)));
-    size_t dot=file.name.find_last_of(L'.');
-    float side=compact?20.f:24.f;
-    RectF box(r.X+(compact?7:8),r.Y+(r.Height-side)/2,side,side);
-    if(!HubIcons::draw(g,file.name,box))
-        fileIcon(g,box.X+(side-15)/2,box.Y+(side-20)/2,sub);
-    auto title=compact && dot!=wstring::npos && dot && dot+1<file.name.size()?file.name.substr(0,dot):file.name;
-    if(compact) {
-        label(g,title.c_str(),RectF(r.X+30,r.Y,r.Width-35,r.Height),12,ink);
-        return;
+    const bool selected=ui.selected.count(file.id);
+    if(selected)flat(g,r,9,rgb(0x87cafe,40),rgb(0xb5e0ff,136));
+    else hover(g,id,9);
+    const float cx=r.X+r.Width/2,cy=r.Y+r.Height/2;
+    const float lift=ui.animated?2*ui.heat(id)-ui.depth(id):0;
+    const float offset=ui.animated?ui.fileDirection*(1-ease(ui.fileChange))*5:0;
+    const float side=MI_HUB_ICON_CANVAS-ui.depth(id)*1.25f;
+    RectF box(cx+offset-side/2,cy-side/2-lift,side,side);
+    if(!HubIcons::draw(g,file.name,box))fileIcon(g,box,sub);
+    if(selected) {
+        SolidBrush mark(rgb(0xdaeeff));
+        g.FillEllipse(&mark,cx+2,cy+3,13.f,13.f);
+        HubArt::icon(g,Symbol::Check,cx+8.5f,cy+9.5f,rgb(0x12334d),.8f);
     }
-    label(g,title.c_str(),RectF(r.X+35,r.Y+6,r.Width-41,23),13,ink);
-    WCHAR size[32];
-    if(file.size>=1024*1024)swprintf(size,32,L"%.1f MB",file.size/1048576.);
-    else if(file.size>=1024)swprintf(size,32,L"%.1f KB",file.size/1024.);
-    else swprintf(size,32,L"%llu B",(unsigned long long)file.size);
-    label(g,size,RectF(r.X+35,r.Y+27,r.Width-41,21),11.5f,sub,false,StringAlignmentNear,L"Segoe UI");
 }
 void dropZone(Graphics &g,RectF r) {
-    Color c=ui.dropping || ui.hot==Add || ui.hot==Empty?highlight:sub;
-    flat(g,r,11,ui.dropping?tint:rgb(0xffffff,7));
-    GraphicsPath path;outline(path,r,11);
-    Pen line(ui.dropping?highlight:rgb(0x48505a),1);line.SetDashStyle(DashStyleDash);
-    g.DrawPath(&line,&path);
-    glyph(g,L"\xE896",RectF(r.X+r.Width/2-65,r.Y,20,r.Height),15,c);
-    label(g,ui.dropping?L"松开以暂存":L"拖入或添加文件",RectF(r.X+r.Width/2-37,r.Y,116,r.Height),13,c);
-}
-const WCHAR *currentInput() {
-    for(int i=0;i<ui.model.count;i++)if(ui.model.ports[i].code==ui.model.current) {
-        auto &item=ui.model.ports[i];return *item.shortName?item.shortName:item.label;
+    const bool active=ui.dropping || ui.hot==Empty;
+    const float cx=r.X+r.Width/2,cy=r.Y+r.Height/2;
+    flat(g,r,9,active?rgb(0x80caff,34):rgb(0xffffff,11));
+    if(active) {
+        GraphicsPath path;outline(path,r,9);
+        Pen line(rgb(0x9ccdf7,154),1);g.DrawPath(&line,&path);
     }
-    return ui.model.displayCount?L"未识别":L"未连接";
+    const bool small=r.Width<130;
+    float x=cx-(small?29:ui.dropping?43:52);
+    HubArt::icon(g,Symbol::Import,x,cy-ui.warmth[Empty]*1.5f,active?highlight:rgb(0x9bcfff),1.12f);
+    label(g,small?(ui.dropping?L"松开暂存":L"添加文件"):(ui.dropping?L"松开以暂存":L"拖入或添加文件"),
+          RectF(x+13,r.Y,small?65:110,r.Height),small?12.f:12.5f,active?ink:sub);
 }
-const WCHAR *clipboardSummary() {
-    if(!ui.model.ready)return ui.model.enabled?L"等待连接":L"未连接";
-    if(!ui.model.enabled)return L"已关闭";
-    auto status=ui.model.clipStatus;
-    if(wcsstr(status,L"失败") || wcsstr(status,L"无法") || wcsstr(status,L"检查") ||
-       wcsstr(status,L"不可用") || wcsstr(status,L"不足"))return L"同步异常";
-    if(ui.model.enabled==7)return L"全部同步";
-    if(ui.model.enabled==MI_CLIP_IMAGE)return L"仅图片";
-    if(ui.model.enabled==MI_CLIP_TEXT)return L"仅文本";
-    if(ui.model.enabled==MI_CLIP_FILES)return L"仅文件";
-    return L"部分同步";
+void smallButton(Graphics &g,int id,Symbol icon,Color c=sub) {
+    RectF r=ui.rect(id);
+    if(r.IsEmptyArea())return;
+    hover(g,id,7);
+    HubArt::icon(g,icon,r.X+r.Width/2,r.Y+r.Height/2,ui.hot==id?ink:c,1.f+.07f*ui.heat(id)-.08f*ui.depth(id));
 }
-void drawShelfPreview(Graphics &g,RectF slot,bool selected) {
-    const float left=slot.X+9;
-    WCHAR count[14];swprintf(count,14,L"%u",unsigned(ui.files.size()));
-    label(g,count,RectF(left+68,37,30,30),13,sub,false,StringAlignmentNear,L"Segoe UI");
-    arrow(g,left+84+7*float(wcslen(count)),52,selected,selected?highlight:sub);
-    if(slot.Width>unit && !ui.status.empty() && ui.status!=L"暂存区已同步" && ui.status!=L"等待其他设备上线")
-        label(g,ui.status.c_str(),RectF(left+117,37,slot.Width-166,30),11,highlight,false,StringAlignmentFar);
-    hover(g,Browse);glyph(g,L"\xE710",ui.rect(Browse),15,ink);
+void title(Graphics &g,RectF r,int kind,const WCHAR *text) {
+    const float x=r.X+15;
+    sectionIcon(g,kind,x,keyTop,sub,rgb(0x313e4d));
+    label(g,text,RectF(x+20,keyTop-3,r.Width-44,22),12,sub);
+}
+void drawShelf(Graphics &g) {
+    smallButton(g,Browse,Symbol::Add);
+    if(ui.paged()) {
+        smallButton(g,Next,Symbol::Next);
+        smallButton(g,Back,Symbol::Previous);
+    }
+    smallButton(g,Remove,Symbol::Trash,rgb(0xffa699));
+    smallButton(g,ShelfReturn,Symbol::Return);
     if(ui.files.empty() || ui.dropping)dropZone(g,ui.rect(Empty));
     else for(int id=PreviewBase;id<End;id++)if(ui.tile(id))drawFile(g,ui.file(id),id);
 }
 void drawStorage(Graphics &g,float left) {
     uint64_t bytes=0;
     for(auto &item:ui.files)bytes+=item.size;
-    WCHAR text[32];
-    if(bytes>=(1ull<<30))swprintf(text,32,L"%.1f GB",bytes/1073741824.);
-    else if(bytes>=(1ull<<20))swprintf(text,32,L"%.1f MB",bytes/1048576.);
-    else swprintf(text,32,L"%.0f KB",bytes/1024.);
-    label(g,text,RectF(left-2,66,128,33),19,ink,true,StringAlignmentNear,L"Segoe UI");
-    flat(g,RectF(left+1,102,116,4),2,rgb(0x393b43));
-    if(bytes)flat(g,RectF(left+1,102,std::clamp(bytes/4294967296.f*116,4.f,116.f),4),2,mint);
+    label(g,sizeLabel(bytes).c_str(),RectF(left,center-6,140,24),15,ink,true,StringAlignmentNear,L"Segoe UI");
+    const float trackY=keyTop+keyHeight-3;
+    flat(g,RectF(left+1,trackY,138,3),1.5f,rgb(0xffffff,35));
+    if(bytes)flat(g,RectF(left+1,trackY,std::clamp(bytes/4294967296.f*138,4.f,138.f),3),1.5f,mint);
+}
+float inputLight(DWORD code) {
+    const float v=ease(ui.portChange);
+    return (code==ui.model.current?v:0.f)+(code==ui.previousPort?1.f-v:0.f);
+}
+// Animate just the artwork. The housing and lamp never move or brighten
+// when a neighboring button changes state.
+GraphicsState glyphMotion(Graphics &g,int id,RectF r) {
+    auto snapshot=g.Save();
+    if(ui.animated) {
+        const auto pivot=hubkey::glyphCenter(r);
+        const float s=1.f+.045f*ui.heat(id)-.085f*ui.depth(id);
+        g.TranslateTransform(pivot.X,pivot.Y+.65f*ui.depth(id));
+        g.ScaleTransform(s,s);
+        g.TranslateTransform(-pivot.X,-pivot.Y);
+    }
+    return snapshot;
+}
+bool isPeerInput(DWORD code) {
+    return ui.model.online && code && code==ui.model.peer;
+}
+void drawDisplay(Graphics &g,RectF slot) {
+    const auto face=HubArt::housing(g,groupBox(slot));
+    if(!ui.model.count) {
+        label(g,ui.model.displayCount?L"暂无输入源":L"未连接显示器",
+              ui.rect(DisplayHint),12,sub,false,StringAlignmentCenter);
+        return;
+    }
+    const auto mask=g.Save();
+    if(ui.dockProgress<1)g.SetClip(groupBox(slot),CombineModeIntersect);
+    const int until=std::min(ui.model.count,ui.inputStart+pageSize(ui.model.count));
+    for(int i=ui.inputStart;i<until;i++) {
+        const int id=PortBase+i;
+        const float on=inputLight(ui.model.ports[i].code);
+        const RectF key=ui.rect(id);
+        const auto transform=glyphMotion(g,id,key);
+        const auto color=HubArt::mix(rgb(0xd5dbe4),ink,ui.heat(id));
+        hubkey::port(g,key,hubkey::family(ui.model,i),hubkey::badge(ui.model,i),color,face);
+        g.Restore(transform);
+        HubArt::inputLamp(g,key,on,isPeerInput(ui.model.ports[i].code),highlight,mint);
+    }
+    auto more=ui.rect(MoreInputs);
+    if(!more.IsEmptyArea())
+        HubArt::icon(g,until==ui.model.count?Symbol::Return:Symbol::Next,more.X+more.Width/2,
+                     center,HubArt::mix(sub,ink,ui.heat(MoreInputs)),1.f+.08f*ui.heat(MoreInputs));
+    g.Restore(mask);
+}
+const WCHAR *const clipNames[]={L"图片",L"文本",L"文件"};
+wstring currentClipLabel() {
+    for(int i=0;i<3;i++)if(ui.model.clipKind==(1<<i))return clipNames[i];
+    return {};
+}
+void drawClipboard(Graphics &g,RectF r) {
+    const auto face=HubArt::housing(g,groupBox(r));
+    constexpr unsigned accents[]={0x91cbff,0xc9b6ff,0xffca86};
+    for(int i=0;i<3;i++) {
+        const int id=ClipBase+i;
+        const float on=ui.keyLight[i];
+        const RectF key=ui.rect(id);
+        const auto transform=glyphMotion(g,id,key);
+        const auto accent=rgb(accents[i]);
+        const auto tint=HubArt::mix(rgb(0xd5dbe4),accent,float(MI_HUB_CLIP_TINT));
+        const auto color=HubArt::mix(rgb(ui.canToggle(id)?0x929eaf:0x778292),tint,on);
+        hubkey::clip(g,key,i,on,color,face);
+        g.Restore(transform);
+        HubArt::lamp(g,key,on,accent,MI_HUB_LAMP_WIDTH*.5f*(1+on));
+    }
+    if(ui.clipIssue()) {
+        const float x=r.X+r.Width*.5f;
+        const auto viewport=ui.viewport();
+        if(x<viewport.X+keyMargin || x>viewport.GetRight()-keyMargin)return;
+        SolidBrush warning(ui.model.ready?rgb(0xffbe75):sub);
+        g.FillEllipse(&warning,x-2,keyTop/2-2,4.f,4.f);
+    }
 }
 void drawOverview(Graphics &g) {
     const auto &layout=ui.pos.layout;
     auto state=g.Save();
     RectF zone=ui.viewport();
-    g.SetClip(zone,CombineModeIntersect);
+    // The warning sits above the module's hit area, in the top margin.
+    g.SetClip(RectF(zone.X,0,zone.Width,height),CombineModeIntersect);
+    // The leading Orbit cell is always outside the scrolling viewport.
     Pen rule(outlineColor,1);
     for(int i=0;i<layout.count;i++) {
         int kind=mi_hub_id(layout.order,i);
         RectF slot=ui.module(kind);
         if(!slot.IntersectsWith(zone))continue;
-        if(i && slot.X>zone.X)g.DrawLine(&rule,slot.X,46.f,slot.X,108.f);
-        int id=ui.target(i);
-        bool selected=ui.expanded && (int(ui.tab)+1==kind || (kind==StorageModule && ui.tab==Shelf));
-        Color accent=selected?highlight:sub;
-        hover(g,id,13);
-        float left=slot.X+9;
-        sectionIcon(g,kind,left,44,accent);
-        const WCHAR *title=kind==DisplayModule && *ui.model.name?ui.model.name:moduleNames[kind];
-        label(g,title,RectF(left+21,37,130,30),13,accent);
-        if(kind==ShelfModule) {
-            drawShelfPreview(g,slot,selected);
-        } else if(kind==DevicesModule) {
-            const WCHAR *value=!ui.model.online?L"离线":*ui.model.peerAddress?ui.model.peerAddress:L"已连接";
-            bool address=ui.model.online && *ui.model.peerAddress;
-            label(g,value,RectF(left-2,68,134,42),address?15:19,ink,true,StringAlignmentNear,
-                  address?L"Segoe UI":L"Microsoft YaHei UI");
-            glyph(g,L"\xE76C",RectF(slot.GetRight()-31,74,22,32),12,sub);
-        } else {
-            if(kind==StorageModule)drawStorage(g,left);
+        // The paired input/clipboard housings already have their own edges.
+        const int previous=i?mi_hub_id(layout.order,i-1):0;
+        if(i && slot.X>zone.X && !(kind==DisplayModule && previous==ClipboardModule) &&
+           !(kind==ClipboardModule && previous==DisplayModule))
+            g.DrawLine(&rule,slot.X,center-17,slot.X,center+17);
+        if(kind==ui.shelfKind())drawShelf(g);
+        else if(kind==DisplayModule)drawDisplay(g,slot);
+        else if(kind==ClipboardModule)drawClipboard(g,slot);
+        else {
+            hover(g,kind==DevicesModule?Devices:Storage,11);
+            title(g,slot,kind,moduleNames[kind]);
+            if(kind==StorageModule)drawStorage(g,slot.X+15);
             else {
-                const WCHAR *value=kind==DisplayModule?currentInput():clipboardSummary();
-                bool latin=kind==DisplayModule && wcsspn(value,L"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 .-/")==wcslen(value);
-                label(g,value,RectF(left-2,68,129,42),latin?23:19,ink,true,StringAlignmentNear,
-                      latin?L"Segoe UI":L"Microsoft YaHei UI");
+                bool address=ui.model.online && *ui.model.peerAddress;
+                const WCHAR *value=address?ui.model.peerAddress:ui.model.online?L"已连接":L"离线";
+                label(g,value,RectF(slot.X+14,center-5,125,29),address?14:15,ink,true,StringAlignmentNear,
+                      address?L"Segoe UI":L"Microsoft YaHei UI");
+                HubArt::icon(g,Symbol::Next,slot.GetRight()-20,center+8,sub);
             }
-            arrow(g,slot.GetRight()-20,90,selected,accent);
         }
     }
     for(int i=0;i<ui.placeholders();i++) {
@@ -590,141 +778,116 @@ void drawOverview(Graphics &g) {
         Pen line(rgb(0x48505a),1);line.SetDashStyle(DashStyleDash);
         g.DrawPath(&line,&path);hover(g,target,11);
         Color c=ui.hot==target?highlight:sub;
-        glyph(g,L"\xE710",RectF(r.X+r.Width/2-42,r.Y,18,r.Height),14,highlight);
+        HubArt::icon(g,Symbol::Add,r.X+r.Width/2-33,r.Y+r.Height/2,highlight);
         label(g,moduleNames[0],RectF(r.X+r.Width/2-18,r.Y,80,r.Height),13,c);
     }
-    if(ui.focus>=0 && ui.focus<ui.slots()) {
-        RectF r=ui.rect(ui.target(ui.focus));
+    if(ui.focus!=Settings && ui.available(ui.focus)) {
+        RectF r=ui.rect(ui.focus);
         if(!r.IsEmptyArea()) {
-            r.Inflate(-1,-1);
-            GraphicsPath path;outline(path,r,12);
+            const bool key=ui.focus>=PortBase && ui.focus<PreviewBase;
+            if(key)r.Inflate(.9f,.9f);else r.Inflate(-1,-1);
+            GraphicsPath path;outline(path,r,key?HubArt::keyRadius:9.f);
             Pen line(rgb(0x78bdff,176),1.2f);g.DrawPath(&line,&path);
         }
     }
     g.Restore(state);
     if(layout.maxScroll>0) {
-        float x=ui.width()/2-70,thumb=140.f*layout.visible/layout.units;
-        flat(g,RectF(x,123,140,2),1,rgb(0x33353c));
-        flat(g,RectF(x+float((140-thumb)*ui.scroll/layout.maxScroll),123,thumb,2),1,rgb(0x888e9a));
+        float x=ui.width()/2-70,thumb=140.f*float(zone.Width/layout.contentWidth);
+        const float railY=height-moduleTop-1;
+        flat(g,RectF(x,railY,140,2),1,rgb(0xffffff,24));
+        flat(g,RectF(x+float((140-thumb)*ui.scroll/layout.maxScroll),railY,thumb,2),1,rgb(0xd9edfc,199));
     }
 }
-void drawShelf(Graphics &g) {
-    wstring summary=Hub_Scope();
-    if(!ui.share.active.empty())summary+=L"  ·  "+std::to_wstring(ui.peers+1)+L" 台在线";
-    wstring message=ui.status;
-    if(ui.share.root.empty())message=L"暂存目录不可用";
-    else if(!ui.dropTarget)message=L"系统拖放不可用，可点击添加";
-    if(message.empty())message=L"保留 7 天";
-    summary+=L"  ·  "+message;
-    label(g,summary.c_str(),RectF(ui.start()+28,139,ui.detailWidth()-(ui.selected.empty()?218:318),32),12.5f,sub);
-    if(!ui.selected.empty()) {
-        hover(g,Remove);
-        WCHAR text[28];
-        swprintf(text,28,L"移除 (%u)",unsigned(ui.selected.size()));
-        label(g,text,ui.rect(Remove),12,rgb(0xffa699),false,StringAlignmentCenter);
+wstring headerHint() {
+    const int id=ui.focus?ui.focus:ui.hot;
+    const bool idle=id==Nothing || id==ShelfHint;
+    if(idle && !ui.toast.empty())return ui.toast;
+    if(idle && ui.hasShelf() && !ui.status.empty() &&
+       ui.status!=L"暂存区已同步" && ui.status!=L"等待其他设备上线" && ui.status!=L"仅本机暂存")
+        return ui.status;
+    if(ui.tile(id)) {
+        auto &file=ui.file(id);
+        return file.name+L"   ·   "+sizeLabel(file.size);
     }
-    if(ui.files.size()>pageSize) {
-        hover(g,Back);hover(g,Next);
-        WCHAR page[32];
-        swprintf(page,32,L"%d / %d",ui.page+1,int((ui.files.size()+pageSize-1)/pageSize));
-        label(g,page,RectF(ui.end()-153,139,52,32),12,sub,false,StringAlignmentCenter,L"Segoe UI");
-        if(ui.page)glyph(g,L"\xE76B",ui.rect(Back),11,sub);
-        if(!ui.rect(Next).IsEmptyArea())glyph(g,L"\xE76C",ui.rect(Next),11,sub);
+    if(id>=PortBase && id<PortBase+ui.model.count) {
+        const auto &input=ui.model.ports[id-PortBase];
+        wstring name=ui.model.name;
+        if(!name.empty())name+=L"  ·  ";
+        name+=*input.label?input.label:input.shortName;
+        if(input.code==ui.model.local)name+=L"  ·  本机";
+        else if(isPeerInput(input.code))name+=L"  ·  对端";
+        if(input.code==ui.model.current)name+=L"  ·  当前输入";
+        if(ui.model.restore && ui.model.displayCount<=1)name+=L"  ·  右键管理";
+        return name;
     }
-    if(ui.files.empty()||ui.dropping)dropZone(g,ui.rect(Add));
-    else for(int i=TileBase;ui.tile(i);i++)drawFile(g,ui.file(i),i);
-}
-void drawDisplay(Graphics &g) {
-    hover(g,Cycle);
-    label(g,ui.model.displayCount?ui.model.name:L"等待显示器连接",RectF(ui.start()+28,139,238,32),13,ink,true);
-    if(ui.model.displayCount>1)arrow(g,ui.start()+281,155,false);
-    if(ui.model.restore) {
-        hover(g,Restore);
-        label(g,L"恢复本机桌面",ui.rect(Restore),12,highlight,false,StringAlignmentCenter);
+    if(id>=ClipBase && id<PreviewBase) {
+        int i=id-ClipBase;
+        if(!ui.canToggle(id))return wstring(clipNames[i])+L"同步  ·  点击设置局域网联动";
+        if(ui.model.enabled&(1<<i))return wstring(L"关闭")+clipNames[i]+L"同步"+
+            (ui.clipIssue()?wstring(L"  ·  ")+ui.model.clipStatus+L"  ·  右键设置":wstring());
+        const WCHAR *info[]={L"同步截图和图片",L"同步文本，可能包含口令和验证码",L"同步文件，超过 50 MB 需确认发送"};
+        return info[i];
     }
-    for(int i=0;i<ui.model.count;i++) {
-        const PopupItem &item=ui.model.ports[i];
-        bool active=item.code==ui.model.current;
-        RectF r=ui.rect(PortBase+i);
-        if(ui.model.count<=4)r.Height=120;
-        flat(g,r,12,active?tint:surface,active?highlight:outlineColor);
-        hover(g,PortBase+i,11);
-        const WCHAR *hint=item.code==ui.model.local?L"本机":item.code==ui.model.peer?L"对端":L"";
-        if(active)glyph(g,L"\xE73E",RectF(r.GetRight()-28,r.Y+6,21,22),12,highlight);
-        float cy=r.Y+r.Height/2;
-        label(g,item.shortName[0]?item.shortName:item.label,RectF(r.X+8,cy-23,r.Width-16,26),
-              15,active?highlight:ink,true,StringAlignmentCenter);
-        label(g,*hint?hint:active?L"当前输入":L"切换",RectF(r.X+6,cy+2,r.Width-12,23),12,
-              active?highlight:sub,false,StringAlignmentCenter);
+    switch(id) {
+        case ShelfHint: {
+            wstring info=std::to_wstring(ui.files.size())+L" 项  ·  "+Hub_Scope();
+            if(!ui.share.active.empty())info+=L"  ·  "+std::to_wstring(ui.peers+1)+L" 台在线";
+            if(!ui.dropTarget)info+=L"  ·  请点加号添加";
+            return info;
+        }
+        case ClipLink:case ClipHint: {
+            auto type=currentClipLabel();
+            if(!type.empty() && *ui.model.clipStatus)type+=L"  ·  ";
+            return type+ui.model.clipStatus;
+        }
+        case DisplayHint:return *ui.model.name?wstring(ui.model.name)+L"  ·  右键管理":L"显示器设置";
+        case Restore:return L"恢复本机桌面";
+        case MoreInputs:return ui.inputStart+pageSize(ui.model.count)>=ui.model.count?L"返回第一组输入源":L"下一组输入源";
+        case Back:case Next:return std::to_wstring(ui.fileStart()+1)+L" – "+
+            std::to_wstring(std::min(int(ui.files.size()),ui.fileStart()+ui.slots()))+L"  /  "+std::to_wstring(ui.files.size());
+        case Empty:case Browse:return wstring(L"添加文件  ·  ")+Hub_Scope();
+        case Remove:return L"移除选中的 "+std::to_wstring(ui.selected.size())+L" 个副本";
+        case Storage:return L"查看暂存区";
+        case ShelfReturn:return L"返回暂存容量";
+        case Devices:return L"互联与同步";
+        case Settings:return ui.model.online?L"Orbit Hub 设置  ·  对端在线":L"Orbit Hub 设置  ·  对端离线";
     }
-}
-Color mix(Color a,Color b,float t) {
-    auto channel=[&](int x,int y){return BYTE(lroundf(x+(y-x)*t));};
-    return Color(255,channel(a.GetR(),b.GetR()),channel(a.GetG(),b.GetG()),channel(a.GetB(),b.GetB()));
-}
-void clipSymbol(Graphics &g,int kind,float x,float y,Color c) {
-    auto state=g.Save();g.TranslateTransform(x,y);
-    Pen line(c,1.7f);
-    line.SetLineCap(LineCapRound,LineCapRound,DashCapRound);
-    line.SetLineJoin(LineJoinRound);
-    if(kind==MI_CLIP_IMAGE) {
-        GraphicsPath frame;outline(frame,RectF(1,3,20,16),3);
-        g.DrawPath(&line,&frame);
-        SolidBrush sun(c);g.FillEllipse(&sun,5.f,6.f,3.5f,3.5f);
-        PointF hills[]={{2,16},{7,12},{10,15},{15,9},{21,15}};
-        g.DrawLines(&line,hills,5);
-    } else if(kind==MI_CLIP_TEXT) {
-        for(int i=0;i<4;i++)g.DrawLine(&line,1,4+i*5,i%2?14:21,4+i*5);
-    } else {
-        GraphicsPath doc;
-        doc.AddLine(6,1,13,1);doc.AddLine(13,1,19,7);
-        doc.AddArc(13,15,6,6,0,90);doc.AddArc(3,15,6,6,90,90);
-        doc.AddArc(3,1,6,6,180,90);doc.CloseFigure();
-        g.DrawPath(&line,&doc);
-        PointF fold[]={{13,1},{13,7},{19,7}};g.DrawLines(&line,fold,3);
-    }
-    g.Restore(state);
-}
-RectF knob(RectF card,float fraction) {return RectF(card.GetRight()-52+18*fraction,202,16,16);}
-void drawClipboard(Graphics &g) {
-    static const WCHAR *titles[]={L"图片",L"文本",L"文件"};
-    static const WCHAR *hints[]={L"截图和单张静态图片",L"可能含口令和验证码",L"超过 50 MB 时确认发送"};
-    const Color primary=rgb(0xf6f7fa),muted=rgb(0xa7acb8);
-    label(g,L"剪贴板同步",RectF(ui.start()+33,141,100,30),13,primary);
-    label(g,ui.model.clipStatus,RectF(ui.start()+139,141,ui.detailWidth()-208,30),12,muted);
-    for(int i=0;i<3;i++) {
-        RectF r=ui.rect(ClipBase+i);
-        bool canChange=(ui.model.enabled&(1<<i)) || ui.model.ready;
-        float v=ui.switches[i],hovered=canChange?std::min(1.f,ui.warmth[ClipBase+i]):0;
-        flat(g,r,13,mix(rgb(0x232428),rgb(0x32343a),hovered));
-        clipSymbol(g,1<<i,r.X+17,199,mix(muted,highlight,v));
-        label(g,titles[i],RectF(r.X+17,233,r.Width-28,24),15,primary,true);
-        const WCHAR *caption=r.Width<180 && i==2?L"超过 50 MB 时确认":hints[i];
-        label(g,caption,RectF(r.X+17,259,r.Width-24,24),12,muted);
-        flat(g,RectF(r.GetRight()-54,200,38,20),10,mix(rgb(0x51535a),rgb(0x62d9b1),v));
-        flat(g,knob(r,v),8,mix(canChange?primary:muted,rgb(0x14332b),v));
-    }
-}
-void drawDetails(Graphics &g) {
-    Pen line(outlineColor);
-    g.DrawLine(&line,ui.start()+29,132.f,ui.end()-29,132.f);
-    hover(g,Collapse);
-    arrow(g,ui.end()-44,155,true);
-    static void (*const modules[])(Graphics &)={drawShelf,drawDisplay,drawClipboard};
-    static_assert(std::size(modules)==TabCount,"Every section needs a detail renderer");
-    modules[ui.tab](g);
+    if(!ui.selected.empty())return L"已选 "+std::to_wstring(ui.selected.size())+L" 项";
+    return {};
 }
 void drawHeader(Graphics &g) {
-    auto state=g.Save();g.TranslateTransform(35,17);g.ScaleTransform(.8f,.8f);
-    orbit(g,0,0);g.Restore(state);
-    label(g,L"OrbitHub",RectF(49,1,130,32),13,ink,true,StringAlignmentNear,L"Segoe UI");
-    SolidBrush dot(ui.model.online?mint:sub);
-    g.FillEllipse(&dot,ui.width()-115,14.f,6.f,6.f);
-    label(g,ui.model.online?L"已连接":L"离线",RectF(ui.width()-104,1,48,32),11.5f,sub);
-    hover(g,Settings);
-    state=g.Save();g.TranslateTransform(ui.width()-40,17);g.RotateTransform(ui.warmth[Settings]*26.f);
-    glyph(g,L"\xE713",RectF(-15,-15,30,30),15,ui.hot==Settings?highlight:sub);
-    g.Restore(state);
+    const auto button=ui.rect(Settings);
+    const float cx=gutter*.5f;
+    Pen divider(rgb(0xffffff,37),1.f);
+    g.DrawLine(&divider,gutter-.5f,center-17,gutter-.5f,center+17);
+    if(ui.focus==Settings) {
+        auto frame=button;
+        frame.Inflate(-2,-2);
+        GraphicsPath focus;outline(focus,frame,10);
+        Pen ring(highlight,1.f);g.DrawPath(&ring,&focus);
+    }
+    const float size=float(MI_HUB_MARK_SIZE)+(ui.animated?1.15f*ui.heat(Settings)-2.f*ui.depth(Settings):0.f);
+    OrbitMark::draw(g,cx,center,size,HubArt::mix(rgb(0xe8eff7),rgb(0xffffff),ui.heat(Settings)));
+    if(!ui.model.online || ui.hot==Settings) {
+        SolidBrush dot(ui.model.online?mint:rgb(0xa7afbc));
+        g.FillEllipse(&dot,cx-2.f,center+17.f,4.f,4.f);
+    }
+}
+
+// Context only takes space when needed, outside the fixed-height control bar.
+// Never let the hint steal a click, a drop target or the focus.
+void drawHint(Graphics &g) {
+    if(ui.busy || ui.inviteUntil || ui.progress<interactiveAt || ui.dragging || ui.dropping)return;
+    auto text=headerHint();
+    if(text.empty())return;
+    Font face(L"Microsoft YaHei UI",12,FontStyleRegular,UnitPixel);
+    RectF bounds;
+    g.MeasureString(text.c_str(),-1,&face,PointF(0,0),&bounds);
+    float w=std::clamp(ceilf(bounds.Width)+26.f,64.f,ui.width()-32.f);
+    RectF box((ui.width()-w)/2,ui.pos.anchor==Bottom?-hintSpace:height+6,w,28);
+    flat(g,box,14,rgb(0x1d2733,246),rgb(0xdbeeff,60));
+    box.Inflate(-9,0);
+    label(g,text.c_str(),box,12,ui.toast.empty()?ink:highlight,false,StringAlignmentCenter);
 }
 void drawInvite(Graphics &g) {
     label(g,L"邀请其他设备加入暂存区",RectF(20,12,ui.width()-40,36),16,ink,true,StringAlignmentCenter);
@@ -739,109 +902,108 @@ void drawInvite(Graphics &g) {
     label(g,L"隐藏密钥",ui.rect(DismissInvite),13,highlight,true,StringAlignmentCenter);
 }
 
-// A single mask for all modules grows out from the chosen screen edge.
-// The body paint stays full resolution throughout; only the mask moves.
+// Keep the entire strip on one surface. A bottom reveal rises, a top
+// reveal descends and each side glides in from its own edge. The controls
+// arrive with the housing rather than popping in after a blank opening.
 RectF silhouette(float p,const Placement &pos,float fullHeight) {
-    float width=pos.width();
-    float side=pos.anchor==Left||pos.anchor==Right;
-    float w=(side?12:145)*(1-p)+width*p;
-    float h=(side?76:12)*(1-p)+fullHeight*p;
-    float x=side?(pos.anchor==Left?0:width-w):(pos.originX-72.5f)*(1-p);
-    float y=side?(fullHeight-h)/2:pos.anchor==Bottom?fullHeight-h:0;
-    return RectF(x,y,w,h);
+    const float width=pos.width(),scale=1-.08f*(1-p);
+    const bool side=pos.anchor==Left || pos.anchor==Right;
+    const float x=side?(pos.anchor==Left?0:width):pos.originX;
+    const float y=side?fullHeight*.5f:pos.anchor==Bottom?fullHeight:0;
+    return RectF(x*(1-scale),y*(1-scale),width*scale,fullHeight*scale);
 }
-void contour(GraphicsPath &path,RectF r,bool top) {
-    float rr=std::min({26.f,r.Height*.45f,r.Width*.4f});
-    if(!top) {outline(path,r,rr);return;}
-    float x=r.X,y=r.Y,b=r.GetBottom(),end=r.GetRight();
-    float shoulder=std::min(11.f,r.Height*.38f);
-    path.AddBezier(x,y,x+shoulder*.62f,y,x+shoulder,y+shoulder*.38f,x+shoulder,y+shoulder);
-    path.AddArc(x+shoulder,b-rr*2,rr*2,rr*2,180,-90);
-    path.AddArc(end-shoulder-2*rr,b-2*rr,rr*2,rr*2,90,-90);
-    path.AddBezier(end-shoulder,y+shoulder,end-shoulder,y+shoulder*.38f,end-shoulder*.62f,y,end,y);
-    path.CloseFigure();
+RectF movingBody(float p,const Placement &pos,float fullHeight) {
+    auto b=silhouette(p,pos,fullHeight);
+    const float travel=11.f*(1-p);
+    if(pos.anchor==Bottom)b.Y+=travel;
+    else if(pos.anchor==Left)b.X-=travel;
+    else if(pos.anchor==Right)b.X+=travel;
+    else b.Y-=travel;
+    return b;
+}
+float opacityAt(float progress) {
+    const float t=1-progress;
+    return 1-t*t;
+}
+void contour(GraphicsPath &path,RectF r) {
+    outline(path,r,std::min({panelRadius,r.Height*.5f,r.Width*.5f}));
 }
 void textMode(Graphics &g) {
     g.SetSmoothingMode(SmoothingModeAntiAlias);
     g.SetPixelOffsetMode(PixelOffsetModeDefault);
     g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
 }
-// Composite the partial entrance once per section. At rest we draw directly.
-void phase(Graphics &g,void (*draw)(Graphics &),float t,float distance) {
-    if(t<=0)return;
-    if(t>=1) {draw(g);return;}
-    float scale=ui.pos.scale,width=ui.width();
-    float frameHeight=draw==drawHeader?34.f:draw==drawOverview?height:expandedHeight;
-    int w=int(ceil(width*scale)),h=int(ceil(frameHeight*scale));
-    Bitmap layer(w,h,PixelFormat32bppPARGB);
-    {
-        Graphics fg(&layer);fg.Clear(Color(0,0,0,0));textMode(fg);
-        fg.ScaleTransform(scale,scale);draw(fg);
-    }
-    ColorMatrix alpha={};
-    for(int i=0;i<5;i++)alpha.m[i][i]=(i==3?t:1.f);
-    ImageAttributes attributes;attributes.SetColorMatrix(&alpha);
-    RectF body=silhouette(ui.progress,ui.pos,ui.bodyHeight());
-    float ratio=std::min(body.Width/width,body.Height/ui.bodyHeight());
-    float x=body.X+(body.Width-width*ratio)/2;
-    float y=body.Y+(body.Height-ui.bodyHeight()*ratio)/2+distance*(1-t)*ratio;
-    g.DrawImage(&layer,RectF(x,y,w/scale*ratio,h/scale*ratio),0.f,0.f,float(w),float(h),UnitPixel,&attributes);
-}
 void paint(Graphics &g) {
     textMode(g);
-    const auto b=silhouette(ui.progress,ui.pos,ui.bodyHeight());
-    GraphicsPath body;contour(body,b,ui.pos.attached());
-    for(int j=10;j>0;j--) {
-        RectF shadow=b;shadow.Inflate(j*.84f,j*.68f);shadow.Y+=4;
-        GraphicsPath line;contour(line,shadow,ui.pos.attached());
-        SolidBrush fill(rgb(0x070812,(BYTE)(12-j*.96f)));g.FillPath(&fill,&line);
+    const auto b=movingBody(ui.progress,ui.pos,ui.bodyHeight());
+    GraphicsPath body;contour(body,b);
+    // A quiet matte surface with a short, soft shadow. No pointer-dependent
+    // lighting or refractive rim. Respect the system transparency preference.
+    for(int j=7;j>0;j--) {
+        RectF shadow=b;shadow.Inflate(j*.85f,j*.7f);shadow.Y+=2.5f;
+        GraphicsPath line;outline(line,shadow,panelRadius+j*.7f);
+        SolidBrush fill(rgb(0x090f19,BYTE(9-j)));g.FillPath(&fill,&line);
     }
-    LinearGradientBrush base(PointF(0,-1),PointF(0,155),rgb(0x090a0b),rgb(0x191a1e));
-    base.SetWrapMode(WrapModeTileFlipXY);
+    SolidBrush base(rgb(0x202228,ui.translucent && !ui.inviteUntil?244:255));
     g.FillPath(&base,&body);
-    auto state=g.Save();g.SetClip(&body,CombineModeIntersect);
-    if(ui.inviteUntil)phase(g,drawInvite,ease((ui.progress-.51f)/.49f),-14);
-    else {
-        phase(g,drawHeader,ease((ui.progress-.57f)/.43f),-8);
-        phase(g,drawOverview,ease((ui.progress-.64f)/.36f),-14);
-        if(ui.detail>0)phase(g,drawDetails,ease((ui.detail-.35f)/.65f),-18);
-        if(!ui.toast.empty()) {
-            flat(g,RectF(ui.width()/2-242,57,484,56),12,rgb(0x1a2838),rgb(0x3b536b));
-            label(g,ui.toast.c_str(),RectF(ui.width()/2-230,57,460,56),13,ink,false,StringAlignmentCenter);
-        }
+    auto state=g.Save();
+    if(ui.progress<1) {
+        g.TranslateTransform(b.X,b.Y);
+        g.ScaleTransform(b.Width/ui.width(),b.Height/ui.bodyHeight());
     }
+    if(ui.inviteUntil)drawInvite(g);
+    else {drawHeader(g);drawOverview(g);}
     g.Restore(state);
-}
-void render() {
-    if(!ui.visible)return;
-    RECT r=ui.pos.bounds(ui.bodyHeight());
-    int w=r.right-r.left,h=r.bottom-r.top;
-    if(w<1||h<1)return;
-    HDC screen=GetDC(NULL);
-    BITMAPINFO info={};info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
-    info.bmiHeader.biWidth=w;info.bmiHeader.biHeight=-h;
-    info.bmiHeader.biPlanes=1;info.bmiHeader.biBitCount=32;
-    void *bits=nullptr;
-    HBITMAP bitmap=CreateDIBSection(screen,&info,DIB_RGB_COLORS,&bits,NULL,0);
-    if(bitmap) {
-        {
-            Bitmap canvas(w,h,w*4,PixelFormat32bppPARGB,static_cast<BYTE *>(bits));
-            Graphics g(&canvas);g.Clear(Color(0,0,0,0));
-            g.ScaleTransform(ui.pos.scale,ui.pos.scale);g.TranslateTransform(pad,ui.pos.insetY());
-            paint(g);
-        }
-        HDC memory=CreateCompatibleDC(screen);
-        HGDIOBJ old=SelectObject(memory,bitmap);
-        SIZE size={w,h};POINT src={};
-        POINT dest={r.left,r.top};
-        BLENDFUNCTION alpha={AC_SRC_OVER,0,BYTE(255*ease(ui.progress*6)),AC_SRC_ALPHA};
-        if(size.cx>0 && size.cy>0)
-            UpdateLayeredWindow(ui.hwnd,screen,&dest,&size,memory,&src,0,&alpha,ULW_ALPHA);
-        SelectObject(memory,old);DeleteDC(memory);DeleteObject(bitmap);
-    }
-    ReleaseDC(NULL,screen);
+    drawHint(g);
 }
 
+// Reuse the selected 32-bit DIB until the physical window size changes.
+// Contents are always cleared and repainted, including when the model changes.
+struct PanelBuffer {
+    HDC dc=nullptr;
+    HBITMAP bitmap=nullptr;
+    HGDIOBJ previous=nullptr;
+    void *bits=nullptr;
+    int width=0,height=0;
+    void clear() {
+        if(previous)SelectObject(dc,previous);
+        if(bitmap)DeleteObject(bitmap);
+        if(dc)DeleteDC(dc);
+        *this={};
+    }
+    bool prepare(int w,int h) {
+        if(w<=0 || h<=0)return false;
+        if(dc && width==w && height==h)return true;
+        clear();
+        BITMAPINFO info={};
+        info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
+        info.bmiHeader.biWidth=w;info.bmiHeader.biHeight=-h;
+        info.bmiHeader.biPlanes=1;info.bmiHeader.biBitCount=32;
+        dc=CreateCompatibleDC(nullptr);
+        if(dc)bitmap=CreateDIBSection(dc,&info,DIB_RGB_COLORS,&bits,nullptr,0);
+        if(bitmap)previous=SelectObject(dc,bitmap);
+        if(!previous){clear();return false;}
+        width=w;height=h;return true;
+    }
+} panelBuffer;
+void render() {
+    if(!ui.visible)return;
+    const RECT r=ui.pos.bounds(ui.bodyHeight());
+    const int w=r.right-r.left,h=r.bottom-r.top;
+    // During an animated resize reuse a buffer wide enough for either end.
+    const int bufferWidth=ui.dockProgress<1?
+        int(ceil((ui.width()+2*pad+std::max(0.0,std::max(double(ui.fromWidth),mi_hub_display_width(ui.model.count))-ui.pos.layout.displayWidth))*ui.pos.scale)):w;
+    if(!panelBuffer.prepare(bufferWidth,h))return;
+    {
+        Bitmap canvas(w,h,panelBuffer.width*4,PixelFormat32bppPARGB,static_cast<BYTE *>(panelBuffer.bits));
+        Graphics g(&canvas);g.Clear(Color(0,0,0,0));
+        g.ScaleTransform(ui.pos.scale,ui.pos.scale);g.TranslateTransform(pad,ui.pos.insetY(ui.bodyHeight()));
+        paint(g);
+    }
+    SIZE size={w,h};POINT src={},dest={r.left,r.top};
+    BLENDFUNCTION alpha={AC_SRC_OVER,0,BYTE(255*opacityAt(ui.progress)+.5f),AC_SRC_ALPHA};
+    UpdateLayeredWindow(ui.hwnd,nullptr,&dest,&size,panelBuffer.dc,&src,0,&alpha,ULW_ALPHA);
+}
 
 // OLE copy-only transfer. Incoming paths and native file picker selections
 // both go through the shelf store's path, file type and quota checks.
@@ -858,13 +1020,12 @@ bool stage(const vector<wstring> &paths) {
         auto raw=clipitems::utf8(path);
         if(!raw.empty() && mi_shelf_add(raw.c_str()))++count;
     }
-    ui.page=0;ui.selected.clear();
+    ui.first=0;ui.manualPage=false;ui.selected.clear();
     if(count!=paths.size())notify(count?L"部分文件未能添加，请检查文件类型和剩余空间":L"暂时无法添加，请选择已下载的本地普通文件");
     else ui.toast.clear();
     refresh();
     return count!=0;
 }
-void kick();
 void scrollTo(float target) {
     ui.scrollTarget=float(mi_hub_clamp(ui.pos.layout,target));
     ui.hot=Nothing;
@@ -876,16 +1037,14 @@ void revealModule(int kind) {
     int index=mi_hub_index(layout.order,kind);
     if(index<0)return;
     ui.snapAfter=0;
-    float target=float(mi_hub_reveal(layout,index,roundf(ui.scrollTarget/unit)*unit));
+    float target=float(mi_hub_reveal(layout,index,mi_hub_snap(layout,ui.scrollTarget)));
     if(target!=ui.scrollTarget)scrollTo(target);
 }
-void showDetails(Tab next,bool open,bool remember=true,int source=0);
 void drawDrop(bool active) {
     ui.dropping=active;
     if(active) {
-        ui.toast.clear();ui.focus=-1;
-        revealModule(ShelfModule);
-        if(ui.expanded) {showDetails(Shelf,true,false);return;}
+        ui.toast.clear();ui.focus=Nothing;
+        revealModule(ui.shelfKind());
     }
     render();
 }
@@ -1193,181 +1352,378 @@ void runModal(void (*fn)()) {
         refresh();
     }
 }
-void kick() {
-    ui.lastFrame=GetTickCount64();
-    if(ui.animated)SetTimer(ui.hwnd,animationTimer,15,NULL);
+void stopFrames() {
+    frames.stop();
+    KillTimer(ui.hwnd,animationTimer);
+    ui.framePending=false;
 }
-void showDetails(Tab next,bool open,bool remember,int source) {
-    if(open) {
-        if(!source)source=next==Shelf && mi_hub_index(ui.pos.layout.order,ShelfModule)<0?StorageModule:int(next)+1;
-        revealModule(source);
+void requestFrame() {
+    if(ui.framePending)return;
+    ui.framePending=frames.request(ui.hwnd,frameMessage) || SetTimer(ui.hwnd,animationTimer,15,nullptr)!=0;
+    if(!ui.framePending)ui.animated=false;
+}
+void kick() {
+    if(!ui.animated || ui.framePending)return;
+    ui.lastFrame=OrbitMotion::nowMs();
+    requestFrame();
+}
+void changeFiles(int direction) {
+    int step=ui.slots();
+    int start=ui.fileStart(),next=std::max(0,start+direction*step);
+    if(next==start || next>=int(ui.files.size()))return;
+    ui.first=next;ui.manualPage=true;
+    if(ui.animated) {ui.fileChange=0;ui.fileDirection=direction;kick();}
+    ui.hot=Nothing;
+    if(ui.focus)ui.focus=PreviewBase;
+    render();
+}
+// A selected row changes the controlled display only. The input action is
+// exclusive to a direct click on a socket. Never infer it from an ordinal.
+constexpr int selectScreenBase=End+1,displaySettingsCommand=selectScreenBase+HUB_MAX_MONITORS;
+HubMenu::Menu actionsFor(int id,const HubSnapshot &model) {
+    using HubMenu::Icon;
+    HubMenu::Menu menu;
+    if(displayTarget(id)) {
+        menu.title=L"控制显示器";
+        int count=std::clamp(model.displayCount,0,int(HUB_MAX_MONITORS));
+        for(int i=0;i<count;i++) {
+            wstring title=model.monitorNames[i];
+            if(title.empty())title=i==model.selected && *model.name?model.name:L"显示器 "+std::to_wstring(i+1);
+            for(int j=0;j<count;j++)if(j!=i && title==model.monitorNames[j]){
+                title=std::to_wstring(i+1)+L"  ·  "+title;break;
+            }
+            wstring connection;
+            if(model.online && model.monitorShared[i]) {
+                connection=L"对端";
+                if(*model.monitorPeerLabel[i])connection+=wstring(L" · ")+model.monitorPeerLabel[i];
+            }
+            menu.add(selectScreenBase+i,Icon::Screen,title,connection,i==model.selected);
+        }
+        if(model.restore)menu.add(Restore,Icon::Desktop,L"恢复本机桌面",{},false,true);
+        menu.add(displaySettingsCommand,Icon::Gear,L"显示器设置",{},false,!model.restore);
+    } else if(id==ClipHint || (id>=ClipBase && id<PreviewBase) || id==Devices) {
+        menu.title=id==Devices?L"设备":L"剪贴板";
+        menu.add(ClipLink,Icon::Link,L"互联与同步");
+        menu.add(Layout,Icon::Layout,L"编辑模块布局");
+    } else if(ui.tile(id) || id==ShelfHint || id==Empty || id==Browse || id==Back || id==Next || id==Remove) {
+        menu.title=L"暂存区";
+        menu.add(Browse,Icon::Add,L"添加文件");
+        if(!ui.selected.empty())menu.add(Remove,Icon::Remove,L"移除 "+std::to_wstring(ui.selected.size())+L" 个暂存副本");
+        menu.add(Layout,Icon::Layout,L"编辑模块布局",{},false,true);
+    } else {
+        menu.title=L"Orbit Hub";
+        menu.add(Settings,Icon::Gear,L"设置");
+        menu.add(Layout,Icon::Layout,L"编辑模块布局");
     }
-    if(!open)ui.focus=-1;
-    if(open && remember)save(L"HubTab",next);
-    ui.tab=next;ui.hot=Nothing;ui.toast.clear();
-    ui.expanded=open;
-    ui.detailOrigin=ui.detail;
-    ui.changed=GetTickCount64();
-    if(!ui.animated)ui.detail=float(open);
-    kick();refresh();
+    return menu;
+}
+void menuCommand(int command,const HubSnapshot &model) {
+    if(!ui.action || !command)return;
+    if(command>=selectScreenBase && command<selectScreenBase+HUB_MAX_MONITORS) {
+        const int index=command-selectScreenBase;
+        if(index==model.selected || index>=model.displayCount)return;
+        ui.action(HUB_SELECT_MONITOR,index,&model);
+        ui.updated=0;ui.focus=Nothing;refresh();
+        if(ui.model.selected==index && index<ui.model.displayCount && *ui.model.name &&
+           ui.model.monitorHandles[index]==model.monitorHandles[index] &&
+           !_wcsicmp(ui.model.monitorKeys[index],model.monitorKeys[index]) &&
+           !_wcsicmp(ui.model.monitorDevices[index],model.monitorDevices[index]))
+            notify((wstring(L"正在控制  ·  ")+ui.model.name).c_str());
+        return;
+    }
+    if(command==Browse) {runModal(pickFiles);return;}
+    if(command==Remove) {runModal(removeSelection);return;}
+    if(command==Layout) {Hub_EditLayout(ui.hwnd);return;}
+    int action=0;
+    switch(command) {
+        case Restore:action=HUB_RESTORE;break;
+        case Settings:action=HUB_SETTINGS;break;
+        case displaySettingsCommand:action=HUB_DISPLAY_SETTINGS;break;
+        case ClipLink:action=HUB_LINK;break;
+        default:return;
+    }
+    dismiss(true);ui.action(action,0,&model);
+}
+void secondary(int id,bool keyboard) {
+    if(!ui.action || ui.busy || !ui.opening || ui.inviteUntil)return;
+    if(ui.tile(id)) {
+        const auto &key=ui.file(id).id;
+        if(!ui.selected.count(key))ui.selected={key};
+    }
+    const auto model=ui.model;
+    auto menu=actionsFor(id,model);
+    // Anchor on the selected module, above the panel on bottom-edge setups.
+    RECT owner={};GetWindowRect(ui.hwnd,&owner);
+    auto r=ui.rect(id);
+    if(displayTarget(id))
+        r=ui.module(DisplayModule);
+    POINT pt={};GetCursorPos(&pt);
+    const LONG x=r.IsEmptyArea()?pt.x:owner.left+LONG((pad+r.X+r.Width/2)*ui.pos.scale);
+    const LONG top=owner.top+LONG(ui.pos.insetY()*ui.pos.scale);
+    RECT anchor={x,top,x+1,top+LONG(height*ui.pos.scale)};
+    ui.busy=true;ui.hot=Nothing;ui.toast.clear();render();
+    const int command=HubMenu::track(ui.hwnd,std::move(menu),anchor,ui.pos.scale,keyboard);
+    ui.busy=false;ui.exited=0;ui.hot=Nothing;
+    if(!ui.visible || !ui.opening)return;
+    if(GetForegroundWindow()!=ui.hwnd){dismiss();return;}
+    menuCommand(command,model);
+    kick();render();
 }
 void choose(int id) {
+    if(!ui.available(id))return;
     if(id>=Layout && id<=Layout3) {Hub_EditLayout(ui.hwnd);return;}
-    if(id==Storage) {showDetails(Shelf,ui.tab!=Shelf || !ui.expanded,true,StorageModule);return;}
-    if(id>=TabBase && id<TabBase+TabCount) {
-        auto next=Tab(id-TabBase);
-        showDetails(next,ui.tab!=next || !ui.expanded);return;
+    if(id==Storage || id==ShelfReturn) {
+        if(mi_hub_index(ui.pos.layout.order,ShelfModule)<0) {
+            ui.quickShelf=id==Storage;
+            ui.selected.clear();ui.first=0;ui.manualPage=false;
+        }
+        revealModule(ui.shelfKind());
+        ui.hot=Nothing;
+        ui.focus=ui.hasShelf()?Browse:Storage;
+        render();return;
     }
-    if(id==Add || id==Empty || id==Browse) {runModal(pickFiles);return;}
-    if(id==Collapse) {showDetails(ui.tab,false);return;}
+    if(id==Empty || id==Browse) {runModal(pickFiles);return;}
     if(id==Remove) {runModal(removeSelection);return;}
     if(id==DismissInvite) {dismiss(true);return;}
-    if(id==Back || id==Next) {
-        ui.page+=id==Back?-1:1;ui.hot=Nothing;render();return;
+    if(id==Back || id==Next) {changeFiles(id==Back?-1:1);return;}
+    if(id==MoreInputs) {
+        ui.inputStart+=pageSize(ui.model.count);
+        if(ui.inputStart>=ui.model.count)ui.inputStart=0;
+        ui.hot=Nothing;
+        render();return;
+    }
+    if(ui.tile(id)) {
+        auto key=ui.file(id).id;
+        if(!ui.selected.erase(key))ui.selected.insert(key);
+        render();return;
     }
     if(!ui.action)return;
     if(id>=ClipBase && id<ClipBase+3) {
         DWORD mask=1u<<(id-ClipBase);
-        if(!(mask&ui.pressedModel.enabled) && !ui.pressedModel.ready)
-            notify(L"请先在局域网联动中连接另一台电脑");
-        else ui.action(HUB_CLIP,mask,&ui.pressedModel);
+        if(!(mask&ui.pressedModel.enabled) && !ui.pressedModel.ready) {
+            dismiss(true);ui.action(HUB_LINK,0,&ui.pressedModel);return;
+        }
+        ui.action(HUB_CLIP,mask,&ui.pressedModel);
+        // If a DDC scan owns the snapshot lock, retry on the next short
+        // poll rather than leaving the previous lamp on for another 450ms.
+        ui.updated=0;
         refresh();return;
     }
-    if(id==Cycle) {ui.action(HUB_CYCLE,0,&ui.pressedModel);refresh();return;}
+    if(id==DisplayHint) {secondary(id,ui.focus!=Nothing);return;}
     if(id>=PortBase && id<PortBase+ui.pressedModel.count) {
-        dismiss();ui.action(HUB_INPUT,ui.pressedModel.ports[id-PortBase].code,&ui.pressedModel);return;
+        DWORD code=ui.pressedModel.ports[id-PortBase].code;
+        if(ui.model.ports[id-PortBase].code!=code || ui.model.selected!=ui.pressedModel.selected ||
+           wcscmp(ui.model.key,ui.pressedModel.key))return;
+        dismiss();ui.action(HUB_INPUT,code,&ui.pressedModel);return;
     }
-    int action=id==Restore?HUB_RESTORE:id==Settings?HUB_SETTINGS:id==Devices?HUB_LINK:0;
+    int action=id==Settings?HUB_SETTINGS:id==Devices?HUB_LINK:0;
     if(action) {dismiss(true);ui.action(action,0,&ui.pressedModel);}
 }
-// Cycle through the actual visual order, including settings links and empty
-// cells. Moving focus never launches a modal editor or changes a setting.
+// Navigate the same controls that are drawn, in the saved module order.
+// Moving the focus must never change a port or enable sharing.
 void navigate(WPARAM key,bool reverse=false) {
-    auto &layout=ui.pos.layout;
-    bool activate=key==VK_DOWN || key==VK_SPACE || key==VK_RETURN;
-    if(activate) {
-        if(ui.focus<0) {
-            int kind=int(pref(L"HubTab",TabCount-1))+1;
-            ui.focus=mi_hub_index(layout.order,kind);
-            if(ui.focus<0 && kind==ShelfModule)ui.focus=mi_hub_index(layout.order,StorageModule);
-            if(ui.focus<0)ui.focus=0;
+    if((key==VK_RETURN || key==VK_SPACE) && ui.focus) {
+        if(ui.available(ui.focus) && ui.scroll==ui.scrollTarget && !ui.snapAfter &&
+           (ui.focus==Settings || ui.viewport().Contains(ui.rect(ui.focus)))) {
+            ui.pressedModel=ui.model;
+            if(ui.animated && ui.focus>=PortBase) {
+                ui.keyDepth[ui.focus]=1.f;
+                kick();
+            }
+            choose(ui.focus);
         }
-    } else {
-        int active=ui.focus;
-        if(active<0 && ui.expanded)active=mi_hub_index(layout.order,int(ui.tab)+1);
-        int count=ui.slots();
-        ui.focus=active<0 ? (reverse?count-1:0) : (active+count+(reverse?-1:1))%count;
+        return;
     }
-    int kind=mi_hub_id(layout.order,ui.focus);
-    if(kind)revealModule(kind);
-    bool detail=kind==StorageModule || (kind>=ShelfModule && kind<=ClipboardModule);
-    if(detail && (activate || ui.expanded)) {
-        Tab next=kind==StorageModule?Shelf:Tab(kind-1);
-        if(!ui.expanded || ui.tab!=next)showDetails(next,true,true,kind);
-    } else if(activate && !detail && key!=VK_DOWN) {
-        ui.pressedModel=ui.model;
-        choose(ui.target(ui.focus));
+    vector<std::pair<int,int>> stops;
+    auto add=[&](int id,int kind) {
+        if(ui.available(id))stops.emplace_back(id,kind);
+    };
+    add(Settings,0);
+    for(int i=0;i<ui.pos.layout.count;i++) {
+        int kind=mi_hub_id(ui.pos.layout.order,i);
+        if(kind==ui.shelfKind()) {
+            // An offscreen shelf is clipped to zero width until revealed.
+            if(ui.module(kind).IsEmptyArea())stops.emplace_back(Browse,kind);
+            else {
+                for(int id=PreviewBase;id<End;id++)add(id,kind);
+                for(int id:{Back,Next,Browse,Remove,ShelfReturn})add(id,kind);
+            }
+        } else if(kind==DisplayModule) {
+            add(DisplayHint,kind);
+            for(int id=PortBase;id<ClipBase;id++)add(id,kind);
+            add(MoreInputs,kind);
+        } else if(kind==ClipboardModule) {
+            for(int id=ClipBase;id<PreviewBase;id++)add(id,kind);
+        } else add(kind==DevicesModule?Devices:Storage,kind);
     }
+    for(int i=0;i<ui.placeholders();i++)add(Layout+i,0);
+    if(stops.empty())return;
+    int count=int(stops.size());
+    int next=reverse?count-1:0;
+    for(int i=0;i<count;i++)if(stops[i].first==ui.focus) {
+        next=(i+count+(reverse?-1:1))%count;
+        // All visible keys are on the same baseline.
+        break;
+    }
+    ui.hot=Nothing;
+    ui.focus=stops[next].first;
+    if(stops[next].second)revealModule(stops[next].second);
     render();
 }
 void scrollWheel(int delta,bool horizontal,POINT client) {
     if(!ui.opening || ui.busy || ui.inviteUntil || ui.dragging || ui.dropping || ui.down || !delta)return;
     if(!bodyContains(client))return;
-    ui.focus=-1;
-    float y=client.y/ui.pos.scale-ui.pos.insetY();
-    if(ui.pos.layout.maxScroll>0 && (horizontal || y<height)) {
-        // Precision wheels provide fractions of a detent. Accumulate them
-        // during the gesture, then settle on a unit after the user pauses.
-        float step=(horizontal?delta:-delta)*unit/WHEEL_DELTA;
-        scrollTo(ui.scrollTarget+step);
-        ui.snapAfter=GetTickCount64()+155;
-    } else if(ui.detailed() && ui.tab==Shelf && y>=height) {
-        int id=(horizontal?delta<0:delta>0)?Back:Next;
-        if(!ui.rect(id).IsEmptyArea())choose(id);
+    ui.focus=Nothing;
+    if(!ui.pos.layout.maxScroll && ui.hasShelf() && ui.paged()) {
+        // Windows reports positive horizontal deltas for movement to the right.
+        if(horizontal)delta=-delta;
+        if((delta<0)!=(ui.wheel<0))ui.wheel=0;
+        ui.wheel+=delta;
+        while(abs(ui.wheel)>=WHEEL_DELTA) {
+            int step=ui.wheel<0?1:-1;
+            changeFiles(step);
+            ui.wheel+=step*WHEEL_DELTA;
+        }
+    } else if(ui.pos.layout.maxScroll>0) {
+        // In an overflowing strip both wheel axes navigate the modules.
+        const int wheel=horizontal?delta:-delta;
+        float offset=ui.scrollTarget;
+        const auto &l=ui.pos.layout;
+        if(wheel%WHEEL_DELTA==0) {
+            // Each detent reaches the next real boundary, including a
+            // one-port display or the shorter final section.
+            for(int n=0;n<abs(wheel/WHEEL_DELTA);n++) {
+                double closest=wheel>0?l.maxScroll:0;
+                for(int i=0;i<=l.units;i++) {
+                    double at=mi_hub_clamp(l,mi_hub_prefix(l,i));
+                    if(wheel>0 && at>offset && at<closest)closest=at;
+                    if(wheel<0 && at<offset && at>closest)closest=at;
+                }
+                offset=float(closest);
+            }
+            ui.snapAfter=0;
+        } else {
+            offset+=wheel*unit/WHEEL_DELTA;
+            ui.snapAfter=GetTickCount64()+105;
+        }
+        scrollTo(offset);
     }
 }
 void snapScroll(Clock now) {
     if(ui.snapAfter && now>=ui.snapAfter) {
         ui.snapAfter=0;
-        float target=roundf(ui.scrollTarget/unit)*unit;
+        float target=float(mi_hub_snap(ui.pos.layout,ui.scrollTarget));
         if(target!=ui.scrollTarget)scrollTo(target);
+        else if(ui.scroll==target)render();
     }
 }
+// Critically damped feel with an exact endpoint. Keep position continuous
+// across reversals and shorten the journey when already near the target.
 float settle(float t) {
-    if(t>=1)return 1;
-    t*=7.6f;
-    return 1-(1+t)*expf(-t);
+    t=std::clamp(t,0.f,1.f);
+    const float u=1-t;
+    return 1-u*u*u*u*(1+3*t);
+}
+float transition(float origin,bool opening,float t) {
+    return origin+(float(opening)-origin)*(opening?settle(t):ease(t));
 }
 void nextFrame() {
-    Clock now=GetTickCount64();
-    float t=ui.animated?std::min(1.f,(now-ui.began)/(ui.opening?360.f:210.f)):1.f;
-    float eased=ui.opening?settle(t):ease(t);
-    ui.progress=ui.origin+(float(ui.opening)-ui.origin)*eased;
-    float blend=ui.animated?std::min(1.f,(now-ui.changed)/(ui.expanded?330.f:200.f)):1.f;
-    ui.detail=ui.detailOrigin+(float(ui.expanded)-ui.detailOrigin)*(ui.expanded?settle(blend):ease(blend));
-    float dt=std::min<float>(64,now-ui.lastFrame);ui.lastFrame=now;
-    bool more=t<1 || blend<1;
+    const double now=OrbitMotion::nowMs();
+    const float t=ui.animated?std::clamp(float((now-ui.began)/ui.duration),0.f,1.f):1.f;
+    ui.progress=transition(ui.origin,ui.opening,t);
+    const float dt=std::clamp(float(now-ui.lastFrame),0.f,64.f);ui.lastFrame=now;
+    bool more=t<1;
+    if(ui.dockProgress<1) {
+        ui.dockProgress=ui.animated?std::min(1.f,ui.dockProgress+dt/dockMs):1.f;
+        layoutInputs(ui.dockProgress);
+        if(ui.dockProgress<1)more=true;
+    }
     ui.scroll+=(ui.scrollTarget-ui.scroll)*(ui.animated?1-expf(-dt/44.f):1);
     if(fabsf(ui.scrollTarget-ui.scroll)<.2f)ui.scroll=ui.scrollTarget;
     else more=true;
+    for(auto value:{&ui.portChange,&ui.fileChange}) {
+        if(*value<1.f)*value=ui.animated?std::min(1.f,*value+dt/150.f):1.f;
+        if(*value<1.f)more=true;
+    }
     for(int i=0;i<3;i++) {
         float target=float((ui.model.enabled>>i)&1);
-        ui.switches[i]+=(target-ui.switches[i])*(ui.animated?1-expf(-dt/50.f):1);
-        if(fabsf(ui.switches[i]-target)<.008f)ui.switches[i]=target;
+        ui.keyLight[i]+=(target-ui.keyLight[i])*(ui.animated?1-expf(-dt/39.f):1);
+        if(fabsf(ui.keyLight[i]-target)<.008f)ui.keyLight[i]=target;
         else more=true;
     }
+    const float hoverStep=ui.animated?1-expf(-dt/32.f):1;
+    const float pressStep=ui.animated?1-expf(-dt/26.f):1;
+    const float releaseStep=ui.animated?1-expf(-dt/35.f):1;
     for(int i=1;i<End;i++) {
-        float target=ui.down==i?1.5f:ui.hot==i?1.f:0.f;
+        const float pressed=ui.down==i?1.f:0.f;
+        auto &depth=ui.keyDepth[i];
+        depth+=(pressed-depth)*(pressed?pressStep:releaseStep);
+        if(fabsf(depth-pressed)<.012f)depth=pressed;
+        else more=true;
+        const float target=ui.hot==i?1.f:0.f;
         auto &warmth=ui.warmth[i];
-        warmth+=(target-warmth)*(ui.animated?1-expf(-dt/45.f):1);
+        warmth+=(target-warmth)*hoverStep;
         if(fabsf(warmth-target)<.012f)warmth=target;
         else more=true;
     }
     if(!more || (t==1 && !ui.opening)) {
-        KillTimer(ui.hwnd,animationTimer);
+        stopFrames();
         if(!ui.opening) {
             ui.visible=false;ui.progress=0;
             ShowWindow(ui.hwnd,SW_HIDE);return;
         }
-    }
+    } else requestFrame();
     render();
 }
 void animate(bool show) {
-    ui.opening=show;ui.began=GetTickCount64();ui.origin=ui.progress;
+    ui.opening=show;ui.origin=ui.progress;
+    const float distance=fabsf(float(show)-ui.progress);
+    ui.duration=(show?openMs:closeMs)*std::max(.28f,sqrtf(distance));
+    ui.began=OrbitMotion::nowMs();
+    // Begin with a visible frame instead of presenting a blank window.
+    if(show && ui.progress==0)ui.began-=std::min(9.0,frames.periodMs()*.75);
+    if(!distance)ui.began-=ui.duration;
     kick();nextFrame();
 }
 void dismiss(bool immediate) {
     if(!ui.visible)return;
     bool revealing=ui.inviteUntil!=0;
-    ui.inviteUntil=0;ui.lockout=true;ui.entered=0;
+    ui.inviteUntil=0;ui.lockout=true;ui.entered=0;ui.autoHide=false;
     ui.dropping=false;ui.hot=ui.down=Nothing;ui.selected.clear();
     if(GetCapture()==ui.hwnd)ReleaseCapture();
     if(immediate || revealing) {
         ui.opening=false;ui.visible=false;ui.progress=0;
-        KillTimer(ui.hwnd,animationTimer);
+        stopFrames();
         ShowWindow(ui.hwnd,SW_HIDE);
+        if(revealing)panelBuffer.clear();
     } else if(ui.opening)animate(false);
 }
 void present(HMONITOR monitor,bool hoverMode) {
     if(!ui.hwnd || ui.busy || ui.dragging)return;
     MONITORINFO m={};m.cbSize=sizeof m;
     if(!GetMonitorInfoW(monitor,&m))return;
-    ui.pos=place(m,ui.edge,monitorDpi(monitor),ui.prefs.order,ui.prefs.shelfUnits);
+    ui.desktop=m;ui.dpi=monitorDpi(monitor);ui.dockProgress=1;
+    ui.pos=place(m,ui.edge,ui.dpi,ui.prefs.order,ui.prefs.shelfUnits,ui.model.count);
     ui.scroll=ui.scrollTarget=0;ui.snapAfter=0;
     if(ui.pos.scale<=0)return;
     if(PopupIsOpen())PopupDismiss();
-    ui.hover=hoverMode;ui.visible=true;ui.animated=motion();
-    ui.entered=ui.exited=0; ui.hot=ui.down=Nothing;ui.focus=-1;
-    ui.tab=Shelf;ui.expanded=false;ui.detail=ui.detailOrigin=0;ui.changed=0;
+    ui.hover=hoverMode;ui.visible=true;ui.animated=motion();ui.autoHide=false;
+    if(ui.animated)frames.configure(monitor);
+    ui.translucent=transparent();
+    ui.entered=ui.exited=0; ui.hot=ui.down=Nothing;ui.focus=Nothing;
+    ui.quickShelf=false;ui.wheel=ui.inputStart=0;
+    ui.previousPort=0;ui.portChange=ui.fileChange=1;
     ui.outsideClick=!!(GetAsyncKeyState(VK_LBUTTON)&0x8000);
+    std::fill(std::begin(ui.keyDepth),std::end(ui.keyDepth),0.f);
     std::fill(std::begin(ui.warmth),std::end(ui.warmth),0.f);
     ui.updated=GetTickCount64();
-    ui.model={};ui.page=0;ui.toast.clear();
+    ui.model={};ui.clipSequence=0;ui.first=0;ui.manualPage=false;ui.toast.clear();
     // Reset the hidden window geometry before showing an edge reveal. A
     // previous monitor's last cached bitmap must not flash during startup.
     if(!ui.progress)SetWindowPos(ui.hwnd,HWND_TOPMOST,ui.pos.area.left,ui.pos.area.top,
                                 1,1,SWP_NOACTIVATE|SWP_NOOWNERZORDER);
-    refresh();
+    ui.opening=false;
+    refresh(false);
     animate(true);
     ShowWindow(ui.hwnd,SW_SHOWNOACTIVATE);
     if(!hoverMode) {SetForegroundWindow(ui.hwnd);SetFocus(ui.hwnd);}
@@ -1378,28 +1734,40 @@ void poll() {
     POINT p;if(!GetCursorPos(&p))return;
     if(!ui.visible) {
         if(!IsWindowEnabled(ui.owner) || PopupIsOpen())return;
+        // A stationary pointer away from the edge needs no display/DPI lookup.
+        static POINT lastPoint={LONG_MIN,LONG_MIN};
+        static Edge lastEdge=Off;
+        if(!ui.recheckTrigger && !ui.entered && !ui.lockout && lastEdge==ui.edge && lastPoint.x==p.x && lastPoint.y==p.y)return;
+        ui.recheckTrigger=false;lastPoint=p;lastEdge=ui.edge;
         HMONITOR mon=MonitorFromPoint(p,MONITOR_DEFAULTTONULL);
         MONITORINFO m={};m.cbSize=sizeof m;
         if(!mon || !GetMonitorInfoW(mon,&m) ||
-           !inTrigger(m.rcMonitor,ui.edge,panelScale(m,monitorDpi(mon)),p)) {
+           !inTrigger(m.rcMonitor,ui.edge,panelScale(m,monitorDpi(mon)),p,trigger.span(),trigger.depth()) ||
+           !trigger.allowed(mon)) {
             ui.lockout=false;ui.entered=0;return;
         }
         if(ui.lockout)return;
         if(!ui.entered || mon!=ui.tracked) {ui.entered=now;ui.tracked=mon;return;}
-        if(now-ui.entered>=160)present(mon,true);
+        if(now-ui.entered>=edgeDelayMs)present(mon,true);
         return;
     }
-    if(!ui.opening)return;
+    const bool inside=ui.pos.covers(p,ui.bodyHeight()) ||
+        (ui.hover && inTrigger(ui.desktop.rcMonitor,ui.edge,ui.pos.scale,p,trigger.span(),trigger.depth()));
+    if(!ui.opening) {
+        if(ui.autoHide && inside) {
+            ui.autoHide=false;ui.exited=0;animate(true);
+        }
+        return;
+    }
     snapScroll(now);
     bool click=!!((GetAsyncKeyState(VK_LBUTTON)|GetAsyncKeyState(VK_RBUTTON))&0x8000);
-    if(!ui.pos.covers(p,ui.bodyHeight())) {
-        if(!ui.exited)ui.exited=now;
-        if((ui.hover && now-ui.exited>210) || (click&&!ui.outsideClick)) {dismiss();return;}
-    } else ui.exited=0;
+    if(!inside && click && !ui.outsideClick){dismiss();return;}
+    if(ui.leaveExpired(now,inside)){dismiss();ui.autoHide=true;return;}
     ui.outsideClick=click;
     if(ui.inviteUntil && now>=ui.inviteUntil) {dismiss(true);return;}
     if(!ui.toast.empty() && now>=ui.toastUntil)ui.toast.clear();
-    if(now-ui.updated>=450) {ui.updated=now;refresh();}
+    bool copied=ui.showClipHint() && ui.clipSequence!=GetClipboardSequenceNumber();
+    if(now-ui.updated>=450 || copied)refresh();
 }
 
 
@@ -1407,21 +1775,40 @@ void poll() {
 // also has nonzero alpha, so reject those pixels from native hit testing too.
 bool bodyContains(POINT client) {
     if(ui.pos.scale<=0)return false;
-    float x=client.x/ui.pos.scale-pad, y=client.y/ui.pos.scale-ui.pos.insetY();
-    auto frame=silhouette(ui.progress,ui.pos,ui.bodyHeight());
+    float x=client.x/ui.pos.scale-pad, y=client.y/ui.pos.scale-ui.pos.insetY(ui.bodyHeight());
+    auto frame=movingBody(ui.progress,ui.pos,ui.bodyHeight());
     if(!frame.Contains(x,y))return false;
-    GraphicsPath mask;contour(mask,frame,ui.pos.attached());
+    GraphicsPath mask;contour(mask,frame);
     return mask.IsVisible(x,y);
+}
+// A long press can outlive the hover animation. Restart the timer on
+// release, even if Windows transferred capture to another application.
+void releasePress() {
+    if(!ui.down)return;
+    if(ui.animated)ui.keyDepth[ui.down]=std::max(.4f,ui.keyDepth[ui.down]);
+    ui.down=Nothing;
+    kick();
 }
 LRESULT CALLBACK panelProc(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
     POINT p={GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
     switch(msg) {
+    case WM_DEVICECHANGE:
+    case WM_DISPLAYCHANGE:
+        trigger.invalidate();ui.entered=0;ui.recheckTrigger=true;
+        if(msg==WM_DISPLAYCHANGE && ui.visible && !ui.busy)dismiss(true);
+        break;
     case WM_NCHITTEST:
         ScreenToClient(h,&p);
         return ui.visible && ui.opening && bodyContains(p)?HTCLIENT:HTTRANSPARENT;
+    case frameMessage:
+        if(frames.consume(wp)) {
+            ui.framePending=false;
+            if(ui.visible)nextFrame();
+        }
+        return 0;
     case WM_TIMER:
         if(wp==pollTimer)poll();
-        else if(wp==animationTimer)nextFrame();
+        else if(wp==animationTimer && ui.framePending && ui.visible)nextFrame();
         return 0;
     case WM_HOTKEY:
         if(wp==hotKeyId)Hub_Toggle();
@@ -1430,25 +1817,29 @@ LRESULT CALLBACK panelProc(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
         if(LOWORD(wp)==WA_INACTIVE && !ui.busy && !ui.dragging && !ui.dropping)dismiss();
         break;
     case WM_MOUSEMOVE: {
-        if(!ui.opening)return 0;
+        if(!ui.opening || ui.dockProgress<1)return 0;
         if(ui.tile(ui.down) && (wp&MK_LBUTTON) &&
            (abs(p.x-ui.press.x)>GetSystemMetrics(SM_CXDRAG) || abs(p.y-ui.press.y)>GetSystemMetrics(SM_CYDRAG))) {
             startDrag();return 0;
         }
-        int id=ui.hit(p);
-        if(ui.hot!=id || ui.focus>=0) {ui.focus=-1;ui.hot=id;kick();if(!ui.animated)nextFrame();}
+        int id=ui.hit(p,true);
+        if(ui.hot!=id || ui.focus!=Nothing) {
+            ui.focus=Nothing;ui.hot=id;
+            if(ui.showClipHint())refresh();
+            kick();if(!ui.animated)nextFrame();
+        }
         TRACKMOUSEEVENT t={sizeof t,TME_LEAVE,h,0};
         TrackMouseEvent(&t);
         return 0;
     }
     case WM_MOUSELEAVE: ui.hot=Nothing;kick();if(!ui.animated)nextFrame();return 0;
     case WM_LBUTTONDOWN: {
-        if(ui.busy || !ui.opening || ui.progress<.995f)return 0;
+        if(ui.busy || !ui.opening || ui.progress<interactiveAt || ui.dockProgress<1)return 0;
         int id=ui.hit(p);
         if(ui.scroll!=ui.scrollTarget) {
             ui.scrollTarget=ui.scroll;ui.snapAfter=GetTickCount64()+155;
         }
-        ui.focus=-1;ui.pressedModel=ui.model;ui.press=p;
+        ui.focus=Nothing;ui.pressedModel=ui.model;ui.press=p;
         if(ui.tile(id)) {
             ui.pressedId=ui.file(id).id;
             if((wp&MK_CONTROL) && ui.selected.erase(ui.pressedId)) {render();return 0;}
@@ -1458,55 +1849,53 @@ LRESULT CALLBACK panelProc(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
         if(id)SetCapture(h);
         ui.down=id;kick();render();return 0;
     }
-    case WM_CAPTURECHANGED: ui.down=Nothing;return 0;
+    case WM_CAPTURECHANGED:
+        if(ui.down) {releasePress();render();}
+        return 0;
     case WM_LBUTTONUP: {
-        int id=ui.down;ui.down=Nothing;
+        int id=ui.down;releasePress();
         if(GetCapture()==h)ReleaseCapture();
         if(id && ui.opening && ui.hit(p)==id) {
             if(ui.tile(id)) {
                 if(!(wp&MK_CONTROL) && ui.file(id).id==ui.pressedId)ui.selected={ui.pressedId};
-                if(id>=PreviewBase) {ui.page=0;showDetails(Shelf,true);}
             } else choose(id);
         }
         render();return 0;
     }
     case WM_RBUTTONUP: {
-        int id=ui.hit(p);
-        if(!ui.busy && ui.opening && ui.tile(id)) {
-            auto key=ui.file(id).id;
-            if(!ui.selected.count(key))ui.selected={key};
-            render();runModal(removeSelection);
-        }
+        if(ui.busy || !ui.opening || ui.progress<interactiveAt || ui.dockProgress<1 || ui.dragging || ui.down)return 0;
+        secondary(ui.contextTarget(p),false);
         return 0;
     }
     case WM_MOUSEWHEEL:
     case WM_MOUSEHWHEEL:
         if(ScreenToClient(h,&p))scrollWheel(GET_WHEEL_DELTA_WPARAM(wp),msg==WM_MOUSEHWHEEL,p);
         return 0;
+    case WM_SYSKEYDOWN:
+        if(wp!=VK_F10 || !(GetKeyState(VK_SHIFT)&0x8000) || (lp&(1L<<29)))break;
+        [[fallthrough]];
     case WM_KEYDOWN:
         if(ui.busy || !ui.opening || ui.dragging || ui.dropping || ui.down)return 0;
-        if(wp==VK_ESCAPE) {if(ui.expanded)showDetails(ui.tab,false);else dismiss();return 0;}
-        if(ui.inviteUntil)return 0;
-        if(wp==VK_DOWN || wp==VK_SPACE || (wp==VK_RETURN && (ui.focus>=0 || !ui.expanded))) {
-            navigate(wp);
+        if(wp==VK_ESCAPE) {dismiss();return 0;}
+        if(ui.inviteUntil || ui.progress<interactiveAt || ui.dockProgress<1)return 0;
+        if(wp==VK_APPS || (wp==VK_F10 && (GetKeyState(VK_SHIFT)&0x8000))) {
+            if(!(lp&(1L<<30)))secondary(ui.focus?ui.focus:ui.hot,true);
             return 0;
         }
-        if(wp==VK_UP) {
-            ui.focus=-1;
-            if(ui.expanded)showDetails(ui.tab,false);
-            else render();
+        if((lp&(1L<<30)) && (wp==VK_SPACE || wp==VK_RETURN || wp==VK_DELETE))return 0;
+        if(wp==VK_DOWN || wp==VK_UP || wp==VK_SPACE || wp==VK_RETURN ||
+           wp==VK_LEFT || wp==VK_RIGHT || wp==VK_TAB) {
+            navigate(wp,wp==VK_LEFT || wp==VK_UP || (wp==VK_TAB && (GetKeyState(VK_SHIFT)&0x8000)));
             return 0;
         }
-        if(wp==VK_LEFT || wp==VK_RIGHT || wp==VK_TAB) {
-            int previous=wp==VK_LEFT || (wp==VK_TAB && (GetKeyState(VK_SHIFT)&0x8000));
-            navigate(wp,previous);return 0;
-        }
-        if(ui.tab==Shelf && ui.hasShelf()) {
+        if(ui.hasShelf() && ui.module(ui.shelfKind()).IntersectsWith(ui.viewport())) {
+            int id=ui.focus?ui.focus:ui.hot;
+            bool here=(id>=Browse && id<=Remove) || ui.tile(id);
             if(wp==VK_DELETE && !ui.selected.empty())runModal(removeSelection);
-            else if(wp=='A' && (GetKeyState(VK_CONTROL)&0x8000)) {
+            else if(here && wp=='A' && (GetKeyState(VK_CONTROL)&0x8000)) {
                 for(auto &file:ui.files)ui.selected.insert(file.id);
                 render();
-            } else if(wp==VK_RETURN)runModal(pickFiles);
+            } else if(here && (wp==VK_PRIOR || wp==VK_NEXT))changeFiles(wp==VK_PRIOR?-1:1);
         }
         return 0;
     case WM_CLOSE: dismiss();return 0;
@@ -1536,10 +1925,10 @@ extern "C" BOOL Hub_Init(HWND owner,HubRead read,HubAction action,HMONITOR (*vis
         ui.dropTarget=SUCCEEDED(RegisterDragDrop(ui.hwnd,target));
         target->Release();
     }
-    ui.share.load();ui.prefs.load();
+    ui.share.load();ui.prefs.load();trigger.load();
     ui.edge=Edge(pref(L"HubEdge",Off));
     changeShortcut(pref(L"HubShortcut",DWORD(std::size(shortcuts)-1)));
-    SetTimer(ui.hwnd,pollTimer,80,nullptr);
+    SetTimer(ui.hwnd,pollTimer,edgePollMs,nullptr);
     return TRUE;
 }
 extern "C" void Hub_UpdatePeer(BOOL enabled,const char *pin,const char *code,const char *ip) {
@@ -1567,11 +1956,13 @@ extern "C" void Hub_Shutdown(void) {
     if(!ui.hwnd)return;
     dismiss(true);
     KillTimer(ui.hwnd,pollTimer);
+    frames.shutdown();panelBuffer.clear();
     if(ui.registered)UnregisterHotKey(ui.hwnd,hotKeyId);
     if(ui.dropTarget)RevokeDragDrop(ui.hwnd);
     if(ui.ole)OleUninitialize();
     DestroyWindow(ui.hwnd);ui.hwnd=nullptr;
     mi_shelf_stop();
+
     HubIcons::shutdown();
     if(ui.graphics)GdiplusShutdown(ui.graphics);
 }
@@ -1582,6 +1973,26 @@ extern "C" const WCHAR *Hub_Shortcut(void) {
 }
 extern "C" void Hub_ChooseHotkey(HWND owner) {triggerMenu(owner,false);}
 extern "C" void Hub_ChooseEdge(HWND owner) {triggerMenu(owner,true);}
+extern "C" const WCHAR *Hub_SizeName(void) {return trigger.sizeName();}
+extern "C" const WCHAR *Hub_ScreensName(void) {return trigger.screensName();}
+extern "C" BOOL Hub_AllowsHandoff(HMONITOR monitor) {
+    if(!ui.hwnd || ui.visible || ui.busy || ui.dragging || ui.dropping ||
+       !IsWindowEnabled(ui.owner) || PopupIsOpen() || !trigger.allowed(monitor))return FALSE;
+    POINT p;
+    MONITORINFO m={};m.cbSize=sizeof(m);
+    if(!GetCursorPos(&p) || MonitorFromPoint(p,MONITOR_DEFAULTTONULL)!=monitor ||
+       !GetMonitorInfoW(monitor,&m))return FALSE;
+    return ui.edge==Off || !inTrigger(m.rcMonitor,ui.edge,panelScale(m,monitorDpi(monitor)),
+                                      p,trigger.span(),trigger.depth());
+}
+static void chooseTrigger(HWND owner,bool screens) {
+    if(!ui.hwnd || ui.busy || ui.dragging || ui.dropping)return;
+    ui.busy=true;
+    if(screens)trigger.chooseScreens(owner);else trigger.chooseSize(owner);
+    ui.recheckTrigger=true;ui.entered=0;ui.busy=false;
+}
+extern "C" void Hub_ChooseSize(HWND owner) {chooseTrigger(owner,false);}
+extern "C" void Hub_ChooseScreens(HWND owner) {chooseTrigger(owner,true);}
 extern "C" const WCHAR *Hub_EdgeName(void) {return edgeNames[ui.edge];}
 extern "C" const WCHAR *Hub_Scope(void) {
     if(!ui.hwnd || ui.share.root.empty())return L"暂存目录不可用";
@@ -1594,7 +2005,7 @@ extern "C" const WCHAR *Hub_LayoutName(void) {
     int count=mi_hub_count(ui.prefs.order);
     if(!count)return L"添加模块";
     if(mi_hub_index(ui.prefs.order,ShelfModule)>=0)
-        swprintf(summary,64,L"%d 个模块 · 暂存区 %d 格",count,ui.prefs.shelfUnits);
+        swprintf(summary,64,L"%d 个模块 · %ls号暂存区",count,ui.prefs.shelfUnits==1?L"小":ui.prefs.shelfUnits==2?L"中":L"大");
     else swprintf(summary,64,L"%d 个模块",count);
     return summary;
 }
@@ -1602,7 +2013,9 @@ extern "C" void Hub_EditLayout(HWND owner) {
     if(!ui.hwnd || ui.busy || ui.dragging || ui.dropping || ui.inviteUntil)return;
     ui.busy=true;
     auto next=ui.prefs;
-    bool edited=HubEditor::show(owner,next.order,next.shelfUnits);
+    HubSnapshot current={};
+    const int inputs=ui.read && ui.read(&current,FALSE)?current.count:ui.model.count;
+    bool edited=HubEditor::show(owner,next.order,next.shelfUnits,inputs);
     if(edited && !ui.prefs.persist(next)) {
         edited=false;
         MessageBoxW(owner,L"无法保存模块布局，请重试。",L"模块布局",MB_ICONINFORMATION);

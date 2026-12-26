@@ -4,6 +4,56 @@
 #include <cassert>
 #include <cstdio>
 
+// Measure the visible body on a transparent surface, not the source canvas.
+static Gdiplus::Rect body(Gdiplus::Bitmap &image,int x,int y,int side) {
+    int l=side,t=side,r=0,b=0;
+    for(int j=0;j<side;j++)for(int i=0;i<side;i++) {
+        Gdiplus::Color c;
+        assert(image.GetPixel(x+i,y+j,&c)==Gdiplus::Ok);
+        if(c.GetA()<128)continue;
+        l=std::min(l,i); t=std::min(t,j);
+        r=std::max(r,i+1); b=std::max(b,j+1);
+    }
+    assert(l<r && t<b);
+    return {l,t,r-l,b-t};
+}
+
+static void opticalFit() {
+    using namespace Gdiplus;
+    using namespace HubIcons::detail;
+    // Identical square silhouettes, first full-bleed and then off-center on
+    // a faint shadow. A portrait tests that the fit retains aspect ratio.
+    const Rect shapes[]={{0,0,side,side},{3,14,24,24},{20,1,18,24}};
+    Bitmap preview(144,48,PixelFormat32bppPARGB);
+    {
+        Graphics g(&preview);
+        g.Clear(Color(0,0,0,0));
+        for(int i=0;i<3;i++) {
+            auto raster=std::make_shared<Raster>();
+            for(int y=0;y<side;y++)for(int x=0;x<side;x++)
+                raster->pixels[y*side+x]=shapes[i].Contains(x,y)?0xffdc2010u:0x10000000u;
+            raster->measure();
+            auto ext=L".fixture"+std::to_wstring(i);
+            {
+                auto cache=owner();
+                std::lock_guard<std::mutex> lock(cache->mutex);
+                cache->entries.push_front({ext,raster,true});
+            }
+            assert(HubIcons::draw(g,L"sample"+ext,RectF(48.f*i+8,8,32,32)));
+        }
+    }
+    for(int i=0;i<3;i++) {
+        const auto box=body(preview,48*i,0,48);
+        assert(abs(box.X*2+box.Width-48)<=2 && abs(box.Y*2+box.Height-48)<=2);
+        assert(abs(box.Height-(i==2?27:26))<=1 && abs(box.Width-(i==2?20:26))<=1);
+        for(int y=0;y<48;y++)for(int x=0;x<48;x++) {
+            if(x>=8 && x<40 && y>=8 && y<40)continue;
+            Color c;
+            assert(preview.GetPixel(48*i+x,y,&c)==Ok && !c.GetA());
+        }
+    }
+}
+
 int main() {
     using namespace Gdiplus;
     using HubIcons::detail::extension;
@@ -33,6 +83,7 @@ int main() {
             std::lock_guard<std::mutex> lock(cache->mutex);
             assert(cache->entries.size()==std::size(files));
         }
+        opticalFit();
         Bitmap preview(544,236,PixelFormat32bppPARGB);
         {
             Graphics g(&preview);
@@ -51,6 +102,11 @@ int main() {
                     assert(HubIcons::draw(g,files[i],rect));
             }
             assert(mode==g.GetInterpolationMode() && offset==g.GetPixelOffsetMode());
+        }
+        for(int i=0;i<int(std::size(files));++i) {
+            const auto box=body(preview,10+68*i,178,48);
+            const int span=std::max(box.Width,box.Height);
+            assert(span>=35 && span<=43);
         }
         unsigned clear=0,opaque=0,edge=0;
         for(int y=178;y<226;++y)for(int x=10;x<58;++x) {

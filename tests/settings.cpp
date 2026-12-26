@@ -3,8 +3,21 @@
 #include "../windows/hub_settings.h"
 #include <cassert>
 int main() {
+    // A tab change and a switch travel equally far after the same wall
+    // time, irrespective of how many refreshes have elapsed.
+    for(int steps:{3,6,12}) {
+        g_set.tab=2;g_set.tabPosition=0;g_set.slidingSwitch=415;g_set.switchProgress=0;
+        for(int i=0;i<steps;i++)assert(advanceSettings(50.f/steps));
+        const float position=1-expf(-50.f/38.f);
+        assert(fabsf(g_set.tabPosition-2*position)<.0001f);
+        assert(fabsf(g_set.switchProgress-position)<.0001f);
+        g_set.tab=0;g_set.switchProgress=1-g_set.switchProgress;
+        assert(advanceSettings(8) && g_set.tabPosition<2*position);
+        assert(!advanceSettings(500) && g_set.tabPosition==0 && !g_set.slidingSwitch);
+    }
     PopupGetTheme(&g_set.th);
-    g_set.hover=g_set.hoverTab=-1;
+    g_set.hover=g_set.hoverTab=g_set.focusRow=-1;
+    g_set.th.dark=TRUE;
     g_set.scale=1.5f;
     g_set.tab=STAB_LINK;
     g_set.tabPosition=STAB_LINK;
@@ -26,10 +39,44 @@ int main() {
     g_set.n=sizeof rows/sizeof rows[0];
     memcpy(g_set.rows,rows,sizeof rows);
     int hub = g_set.n;
-    g_set.n += buildHubRows(g_set.rows+hub,L"Ctrl + Alt + 空格",L"顶部居中",
-                           L"配对暂存区",L"3 项 · 18.6 MB / 4 GB",L"3 个模块 · 暂存区 2 格");
+    auto hubRows=[&](const HubHandoffView &handoff) {
+        return buildHubRows(g_set.rows+hub,L"Ctrl + Alt + 空格",L"顶部居中",
+                            L"标准 · 240 × 7",L"全部屏幕",
+                            L"配对暂存区",L"3 项 · 18.6 MB / 4 GB",L"3 个模块 · 中号暂存区",
+                            &handoff);
+    };
+    const WCHAR ready[]=L"鼠标 2 · 键盘 1 已就绪";
+    const HubHandoffView defaults={0,2,1,1,ready,0,1,0,1,L"Ctrl",L"Ctrl + Alt + K"};
+    const HubHandoffView modes={1,2,1,1,ready,4,1,2,1,L"Ctrl",L"鼠标中键"};
+    g_set.n += hubRows(defaults);
     int afterHub = g_set.n;
+    // Four displays use 12 rows. LAN and general use another 13 and 8.
+    assert(afterHub-hub+12+13+8<=SETTINGS_MAX_ROWS);
     assert(g_set.rows[hub+1].id == SID_LAYOUT && g_set.rows[hub+1].enabled);
+    assert(g_set.rows[hub+3].id==SID_EDGE && g_set.rows[hub+4].id==SID_TRIGGER_SIZE);
+    assert(g_set.rows[hub+5].id==SID_TRIGGER_SCREENS && SID_HUB_OPEN==422);
+    assert(!wcscmp(g_set.rows[hub+4].value,L"标准 · 240 × 7"));
+    assert(!wcscmp(g_set.rows[hub+5].value,L"全部屏幕"));
+    assert(g_set.rows[hub+6].kind==SR_GROUP);
+    assert(g_set.rows[hub+7].id==SID_HANDOFF && g_set.rows[hub+7].kind==SR_SWITCH);
+    assert(!g_set.rows[hub+7].on && !wcsstr(g_set.rows[hub+7].value,L"Ctrl + Alt + K"));
+    assert(g_set.rows[hub+8].id==SID_HANDOFF_MOUSE && !wcscmp(g_set.rows[hub+8].value,L"MX Vertical"));
+    assert(g_set.rows[hub+9].id==SID_HANDOFF_MOUSE_CHANNEL && !wcscmp(g_set.rows[hub+9].label,L"鼠标通道"));
+    assert(g_set.rows[hub+10].id==SID_HANDOFF_KEYBOARD_CHANNEL && !wcscmp(g_set.rows[hub+10].label,L"键盘通道"));
+    assert(!wcscmp(g_set.rows[hub+9].value,L"本机 2 → 对端 1"));
+    assert(!wcscmp(g_set.rows[hub+10].value,L"本机 1 → 对端 2"));
+    assert(g_set.rows[hub+11].id==SID_HANDOFF_PROBE && !wcscmp(g_set.rows[hub+11].value,ready));
+    assert(g_set.rows[hub+12].kind==SR_GROUP && !wcscmp(g_set.rows[hub+12].label,L"切换方式"));
+    assert(g_set.rows[hub+13].id==SID_HANDOFF_EDGE && !wcscmp(g_set.rows[hub+13].value,L"关闭"));
+    assert(g_set.rows[hub+14].id==SID_HANDOFF_DWELL && !wcscmp(g_set.rows[hub+14].value,L"180 毫秒"));
+    assert(g_set.rows[hub+15].id==SID_HANDOFF_CHORD_EDGE && !wcscmp(g_set.rows[hub+15].value,L"关闭"));
+    assert(g_set.rows[hub+16].id==SID_HANDOFF_CHORD_KEY && !wcscmp(g_set.rows[hub+16].value,L"Ctrl"));
+    assert(g_set.rows[hub+17].id==SID_HANDOFF_DIRECT && g_set.rows[hub+17].kind==SR_SWITCH && g_set.rows[hub+17].on);
+    assert(g_set.rows[hub+18].id==SID_HANDOFF_DIRECT_KEY && !wcscmp(g_set.rows[hub+18].value,L"Ctrl + Alt + K"));
+    for(int i=hub+7;i<=hub+18;++i)if(g_set.rows[i].kind!=SR_GROUP)
+        assert(g_set.rows[i].enabled && g_set.rows[i].id>=SID_HANDOFF && g_set.rows[i].id<SID_HANDOFF_END);
+    for(int i=hub;i<afterHub;++i)if(g_set.rows[i].id)
+        for(int j=0;j<i;++j)assert(g_set.rows[i].id!=g_set.rows[j].id);
     const SetRow other[] = {
         {STAB_DISPLAY,SR_GROUP,0,0,L"显示器与本机端口"},
         {STAB_DISPLAY,SR_ROW,100,0,L"显示器 1 名称",L"泰坦军团",FALSE,TRUE},
@@ -42,10 +89,10 @@ int main() {
         {STAB_GENERAL,SR_GROUP,0,0,L"应用与更新"},
         {STAB_GENERAL,SR_SWITCH,400,0,L"开机自动启动",L"",TRUE,TRUE},
         {STAB_GENERAL,SR_ROW,404,0,L"检查更新",L"检查新版",FALSE,TRUE},
-        {STAB_GENERAL,SR_ROW,405,0,L"关于 OrbitHub",L"v3.0.0-beta.1",FALSE,TRUE},
+        {STAB_GENERAL,SR_ROW,405,0,L"关于 OrbitHub",L"v3.0.0",FALSE,TRUE},
         {STAB_GENERAL,SR_GROUP,0,0,L"配置与诊断"},
         {STAB_GENERAL,SR_ROW,403,0,L"编辑配置文件",L"inputs.ini",FALSE,TRUE},
-        {STAB_GENERAL,SR_ROW,0,0,L"对端版本",L"v3.0.0-beta.1"},
+        {STAB_GENERAL,SR_ROW,0,0,L"对端版本",L"v3.0.0"},
         {STAB_GENERAL,SR_ROW,406,0,L"调试日志",L"点击打开",FALSE,TRUE}
     };
     assert(g_set.n + sizeof other / sizeof other[0] <= MAX_ROWS);
@@ -59,6 +106,13 @@ int main() {
         assert(g_set.h==h && !!g_set.rowVis[0]==(t==STAB_LINK));
         RectF tab=tabItemDip(t);
         assert(hitTab(NULL,S(tab.X+tab.Width/2),S(tab.Y+tab.Height/2))==t);
+        assert(tab.X+tab.Width<RAIL_W && tab.Y>=TITLE_H);
+        assert(hitRow(NULL,S(tab.X+tab.Width/2),S(tab.Y+tab.Height/2))==-1);
+        if(t)assert(tab.Y>=tabItemDip(t-1).GetBottom());
+        for(int i=0;i<g_set.n;i++)if(g_set.rowVis[i]) {
+            const RECT r=g_set.rowDip[i];
+            assert(r.left>=RAIL_W+PAD_X && r.right<=SET_W-PAD_X);
+        }
     }
     g_set.tab=STAB_LINK;
     computeSize();
@@ -79,20 +133,81 @@ int main() {
     g_set.tab=STAB_HUB;
     g_set.tabPosition=STAB_HUB;
     computeSize();
-    assert(g_set.h==h && S(g_set.rowDip[afterHub-1].bottom+PAD_BOT)<=h+1);
-    for (int i=hub;i<afterHub;++i) {
-        const SetRow &entry=g_set.rows[i];
-        if (entry.kind==SR_GROUP) continue;
-        const RECT r=g_set.rowDip[i];
-        assert(hitRow(NULL,S(r.right-20),S((r.top+r.bottom)/2))==i);
-        assert((entry.id!=0)==!!entry.enabled);
-        if (entry.detail[0]) assert(r.bottom-r.top>H_ROW);
+    int last=-1;
+    for(int next=nextFocus(-1,1);next>=0;next=nextFocus(last,1)) {
+        assert(next>last && g_set.rows[next].enabled && g_set.rows[next].tab==STAB_HUB);
+        assert(nextFocus(next,-1)==last);
+        last=next;
     }
+    assert(last==afterHub-1 && nextFocus(g_set.n,-1)==last);
+    assert(g_set.h==h && g_set.maxOffset>0);
+    assert(g_set.rowDip[hub+9].bottom==g_set.rowDip[hub+10].top);
+    assert(S(g_set.rowDip[hub+13].bottom)<=h); // First mode is visible without scrolling.
+    assert(hitRow(NULL,S(500),S(TITLE_H-1))==-1);
     {
         Graphics g(&canvas);
         drawSettings(g,g_set.w,h,g_set.scale);
     }
     assert(canvas.Save(L"settings-hub.png",&png,NULL)==Ok);
+    assert(hubRows({1,1,2,3,L"检测中…",1,3,3,0,L"鼠标侧键",L"F8"})==afterHub-hub);
+    assert(g_set.rows[hub+7].on && !wcscmp(g_set.rows[hub+8].value,L"MX Master 3"));
+    assert(!wcscmp(g_set.rows[hub+9].value,L"本机 1 → 对端 2"));
+    assert(!wcscmp(g_set.rows[hub+10].value,L"本机 2 → 对端 1"));
+    assert(wcsstr(g_set.rows[hub+13].value,L"左边缘") && wcsstr(g_set.rows[hub+15].value,L"上边缘"));
+    assert(!wcscmp(g_set.rows[hub+14].value,L"500 毫秒") && !wcscmp(g_set.rows[hub+16].value,L"鼠标侧键"));
+    assert(!g_set.rows[hub+17].on && g_set.rows[hub+18].enabled && !wcscmp(g_set.rows[hub+18].value,L"F8"));
+    assert(handoffDwellIndex(0)==0 && handoffDwellIndex(2)==2 && handoffDwellIndex(4)==1);
+    assert(handoffEdgeIndex(-1)==0 && handoffEdgeIndex(5)==0);
+    assert(hubRows(modes)==afterHub-hub);
+    assert(!wcscmp(g_set.rows[hub+9].value,L"本机 2 → 对端 1"));
+    assert(!wcscmp(g_set.rows[hub+10].value,L"本机 1 → 对端 2"));
+    assert(!wcscmp(g_set.rows[hub+11].value,ready));
+    assert(wcsstr(g_set.rows[hub+13].value,L"下边缘") && wcsstr(g_set.rows[hub+15].value,L"右边缘"));
+    assert(!wcscmp(g_set.rows[hub+16].value,L"Ctrl") && !wcscmp(g_set.rows[hub+18].value,L"鼠标中键"));
+    computeSize();
+    auto renderModes=[&](Bitmap &view,const WCHAR *path) {
+        movePage(NULL,float(g_set.rowDip[hub+6].top-TITLE_H-PAD_TOP));
+        const float offset=g_set.offset,scale=scOf(NULL);
+        assert(offset>0 && offset<g_set.maxOffset);
+        computeSize(); // A settings refresh must preserve the visible mode rows.
+        assert(g_set.offset==offset && g_set.targetOffset==offset);
+        for(int i=hub+7;i<=hub+18;++i) {
+            const RECT r=g_set.rowDip[i];
+            assert(r.top-offset>=TITLE_H && r.bottom-offset<=TITLE_H+g_set.viewportHeight);
+            const int y=int(((r.top+r.bottom)/2-offset)*scale);
+            assert(hitRow(NULL,int((r.right-25)*scale),y)==(g_set.rows[i].kind==SR_GROUP ? -1 : i));
+        }
+        {
+            Graphics g(&view);
+            drawSettings(g,g_set.w,g_set.h,scale);
+        }
+        assert(view.Save(path,&png,NULL)==Ok);
+        movePage(NULL,0);
+    };
+    renderModes(canvas,L"settings-hub-modes.png");
+    g_set.targetOffset=g_set.maxOffset;
+    assert(advanceSettings(16) && g_set.offset>0 && g_set.offset<g_set.maxOffset);
+    assert(!advanceSettings(1000) && g_set.offset==g_set.maxOffset);
+    assert(hitRow(NULL,S(500),S(TITLE_H-1))==-1);
+    assert(S(g_set.rowDip[afterHub-1].bottom+PAD_BOT-g_set.offset)<=h+1);
+    assert(fabsf(scrollThumb().GetBottom()-TITLE_H-g_set.viewportHeight)<.01f);
+    {
+        Graphics g(&canvas);
+        drawSettings(g,g_set.w,h,g_set.scale);
+    }
+    assert(canvas.Save(L"settings-hub-scroll.png",&png,NULL)==Ok);
+    for (int i=hub;i<afterHub;++i) {
+        const SetRow &entry=g_set.rows[i];
+        if (entry.kind==SR_GROUP) continue;
+        const RECT r=g_set.rowDip[i];
+        g_set.focusRow=i;
+        revealFocus(NULL);
+        assert(r.top-g_set.offset>=TITLE_H && r.bottom-g_set.offset<=TITLE_H+g_set.viewportHeight);
+        assert(hitRow(NULL,S(r.right-20),S((r.top+r.bottom)/2-g_set.offset))==i);
+        assert((entry.id!=0)==!!entry.enabled);
+        if (entry.detail[0]) assert(r.bottom-r.top>H_ROW);
+    }
+    g_set.focusRow=-1;
     for (int t : {STAB_DISPLAY,STAB_GENERAL}) {
         g_set.tab=t;
         g_set.tabPosition=(float)t;
@@ -108,4 +223,98 @@ int main() {
     computeSize();
     assert(g_set.h<=600);
     assert((g_set.rowDip[12].bottom+PAD_BOT)*g_set.w/SET_W<=g_set.h);
+    const float sc=scOf(NULL);
+    for(int i=0;i<g_set.n;i++) if(g_set.rowVis[i] && g_set.rows[i].kind!=SR_GROUP) {
+        const RECT r=g_set.rowDip[i];
+        assert(hitRow(NULL,(int)((r.right-25)*sc),(int)((r.top+r.bottom)*sc/2))==i);
+    }
+    // A height-constrained window uses the fitted width for hit testing, even
+    // halfway through a scroll. The fixed header is never a clickable row.
+    g_set.tab=STAB_HUB;
+    computeSize();
+    for(float y=0;y<g_set.maxOffset;y+=23.5f) {
+        movePage(NULL,y);
+        assert(hitRow(NULL,int(500*sc),int((TITLE_H-1)*sc))==-1);
+        for(int i=hub;i<afterHub;++i) {
+            const RECT r=g_set.rowDip[i];
+            if(r.top-y<TITLE_H || r.bottom-y>TITLE_H+g_set.viewportHeight)continue;
+            const int pos=int(((r.top+r.bottom)/2-y)*sc);
+            assert(hitRow(NULL,int((r.right-25)*sc),pos)==(g_set.rows[i].kind==SR_GROUP ? -1 : i));
+        }
+    }
+    g_set.tab=STAB_LINK;
+    for(BOOL dark : {TRUE,FALSE}) {
+        g_set.th.dark=dark;
+        g_set.tabPosition=STAB_LINK;
+        g_set.scale=1.f;
+        g_set.maxHeight=680;
+        computeSize();
+        assert(g_set.w==SET_W && g_set.h<=680);
+        Bitmap native(g_set.w,g_set.h,PixelFormat32bppPARGB);
+        {
+            Graphics g(&native);
+            drawSettings(g,g_set.w,g_set.h,scOf(NULL));
+        }
+        assert(native.Save(dark?L"settings-dark.png":L"settings-light.png",&png,NULL)==Ok);
+        g_set.tab=STAB_HUB;
+        g_set.tabPosition=STAB_HUB;
+        computeSize();
+        assert(g_set.offset==0 && g_set.maxOffset>0 && g_set.w==SET_W && g_set.h==PAGE_H);
+        {
+            Graphics g(&native);
+            drawSettings(g,g_set.w,g_set.h,scOf(NULL));
+        }
+        assert(native.Save(dark?L"settings-hub-dark.png":L"settings-hub-light.png",&png,NULL)==Ok);
+        renderModes(native,dark?L"settings-hub-modes-dark.png":L"settings-hub-modes-light.png");
+        g_set.tab=STAB_LINK;
+        computeSize();
+    }
+    const WCHAR *choices[]={L"10 MB",L"30 MB",L"50 MB"};
+    g_pick.n=3;
+    g_pick.items=choices;
+    g_pick.sel=1;
+    g_pick.hover=-1;
+    g_pick.th.dark=TRUE;
+    wcscpy(g_pick.title,L"单张图片上限");
+    assert(pickRow(45,1)==-1 && pickRow(46,1)==0);
+    assert(pickRow(68,1.5f)==-1 && pickRow(69,1.5f)==0);
+    assert(pickRow(171,1.5f)==2 && pickRow(222,1.5f)==-1);
+    Bitmap picker(PICK_W*2,(46+3*34+14)*2,PixelFormat32bppPARGB);
+    {
+        Graphics g(&picker);
+        drawPicker(g,2.f);
+    }
+    assert(picker.Save(L"settings-choices.png",&png,NULL)==Ok);
+    for(bool direct:{false,true}) {
+        OrbitHandoff::Recorder recorder;
+        recorder.direct=direct;
+        recorder.dark=direct;
+        recorder.input(VK_CONTROL,MOD_CONTROL);
+        assert(!!recorder.warning==direct);
+        recorder.input('C',0);
+        assert(!!recorder.warning==direct);
+        recorder.input(OrbitHandoff::tiltLeft,0);
+        assert(!!recorder.warning!=direct);
+        recorder.input(VK_XBUTTON2,MOD_CONTROL);
+        assert(!recorder.warning && recorder.binding.key==VK_XBUTTON2 && recorder.binding.mods==MOD_CONTROL);
+        if(!direct)recorder.input(VK_CONTROL,MOD_CONTROL);
+        assert(recorder.hit(MAKELPARAM(300,173))==2);
+        Bitmap shot(recorder.width,recorder.height,PixelFormat32bppPARGB);
+        {Graphics g(&shot);recorder.paint(g);}
+        assert(shot.Save(direct?L"settings-record-direct.png":L"settings-record-chord.png",&png,NULL)==Ok);
+    }
+    g_pick.items=handoffEdges;
+    g_pick.n=(int)_countof(handoffEdges);
+    g_pick.sel=4;
+    wcscpy(g_pick.title,L"自动触边");
+    for(float scale:{1.f,1.5f}) {
+        for(int i=0;i<g_pick.n;++i)assert(pickRow(int((46+34*i+17)*scale),scale)==i);
+        assert(pickRow(int((46+34*g_pick.n)*scale),scale)==-1);
+        Bitmap edges(int(PICK_W*scale),int((46+g_pick.n*34+14)*scale),PixelFormat32bppPARGB);
+        {
+            Graphics g(&edges);
+            drawPicker(g,scale);
+        }
+        assert(edges.Save(scale==1.f?L"settings-edges.png":L"settings-edges-150.png",&png,NULL)==Ok);
+    }
 }

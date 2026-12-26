@@ -12,6 +12,7 @@ ARCH="${ARCH:-arm64}"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp Info.plist "$APP/Contents/Info.plist"
+cp ../shared/art/orbit-arc.png "$APP/Contents/Resources/"
 
 # 应用图标（Finder / 启动台 / 程序坞都会读它）
 if [ -f AppIcon.icns ]; then
@@ -24,6 +25,8 @@ echo "==> 编译 ($ARCH)"
 obj=$(mktemp -d)
 trap 'rm -f "$obj"/*.o; rmdir "$obj"' EXIT
 xcrun clang -O2 -target "$ARCH-apple-macos12.0" -c ../shared/wire.c -o "$obj/wire.o"
+xcrun clang -O2 -target "$ARCH-apple-macos12.0" -c ../shared/handoff.c -o "$obj/handoff.o"
+xcrun clang -O2 -target "$ARCH-apple-macos12.0" -c handoff_hid.c -o "$obj/handoff_hid.o"
 xcrun clang -O2 -target "$ARCH-apple-macos12.0" -c ../shared/clipboard.c -o "$obj/clipboard.o"
 xcrun clang -O2 -target "$ARCH-apple-macos12.0" -c ../shared/pair.c -o "$obj/pair.o"
 xcrun clang -O2 -target "$ARCH-apple-macos12.0" -c ../shared/monocypher/monocypher.c -o "$obj/monocypher.o"
@@ -40,6 +43,7 @@ swiftc -O -import-objc-header ../shared/wire.h "$obj"/*.o \
     Sources/ClipboardItems.swift \
     Sources/ClipboardHUD.swift \
     Sources/Hub.swift \
+    Sources/Handoff.swift \
     Sources/Glass.swift \
     Sources/main.swift \
     Sources/Settings.swift \

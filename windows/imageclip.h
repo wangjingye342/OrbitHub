@@ -11,6 +11,8 @@ void ImageClip_Close(void);
 // Queue a background pass over expired local file batches.
 void ImageClip_Cleanup(void);
 uint64_t ImageClip_Sequence(void);
+// UI only. Inspect advertised formats without a listener or payload access.
+int ImageClip_CurrentKind(void);
 // Worker callbacks. The caller owns the returned bytes and calls free().
 unsigned char *ImageClip_ReadAny(uint64_t expected,size_t limit,int enabled,int *kind,size_t *length);
 int ImageClip_WriteAny(uint64_t expected,int kind,const unsigned char *data,size_t length);

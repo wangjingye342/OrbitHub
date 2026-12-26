@@ -15,7 +15,74 @@ extern "C" void mi_clip_confirm(uint64_t id,int allowed){
 }
 extern "C" uint64_t mi_clip_last_activity(){return 7;}
 
+static void testMotion() {
+    Event sent{1,MI_CLIP_DONE,MI_CLIP_IMAGE,-1,MI_CLIP_SENT,0,0};
+    Event busy{2,MI_CLIP_PREPARING,MI_CLIP_IMAGE,-1,0,0,0};
+    Event ask{3,MI_CLIP_PREPARING,MI_CLIP_FILES,-1,0,0,0,2,MI_CLIP_AUTO_FILES+1};
+    Event measured{4,MI_CLIP_SENDING,MI_CLIP_FILES,37,0,0,0};
+    for(const auto &e:{sent,ask,measured}) {
+        assert(needsFrames(e,0,1050,true) && needsFrames(e,1000,50,true));
+        assert(!needsFrames(e,enterMs,500,true)); // No pumping a stationary surface.
+    }
+    assert(needsFrames(busy,enterMs,500,true));
+    assert(!needsFrames(busy,20,20,false));
+    auto still=samplePose(0,0,false);
+    assert(still.opacity==1 && still.drop==0);
+    for(int hz:{60,120,144,240}) {
+        Pose last{};
+        // Simulate a tenth-speed replay to check continuity between frames.
+        for(double t=0;t<=enterMs;t+=100./hz) {
+            auto p=samplePose(t,1000-t,true);
+            assert(p.drop>=0 && p.drop<=last.drop && p.opacity>=last.opacity && p.opacity<=1);
+            last=p;
+        }
+        last=samplePose(enterMs,500,true);
+        assert(last.drop==0 && last.opacity==1);
+        for(double t=0;t<=exitMs;t+=100./hz) {
+            auto p=samplePose(900+t,exitMs-t,true);
+            assert(p.drop>=last.drop && p.drop<=8 && p.opacity<=last.opacity && p.opacity>=0);
+            // Replacing a notification halfway through exit must not snap.
+            auto resumed=samplePose(0,1050,true,p);
+            assert(fabsf(resumed.opacity-p.opacity)<.00001f && resumed.drop==p.drop);
+            last=p;
+        }
+    }
+}
+
+static void testHandoff() {
+    WCHAR status[]=L"已发送 · 鼠标 1 · 键盘 2";
+    Event sent=handoffEvent(status,FALSE,100);
+    status[0]=0;
+    assert(sent.handoff() && !sent.token && !sent.asking() && !sent.silent());
+    assert(sent.done() && sent.success() && !sent.measured() && sent.due()==100);
+    assert(sent.expires()==1150 && !wcscmp(label(sent),L"已发送 · 鼠标 1 · 键盘 2"));
+    Event failed=handoffEvent(L"设备未就绪，请手动切换",TRUE,200);
+    assert(!failed.success() && !failed.silent() && failed.expires()==2300);
+    assert(!messages.accept(sent) && !messages.accept(failed));
+    assert(canShowHandoff());
+    current=sent;
+    assert(canShowHandoff() && hitButton({275,30})==Button::none);
+    Event ask{5,MI_CLIP_PREPARING,MI_CLIP_FILES,-1,0,0,0,1,MI_CLIP_AUTO_FILES+1};
+    assert(messages.accept(ask));
+    messages.posted=true;
+    assert(!canShowHandoff());
+    messages.posted=false;
+    current=ask;
+    assert(!canShowHandoff() && current.asking());
+    current={5,MI_CLIP_SENDING,MI_CLIP_FILES,43,0,0,0};
+    assert(!canShowHandoff());
+    current={5,MI_CLIP_DONE,MI_CLIP_FILES,-1,MI_CLIP_SENT_FILES,0,0};
+    assert(!canShowHandoff());
+    current.phase=MI_CLIP_HIDE;
+    assert(canShowHandoff());
+    assert(messages.latest.token==5 && messages.latest.asking() && !approvals && !denials);
+    current={};
+    messages={};
+}
+
 int main(){
+    testMotion();
+    testHandoff();
     const RECT ultrawide={-2560,-100,0,980};
     const RECT fullHD={0,0,1920,1080};
     assert(metricsFor(ultrawide,96).font==15 && metricsFor(ultrawide,96).height==42);
@@ -157,6 +224,34 @@ int main(){
     ULONG_PTR token;
     GdiplusStartupInput input;
     assert(GdiplusStartup(&token,&input,nullptr)==Ok);
+    // Reuse the raster on fades and release both GDI handles on hide.
+    for(int i=0;i<8;i++) {
+        const SIZE size{174+i,62};
+        assert(surface.resize(size) && surface.dirty);
+        HDC dc=surface.dc; HBITMAP image=surface.bitmap;
+        surface.dirty=false;
+        assert(surface.resize(size) && surface.dc==dc && surface.bitmap==image && !surface.dirty);
+    }
+    hide();
+    assert(!surface.dc && !surface.bitmap && !surface.bits);
+    // Hand-off results at standard and ultrawide 1x sizes.
+    {
+        Bitmap canvas(360,140,PixelFormat32bppPARGB);
+        {
+            Graphics g(&canvas);
+            g.Clear(rgb(0xe9edf2));
+            auto sent=handoffEvent(L"已发送 · 鼠标 1 · 键盘 2",FALSE,0);
+            auto failed=handoffEvent(L"请手动切回鼠标 2、键盘 1",TRUE,0);
+            assert(standard.width(sent)>=185 && standard.width(sent)<=203);
+            g.TranslateTransform(floorf((360-standard.width(sent))/2),14);
+            paint(g,sent,-90,standard);
+            g.ResetTransform();
+            g.TranslateTransform(floorf((360-wide.width(failed))/2),83);
+            paint(g,failed,-90,wide);
+            assert(g.GetLastStatus()==Ok);
+        }
+        assert(canvas.Save(L"cliphud-handoff.png",&png,nullptr)==Ok);
+    }
     // Offscreen confirmation pills at 1x, including max text width and hover.
     {
         Bitmap canvas(400,152,PixelFormat32bppPARGB);
@@ -217,5 +312,5 @@ int main(){
         assert(canvas.Save(L"cliphud-1x.png",&png,nullptr)==Ok);
     }
     GdiplusShutdown(token);
-    puts("Clipboard HUD progress, timing, file confirmation, placement, DPI and 1x ultrawide checks passed.");
+    puts("Clipboard HUD motion at 60-240Hz (simulated), idle scheduling, raster reuse, progress, confirmation, DPI and ultrawide checks passed.");
 }

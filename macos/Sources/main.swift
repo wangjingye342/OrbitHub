@@ -1516,6 +1516,9 @@ struct PanelModel {
     var currentLabel: String = "未响应"
     var monitors: [String] = []
     var monIndex: Int = 0
+    // Presentation only. A unique match can label the shared display in
+    // a picker without relaxing the one-monitor DDC routing guard.
+    var sharedMonitorIndex: Int?
     /// 本机插在哪一路
     var selfCode: UInt16?
     /// 配对的那台电脑插在哪一路
@@ -1674,9 +1677,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = statusItem.button {
-            let img = NSImage(systemSymbolName: "arrow.left.arrow.right",
-                              accessibilityDescription: "OrbitHub 工具台")
-            img?.isTemplate = true
+            // Keep the same Arc silhouette in light and dark menu bars.
+            let img = NSImage(size: NSSize(width: 19, height: 18), flipped: true) { bounds in
+                OrbitMark.draw(in: NSRect(x: bounds.midX - 9, y: bounds.midY - 9,
+                                          width: 18, height: 18), color: .black)
+                return true
+            }
+            img.accessibilityDescription = "OrbitHub 工具台"
+            img.isTemplate = true
             button.image = img
             button.toolTip = "OrbitHub · 左键打开工具台，右键切换输入"
             button.target = self
@@ -1834,6 +1842,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         m.shared = Store.linkEnabled && !Store.shared.isEmpty && Store.selectedKey == Store.shared
         m.monitors = displays.map { $0.name }
         m.monIndex = currentIndex
+        if Store.linkEnabled, !Store.shared.isEmpty {
+            let matches = displays.indices.filter { displays[$0].key == Store.shared }
+            if matches.count == 1 { m.sharedMonitorIndex = matches[0] }
+        }
         let selfP = Link.selfPort != 0 ? Link.selfPort : Store.effectiveSelfPort(currentIndex)
         m.selfCode = selfP != 0 ? selfP : nil
         m.peerCode = linkedSelection && Link.peerPort != 0 ? Link.peerPort : nil
