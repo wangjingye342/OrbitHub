@@ -162,6 +162,8 @@ static BOOL   g_pendingIsRemote = FALSE;
 // 在线自动更新状态：0=空闲 1=检查中 2=发现新版 3=下载中
 static int              g_onlineState = 0;
 static BOOL             g_onlineManual = FALSE;
+static BOOL             g_updatePrompt = FALSE;
+static ULONGLONG        g_onlineFreshUntil;
 static UpdateOnlineInfo g_onlineInfo;
 static WCHAR            g_onlineDlPath[MAX_PATH] = L"";
 static char             g_onlineSkipVer[64] = "";
@@ -1039,19 +1041,23 @@ static BOOL autostartEnabled(void) {
     return on;
 }
 
-static void setAutostart(BOOL on) {
+static BOOL setAutostart(BOOL on) {
+    const WCHAR *run=L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
     HKEY k;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
-                      0, KEY_SET_VALUE, &k) != ERROR_SUCCESS) return;
+    LSTATUS status = on
+        ? RegCreateKeyExW(HKEY_CURRENT_USER,run,0,NULL,0,KEY_SET_VALUE,NULL,&k,NULL)
+        : RegOpenKeyExW(HKEY_CURRENT_USER,run,0,KEY_SET_VALUE,&k);
+    if (status != ERROR_SUCCESS) return !on && status == ERROR_FILE_NOT_FOUND;
     if (on) {
         WCHAR cmd[MAX_PATH + 8];
         swprintf(cmd, MAX_PATH + 8, L"\"%ls\"", g_exePath);
-        RegSetValueExW(k, APP_REG_NAME, 0, REG_SZ, (const BYTE *)cmd,
-                       (DWORD)((wcslen(cmd) + 1) * sizeof(WCHAR)));
+        status = RegSetValueExW(k, APP_REG_NAME, 0, REG_SZ, (const BYTE *)cmd,
+                                (DWORD)((wcslen(cmd) + 1) * sizeof(WCHAR)));
     } else {
-        RegDeleteValueW(k, APP_REG_NAME);
+        status = RegDeleteValueW(k, APP_REG_NAME);
     }
     RegCloseKey(k);
+    return status == ERROR_SUCCESS || (!on && status == ERROR_FILE_NOT_FOUND);
 }
 
 // ---------------- 配置 ----------------
@@ -1779,7 +1785,7 @@ static void promptUpdate(void) {
 static void checkUpdateQuietly(void) {
     WCHAR newPath[MAX_PATH];
     if (!Update_FindNew(newPath, MAX_PATH)) return;
-    if (g_updateSkip[0] && !_wcsicmp(g_updateSkip, newPath)) return;
+    // Only the UI thread reads the dismissed filename.
     if (g_hwnd) PostMessageW(g_hwnd, WM_UPDATE_READY, 0, 0);
 }
 
@@ -1811,17 +1817,19 @@ static DWORD WINAPI onlineDownloadThread(LPVOID unused) {
         g_onlineDlPath[MAX_PATH - 1] = 0;
         LeaveCriticalSection(&g_cs);
     }
-    if (g_hwnd) PostMessageW(g_hwnd, WM_ONLINE_DL_DONE, ok ? 1 : 0, 0);
+    if ((!g_hwnd || !PostMessageW(g_hwnd, WM_ONLINE_DL_DONE, ok ? 1 : 0, 0)) && ok)
+        DeleteFileW(path);
     return 0;
 }
 
 static void startOnlineCheck(BOOL manual, BOOL isStartup) {
     if (g_onlineState == 1) {
         // A manual click during the startup check still deserves a result.
-        if (manual) g_onlineManual = TRUE;
+        if (manual && !g_onlineManual) { g_onlineManual = TRUE; refreshSettings(); }
         return;
     }
-    if (g_onlineState == 3) return;
+    if (g_onlineState == 3 || g_updatePrompt) return;
+    g_onlineFreshUntil = 0;
     g_onlineState = 1;
     g_onlineManual = manual;
     refreshSettings();
@@ -1830,7 +1838,23 @@ static void startOnlineCheck(BOOL manual, BOOL isStartup) {
     else PostMessageW(g_hwnd, WM_ONLINE_CHECK_DONE, FALSE, 0);
 }
 
+static void reportUpdateFailure(BOOL installing) {
+    if (g_updatePrompt) return;
+    HWND owner=SettingsHandle();
+    if (!installing && !owner) return;
+    g_updatePrompt=TRUE;
+    int r=MessageBoxW(owner ? owner : g_hwnd,
+        installing ? L"更新包下载、校验或启动失败。\n\n要打开发布页手动下载吗？"
+                   : L"暂时无法通过主、备用通道检查更新。\n\n要打开发布页查看吗？",
+        APP_TITLE,MB_YESNO | MB_ICONWARNING);
+    g_updatePrompt=FALSE;
+    if (r==IDYES)
+        ShellExecuteW(NULL,L"open",L"https://github.com/wangjingye342/OrbitHub/releases",
+                      NULL,NULL,SW_SHOWNORMAL);
+}
+
 static void promptOnlineUpdate(void) {
+    if (g_updatePrompt || g_onlineState != 2) return;
     UpdateOnlineInfo info;
     EnterCriticalSection(&g_cs);
     info = g_onlineInfo;
@@ -1849,8 +1873,12 @@ static void promptOnlineUpdate(void) {
         wver, wcur);
 
     Hub_Dismiss();
-    int r = MessageBoxW(g_hwnd, msg, APP_TITLE,
-                        MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND);
+    HWND owner=SettingsHandle();
+    g_updatePrompt=TRUE;
+    int r=MessageBoxW(owner ? owner : g_hwnd,msg,APP_TITLE,
+                      MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND);
+    g_updatePrompt=FALSE;
+    if(!IsWindow(g_hwnd))return;
     if (r != IDYES) {
         strncpy(g_onlineSkipVer, info.version, sizeof(g_onlineSkipVer) - 1);
         g_onlineSkipVer[sizeof(g_onlineSkipVer) - 1] = 0;
@@ -2304,7 +2332,7 @@ static void buildSettingsRows(SetRow *rows, int *pn) {
     rows[n].on = autostartEnabled();
     n++;
 
-    WCHAR updVal[72] = L"检查新版";
+    WCHAR updVal[72] = L"";
     if (g_onlineState == 1) {
         wcscpy(updVal, L"正在检查…");
     } else if (g_onlineState == 3) {
@@ -2313,8 +2341,11 @@ static void buildSettingsRows(SetRow *rows, int *pn) {
         WCHAR wv[64] = L"";
         MultiByteToWideChar(CP_UTF8, 0, g_onlineInfo.version, -1, wv, 64);
         swprintf(updVal, 72, L"更新到 v%ls", wv);
+    } else if (g_onlineFreshUntil > GetTickCount64()) {
+        wcscpy(updVal, L"已是最新版本");
     }
     setRow(&rows[n++], STAB_GENERAL, SR_ROW, SID_UPDATE, 0, L"检查更新", updVal);
+    rows[n-1].enabled = g_onlineState != 3 && !(g_onlineState == 1 && g_onlineManual);
     setRow(&rows[n++], STAB_GENERAL, SR_ROW, SID_ABOUT, 0, L"关于 OrbitHub", L"v" APP_VERSION);
 
     setRow(&rows[n++], STAB_GENERAL, SR_GROUP, 0, 0, L"配置与日志", NULL);
@@ -2503,7 +2534,8 @@ static void onSettingsClick(int id,int index,const WCHAR *expectedKey) {
         Hub_Toggle();
         break;
     case SID_AUTOSTART:
-        setAutostart(!autostartEnabled());
+        if (!setAutostart(!autostartEnabled()))
+            MessageBoxW(dialogOwner,L"无法更改开机启动设置，请检查当前账户的权限。",APP_TITLE,MB_ICONWARNING);
         refreshSettings();
         break;
 
@@ -2930,6 +2962,10 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_TIMER:
         if(wp==3){
             static int lastClipStatus=MI_CLIP_OFF;
+            if (g_onlineFreshUntil && GetTickCount64() >= g_onlineFreshUntil) {
+                g_onlineFreshUntil=0;
+                refreshSettings();
+            }
             clipCleanupDue(GetTickCount64());
             pairingTick();
             updateHubPeer();
@@ -2993,7 +3029,12 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
 
     case WM_UPDATE_READY:
-        promptUpdate();
+        // A modal dialog can pump more timer events before the user answers.
+        if (!g_updatePrompt && g_onlineState!=3) {
+            g_updatePrompt=TRUE;
+            promptUpdate();
+            g_updatePrompt=FALSE;
+        }
         return 0;
 
     case WM_ONLINE_CHECK_DONE: {
@@ -3008,27 +3049,14 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (netOk && info.hasUpdate) {
             g_onlineState = 2;
             refreshSettings();
-            if (manual || strcmp(g_onlineSkipVer, info.version) != 0) {
+            if (manual ? SettingsHandle()!=NULL : strcmp(g_onlineSkipVer, info.version)!=0) {
                 promptOnlineUpdate();
             }
         } else {
             g_onlineState = 0;
+            g_onlineFreshUntil = netOk && manual ? GetTickCount64()+4500 : 0;
             refreshSettings();
-            if (manual) {
-                if (netOk) {
-                    MessageBoxW(g_hwnd, L"当前已是最新版本。", APP_TITLE, MB_OK | MB_ICONINFORMATION);
-                } else {
-                    int r = MessageBoxW(g_hwnd,
-                        L"暂时无法通过主、备用通道检查更新，请稍后重试。\n\n"
-                        L"要在浏览器中打开 Releases 页面手动查看吗？",
-                        APP_TITLE, MB_YESNO | MB_ICONWARNING);
-                    if (r == IDYES) {
-                        ShellExecuteW(NULL, L"open",
-                                      L"https://github.com/wangjingye342/OrbitHub/releases",
-                                      NULL, NULL, SW_SHOWNORMAL);
-                    }
-                }
-            }
+            if (!netOk && manual) reportUpdateFailure(FALSE);
         }
         return 0;
     }
@@ -3048,17 +3076,12 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 DestroyWindow(g_hwnd);
                 return 0;
             }
+            if (isSetup) DeleteFileW(dlPath);
         }
-        g_onlineState = 2;
+        // A stale URL must not trap the next attempt on the same release.
+        g_onlineState = 0;
         refreshSettings();
-        int r = MessageBoxW(g_hwnd,
-            L"更新包下载、校验或启动失败。\n\n要在浏览器中打开 Releases 页面手动下载吗？",
-            APP_TITLE, MB_YESNO | MB_ICONWARNING);
-        if (r == IDYES) {
-            ShellExecuteW(NULL, L"open",
-                          L"https://github.com/wangjingye342/OrbitHub/releases",
-                          NULL, NULL, SW_SHOWNORMAL);
-        }
+        reportUpdateFailure(TRUE);
         return 0;
     }
 

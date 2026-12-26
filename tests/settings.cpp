@@ -209,7 +209,7 @@ static void runSettingsTests() {
         {STAB_DISPLAY,SR_SWITCH,412,0,L"切走后自动复制桌面",L"",TRUE,TRUE},
         {STAB_GENERAL,SR_GROUP,0,0,L"应用与更新"},
         {STAB_GENERAL,SR_SWITCH,400,0,L"开机自动启动",L"",TRUE,TRUE},
-        {STAB_GENERAL,SR_ROW,404,0,L"检查更新",L"检查新版",FALSE,TRUE},
+        {STAB_GENERAL,SR_ROW,404,0,L"检查更新",L"",FALSE,TRUE},
         {STAB_GENERAL,SR_ROW,405,0,L"关于 OrbitHub",L"v3.1.0",FALSE,TRUE},
         {STAB_GENERAL,SR_GROUP,0,0,L"配置与诊断"},
         {STAB_GENERAL,SR_ROW,403,0,L"编辑配置文件",L"inputs.ini",FALSE,TRUE},

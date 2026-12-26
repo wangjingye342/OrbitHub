@@ -821,9 +821,12 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     private var verLabel: NSTextField?
     private weak var updateButton: NSButton?
     private var updateProgress: String? { didSet { refreshUpdateButton() } }
+    private var updateCurrentUntil: TimeInterval = 0
 
     private func refreshUpdateButton() {
-        updateButton?.title = updateProgress ?? "检查更新"
+        let current = ProcessInfo.processInfo.systemUptime < updateCurrentUntil
+        updateButton?.title = updateProgress ?? (current ? "已是最新版本" : "检查更新")
+        updateButton?.toolTip = current ? "再次检查更新" : nil
         updateButton?.isEnabled = updateProgress == nil
     }
 
@@ -2414,7 +2417,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     }
 
     @objc private func doUpdate() {
-        guard updateProgress == nil else { return }
+        guard updateProgress == nil, let origin = window else { return }
+        updateCurrentUntil = 0
         NSApp.activate(ignoringOtherApps: true)
         updateProgress = "正在检查…"
         Task { @MainActor [weak self] in
@@ -2423,15 +2427,15 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             var installing = false
             do {
                 let info = try await Update.client.check(current: Update.currentVersion)
-                guard self.window != nil else { return }
-                let alert = NSAlert()
+                guard self.window === origin else { return }
                 guard let info else {
-                    alert.messageText = "已是最新版本"
-                    alert.informativeText = "当前版本 v\(Update.currentVersion)"
-                    alert.addButton(withTitle: "好")
-                    alert.runModal()
+                    self.updateCurrentUntil = ProcessInfo.processInfo.systemUptime + 4.5
+                    DispatchQueue.main.asyncAfter(deadline:.now()+4.5) { [weak self] in
+                        self?.refreshUpdateButton()
+                    }
                     return
                 }
+                let alert = NSAlert()
                 alert.messageText = "发现新版本 v\(info.version)"
                 alert.informativeText = "当前版本 v\(Update.currentVersion)。下载并校验通过后，OrbitHub 将自动更新并重启。"
                 alert.addButton(withTitle: "下载并安装")
@@ -2442,7 +2446,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
                 try await Update.install(info)
                 NSApp.terminate(nil)
             } catch {
-                guard installing || self.window != nil else { return }
+                guard installing || self.window === origin else { return }
                 let alert = NSAlert()
                 alert.messageText = installing ? "更新失败" : "无法检查更新"
                 alert.informativeText = error.localizedDescription

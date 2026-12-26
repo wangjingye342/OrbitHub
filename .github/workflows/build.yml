@@ -282,6 +282,8 @@ jobs:
           if ($LASTEXITCODE) { exit 1 }
           python tests/display-config.py
           if ($LASTEXITCODE) { exit 1 }
+          python tests/update-ui.py
+          if ($LASTEXITCODE) { exit 1 }
           python tests/windows-legacy-update.py
 
       - name: Build
