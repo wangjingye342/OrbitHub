@@ -46,6 +46,7 @@ constexpr UINT frameMessage=WM_APP+0x387;
 constexpr float openMs=210.f,closeMs=140.f,interactiveAt=.96f,dockMs=165.f;
 constexpr UINT edgePollMs=24,edgeDelayMs=58;
 HubTrigger::Preferences trigger;
+HubTrigger::Preferences handoffTrigger(HubTrigger::enumerate,true);
 OrbitMotion::FrameClock frames;
 constexpr float unit=MI_HUB_UNIT, gutter=MI_HUB_LEADING;
 constexpr float minWidth=unit*MI_HUB_MIN_UNITS+MI_HUB_FIXED_WIDTH, height=MI_HUB_BAR_HEIGHT, inviteHeight=206, pad=14, hintSpace=34;
@@ -858,7 +859,7 @@ wstring headerHint() {
         case Remove:return L"移除选中的 "+std::to_wstring(ui.selected.size())+L" 个副本";
         case Storage:return L"查看暂存区";
         case ShelfReturn:return L"返回暂存容量";
-        case Devices:return L"互联与同步";
+        case Devices:return L"设备与同步";
         case Settings:return ui.model.online?L"Orbit Hub 设置  ·  对端在线":L"Orbit Hub 设置  ·  对端离线";
     }
     if(!ui.selected.empty())return L"已选 "+std::to_wstring(ui.selected.size())+L" 项";
@@ -1412,12 +1413,14 @@ HubMenu::Menu actionsFor(int id,const HubSnapshot &model) {
         menu.add(displaySettingsCommand,Icon::Gear,L"显示器设置",{},false,!model.restore);
     } else if(id==ClipHint || (id>=ClipBase && id<PreviewBase) || id==Devices) {
         menu.title=id==Devices?L"设备":L"剪贴板";
-        menu.add(ClipLink,Icon::Link,L"互联与同步");
+        if(id==Devices)menu.add(Devices,Icon::Link,L"设备与同步");
+        else menu.add(ClipLink,Icon::Gear,L"剪贴板与文件");
         menu.add(Layout,Icon::Layout,L"编辑模块布局");
     } else if(ui.tile(id) || id==ShelfHint || id==Empty || id==Browse || id==Back || id==Next || id==Remove) {
         menu.title=L"暂存区";
         menu.add(Browse,Icon::Add,L"添加文件");
         if(!ui.selected.empty())menu.add(Remove,Icon::Remove,L"移除 "+std::to_wstring(ui.selected.size())+L" 个暂存副本");
+        menu.add(ClipLink,Icon::Gear,L"剪贴板与文件");
         menu.add(Layout,Icon::Layout,L"编辑模块布局",{},false,true);
     } else {
         menu.title=L"Orbit Hub";
@@ -1448,7 +1451,8 @@ void menuCommand(int command,const HubSnapshot &model) {
         case Restore:action=HUB_RESTORE;break;
         case Settings:action=HUB_SETTINGS;break;
         case displaySettingsCommand:action=HUB_DISPLAY_SETTINGS;break;
-        case ClipLink:action=HUB_LINK;break;
+        case Devices:action=HUB_LINK;break;
+        case ClipLink:action=HUB_CLIP_SETTINGS;break;
         default:return;
     }
     dismiss(true);ui.action(action,0,&model);
@@ -1806,7 +1810,7 @@ void poll() {
         MONITORINFO m={};m.cbSize=sizeof m;
         if(!mon || !GetMonitorInfoW(mon,&m) ||
            !inTrigger(m.rcMonitor,ui.edge,panelScale(m,monitorDpi(mon)),p,trigger.span(),trigger.depth()) ||
-           !trigger.allowed(mon)) {
+           !trigger.allowed(mon) || HandoffOwnsEdge(mon,&m.rcMonitor,p)) {
             ui.lockout=false;ui.entered=0;return;
         }
         if(ui.lockout)return;
@@ -1857,7 +1861,7 @@ LRESULT CALLBACK panelProc(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
     switch(msg) {
     case WM_DEVICECHANGE:
     case WM_DISPLAYCHANGE:
-        trigger.invalidate();ui.entered=0;ui.recheckTrigger=true;
+        trigger.invalidate();handoffTrigger.invalidate();ui.entered=0;ui.recheckTrigger=true;
         if(msg==WM_DISPLAYCHANGE && ui.hwnd)deskTick(true);
         if(msg==WM_DISPLAYCHANGE && ui.visible && !ui.busy)dismiss(true);
         break;
@@ -1989,7 +1993,7 @@ extern "C" BOOL Hub_Init(HWND owner,HubRead read,HubAction action,HMONITOR (*vis
         ui.dropTarget=SUCCEEDED(RegisterDragDrop(ui.hwnd,target));
         target->Release();
     }
-    ui.share.load();ui.prefs.load();trigger.load();
+    ui.share.load();ui.prefs.load();trigger.load();handoffTrigger.load();
     ui.edge=Edge(pref(L"HubEdge",Off));
     changeShortcut(pref(L"HubShortcut",DWORD(std::size(shortcuts)-1)));
     SetTimer(ui.hwnd,pollTimer,edgePollMs,nullptr);
@@ -2040,24 +2044,23 @@ extern "C" void Hub_ChooseHotkey(HWND owner) {triggerMenu(owner,false);}
 extern "C" void Hub_ChooseEdge(HWND owner) {triggerMenu(owner,true);}
 extern "C" const WCHAR *Hub_SizeName(void) {return trigger.sizeName();}
 extern "C" const WCHAR *Hub_ScreensName(void) {return trigger.screensName();}
+extern "C" const WCHAR *Hub_HandoffScreensName(void) {return handoffTrigger.screensName();}
 extern "C" BOOL Hub_AllowsHandoff(HMONITOR monitor) {
     if(!ui.hwnd || ui.visible || ui.busy || ui.dragging || ui.dropping ||
-       !IsWindowEnabled(ui.owner) || PopupIsOpen() || !trigger.allowed(monitor))return FALSE;
+       !IsWindowEnabled(ui.owner) || PopupIsOpen() || !handoffTrigger.allowed(monitor))return FALSE;
     POINT p;
-    MONITORINFO m={};m.cbSize=sizeof(m);
-    if(!GetCursorPos(&p) || MonitorFromPoint(p,MONITOR_DEFAULTTONULL)!=monitor ||
-       !GetMonitorInfoW(monitor,&m))return FALSE;
-    return ui.edge==Off || !inTrigger(m.rcMonitor,ui.edge,panelScale(m,monitorDpi(monitor)),
-                                      p,trigger.span(),trigger.depth());
+    return GetCursorPos(&p) && MonitorFromPoint(p,MONITOR_DEFAULTTONULL)==monitor;
 }
-static void chooseTrigger(HWND owner,bool screens) {
+static void chooseTrigger(HWND owner,bool screens,bool handoff=false) {
     if(!ui.hwnd || ui.busy || ui.dragging || ui.dropping)return;
     ui.busy=true;
-    if(screens)trigger.chooseScreens(owner);else trigger.chooseSize(owner);
+    if(handoff)handoffTrigger.chooseScreens(owner);
+    else if(screens)trigger.chooseScreens(owner);else trigger.chooseSize(owner);
     ui.recheckTrigger=true;ui.entered=0;ui.busy=false;
 }
 extern "C" void Hub_ChooseSize(HWND owner) {chooseTrigger(owner,false);}
 extern "C" void Hub_ChooseScreens(HWND owner) {chooseTrigger(owner,true);}
+extern "C" void Hub_ChooseHandoffScreens(HWND owner) {chooseTrigger(owner,true,true);}
 extern "C" const WCHAR *Hub_EdgeName(void) {return edgeNames[ui.edge];}
 extern "C" const WCHAR *Hub_Scope(void) {
     if(!ui.hwnd || ui.share.root.empty())return L"暂存目录不可用";

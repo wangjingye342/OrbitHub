@@ -25,7 +25,7 @@ void rejected(Model& dst,const string& data) {
     assert(!dst.receive(data));
     identical(before,dst);
     assert(dst.revision==before.revision && dst.conflict==before.conflict &&
-           dst.peers==before.peers && dst.seen==before.seen);
+           dst.rivals==before.rivals && dst.peers==before.peers && dst.seen==before.seen);
 }
 struct Group {
     Model a=device('a',2,1), b=device('b',3,2), c=device('c',1,3);
@@ -155,6 +155,78 @@ void placement() {
     assert(g.c.route(right,799,300).slot==0 && g.b.route(left,-900,300).slot==0);
 }
 
+void rescale() {
+    auto a=device('a',2,1),b=device('b',1,2);
+    a.changeRole(MI_DESK_HOST,trust);b.changeRole(MI_DESK_FOLLOW,trust);
+    a.own.screens={{0,0,3840,2160}};b.own.screens={{0,0,1920,1080}};
+    assert(a.receive(b.payload()) && a.set(Spatial,{1}) && a.move(1,3840,1530));
+    assert(b.receive(a.payload()) && same(a.boxes()[1],{3840,1530,1920,1080}));
+    auto saved=a.cfg.values[Positions];
+    a.own.screens={{0,0,1920,1080}};
+    assert(b.receive(a.payload()));
+    auto box=a.boxes();
+    assert(Model::touches(box[0],box[1]) && same(box[1],b.boxes()[1]));
+    assert(a.route(right,1919,1079).slot==1 && b.route(left,0,1079-box[1].y).slot==0);
+    assert(a.cfg.values[Positions]==saved);
+    a.own.screens={{0,0,3840,2160}};
+    assert(same(a.boxes()[1],{3840,1530,1920,1080}));
+
+    Group g;
+    assert(g.a.set(Positions,{0,0,2080,0,1280,0}));
+    box=g.a.boxes();
+    assert(box[1].x==2080 && box[2].x==1280); // do not reorder 0-2-1
+    assert(g.a.move(2,0,-600)); // moving the bridge leaves the last box stranded
+    box=g.a.boxes();
+    assert(Model::touches(box[0],box[2]) && Model::touches(box[0],box[1]));
+    for(int i=0;i<3;i++)for(int j=0;j<i;j++)assert(!Model::overlaps(box[i],box[j]));
+}
+
+void admissions() {
+    auto a=device('a',2,1),b=device('b',1,2),c=device('c',3,3);
+    a.changeRole(MI_DESK_HOST,trust);b.changeRole(MI_DESK_FOLLOW,trust);
+    c.changeRole(MI_DESK_FOLLOW,trust);
+    assert(a.receive(b.payload()) && b.receive(a.payload()));
+    // While B was offline it edited the two-computer layout. The host
+    // admitted C at a lower logical timestamp than B's count edit.
+    assert(b.set(Count,{3}) && b.set(Count,{2}) && b.set(Limit,{50}));
+    assert(a.receive(c.payload()) && c.receive(a.payload()));
+    assert(b.cfg.stamps[Count]>a.cfg.stamps[Count]);
+    assert(b.receive(a.payload()) && b.get(Count)==3 && b.cfg.slot(c.own.id)==2);
+    Message joined;
+    assert(joined.decode(b.payload()));
+    assert(a.receive(b.payload()) && c.receive(b.payload()));
+    identical(a,b);identical(b,c);
+    assert(a.get(Limit)==50 && !a.set(Count,{2}));
+
+    // Accidentally choosing Create on a third machine must not require
+    // resetting the owner or replacing the existing follower's identity.
+    c.changeRole(MI_DESK_HOST,trust);
+    assert(!a.receive(c.payload()) && !b.receive(c.payload()));
+    assert(!c.receive(a.payload()) && a.conflict && b.conflict && c.conflict);
+    rejected(a,b.payload()); // a heartbeat cannot resolve the wrong creator
+    auto before=a;
+    a.changeRole(MI_DESK_HOST,trust);
+    identical(before,a);
+    assert(!a.conflict && !a.receive(c.payload()) && a.conflict);
+    c.changeRole(MI_DESK_FOLLOW,trust);
+    assert(a.receive(c.payload()) && !a.conflict && a.editable());
+    assert(c.receive(a.payload()) && c.self()==2);
+    // B missed the introduction but sees C's joined snapshot.
+    assert(b.receive(c.payload()) && !b.conflict && b.editable());
+    identical(a,b);identical(b,c);
+
+    // Two initial creators, one without any previously allocated slots.
+    auto x=device('a',2,1),y=device('b',1,2),z=device('c',3,3);
+    for(auto p:{&x,&y,&z})p->changeRole(MI_DESK_HOST,trust);
+    assert(!x.receive(y.payload()) && !x.receive(z.payload()) && x.rivals.size()==2);
+    y.changeRole(MI_DESK_FOLLOW,trust);
+    assert(!x.receive(y.payload()) && x.conflict && x.rivals.size()==1);
+    z.changeRole(MI_DESK_FOLLOW,trust);
+    assert(x.receive(z.payload()) && !x.conflict && x.receive(y.payload()));
+    assert(y.receive(x.payload()) && z.receive(x.payload()));
+    identical(x,y);identical(y,z);
+}
+
 void merge() {
     Group g;
     auto old=g.a.payload();
@@ -232,6 +304,8 @@ void rejection() {
 int main() {
     routing();
     placement();
+    rescale();
+    admissions();
     merge();
     rejection();
     std::cout<<"Desktop model: host seeding, three-device routes, display placement, concurrent edits, reconnect and rejection passed.\n";

@@ -13,6 +13,7 @@ const char* mi_desk_name(int slot){
     const char *names[]={"Studio-PC","MacBook Pro","办公室"};
     return names[slot];
 }
+int mi_desk_member(int i){return i>=0 && i<3;}
 int mi_desk_online(int slot){return slot<2;}
 int mi_desk_channel(int slot,int kind){return channels[slot][kind-1];}
 int mi_desk_set_channel(int slot,int kind,int value){
@@ -87,19 +88,15 @@ int main() {
     g_set.tab=STAB_LINK;
     g_set.tabPosition=STAB_LINK;
     SetRow rows[]={
-        {STAB_LINK,SR_GROUP,0,0,L"自动连接"},
-        {STAB_LINK,SR_SWITCH,0,0,L"启用局域网联动",L"",TRUE,TRUE},
-        {STAB_LINK,SR_ROW,0,0,L"共享显示器",L"主显示器 · LHC907D",FALSE,TRUE},
-        {STAB_LINK,SR_GROUP,0,0,L"连接状态"},
-        {STAB_LINK,SR_ROW,0,0,L"对端状态",L"在线 · 192.0.2.11"},
-        {STAB_LINK,SR_ROW,0,0,L"本机地址",L"192.0.2.10:47823"},
-        {STAB_LINK,SR_ROW,0,0,L"忘记此电脑",L"同时关闭联动",FALSE,TRUE},
-        {STAB_LINK,SR_GROUP,0,0,L"剪贴板同步",L"两台电脑都需开启对应类型"},
-        {STAB_LINK,SR_SWITCH,415,0,L"同步图片",L"仅同步开启后新复制的图片",TRUE,TRUE},
-        {STAB_LINK,SR_SWITCH,417,0,L"同步文本",L"仅纯文本，最多 1 MB，可能包含密码和验证码",FALSE,TRUE},
-        {STAB_LINK,SR_SWITCH,418,0,L"同步文件",L"合计 50 MB 以内自动发送，超出需确认。暂存 24 小时。",FALSE,TRUE},
-        {STAB_LINK,SR_ROW,416,0,L"单张图片上限",L"30 MB",FALSE,TRUE},
-        {STAB_LINK,SR_ROW,0,0,L"同步状态",L"等待复制内容"}
+        {STAB_LINK,SR_GROUP,0,0,L"局域网联动"},
+        {STAB_LINK,SR_SWITCH,401,0,L"连接另一台电脑",L"在线 · 192.0.2.11",TRUE,TRUE},
+        {STAB_LINK,SR_ROW,410,0,L"共享显示器",L"泰坦军团 · LHC907D",FALSE,TRUE},
+        {STAB_CLIP,SR_GROUP,0,0,L"剪贴板同步",L"在两台电脑上分别开启"},
+        {STAB_CLIP,SR_SWITCH,415,0,L"同步图片",L"仅同步开启后新复制的图片",TRUE,TRUE},
+        {STAB_CLIP,SR_SWITCH,417,0,L"同步文本",L"仅纯文本，最多 1 MB，可能包含密码和验证码",FALSE,TRUE},
+        {STAB_CLIP,SR_SWITCH,418,0,L"同步文件",L"合计 50 MB 以内自动发送，超出需确认。暂存 24 小时。",FALSE,TRUE},
+        {STAB_CLIP,SR_ROW,416,0,L"单张图片上限",L"30 MB",FALSE,TRUE},
+        {STAB_CLIP,SR_ROW,0,0,L"同步状态",L"等待复制内容"}
     };
     g_set.n=sizeof rows/sizeof rows[0];
     memcpy(g_set.rows,rows,sizeof rows);
@@ -112,42 +109,54 @@ int main() {
     };
     const WCHAR ready[]=L"鼠标 2 · 键盘 1 已就绪";
     const HubHandoffView defaults={0,1,ready,0,1,0,1,L"Ctrl",L"Ctrl + Alt + K",2,3,1,1,
-        L"2 台在线 · 任意设备均可编辑",L"本机 2 → B 1 → C 3",L"本机 1 → B 2 → C 3"};
+        L"2 台在线 · 任意设备均可编辑",L"本机 2 → B 1 → C 3",L"本机 1 → B 2 → C 3",L"泰坦军团"};
     const HubHandoffView modes={1,1,ready,4,1,2,1,L"Ctrl",L"鼠标中键",2,2,0,1,
         L"2 台在线 · 任意设备均可编辑",L"本机 2 → 对端 1",L"本机 1 → 对端 2"};
     g_set.n += hubRows(defaults);
     int afterHub = g_set.n;
-    // Eight displays use 20 rows. LAN and general use another 13 and 8.
     assert(afterHub-hub+20+13+8<=SETTINGS_MAX_ROWS);
-    assert(g_set.rows[hub+1].id == SID_LAYOUT && g_set.rows[hub+1].enabled);
-    assert(g_set.rows[hub+3].id==SID_EDGE && g_set.rows[hub+4].id==SID_TRIGGER_SIZE);
-    assert(g_set.rows[hub+5].id==SID_TRIGGER_SCREENS && SID_HUB_OPEN==422);
-    assert(!wcscmp(g_set.rows[hub+4].value,L"标准 · 240 × 7"));
-    assert(!wcscmp(g_set.rows[hub+5].value,L"全部屏幕"));
-    assert(g_set.rows[hub+7].id==SID_HANDOFF_ROLE && !wcscmp(g_set.rows[hub+7].value,L"创建配置"));
-    assert(g_set.rows[hub+8].id==SID_HANDOFF_DESK && wcsstr(g_set.rows[hub+8].value,L"3 台电脑"));
-    assert(g_set.rows[hub+9].kind==SR_GROUP);
-    assert(g_set.rows[hub+12].id==SID_HANDOFF_KEYBOARD && !wcscmp(g_set.rows[hub+12].value,L"K380"));
-    assert(g_set.rows[hub+10].id==SID_HANDOFF && g_set.rows[hub+10].kind==SR_SWITCH);
-    assert(!g_set.rows[hub+10].on && !wcsstr(g_set.rows[hub+10].value,L"Ctrl + Alt + K"));
-    assert(g_set.rows[hub+11].id==SID_HANDOFF_MOUSE && !wcscmp(g_set.rows[hub+11].value,L"MX Vertical"));
-    assert(g_set.rows[hub+13].id==SID_HANDOFF_MOUSE_CHANNEL && !wcscmp(g_set.rows[hub+13].label,L"鼠标通道"));
-    assert(g_set.rows[hub+14].id==SID_HANDOFF_KEYBOARD_CHANNEL && !wcscmp(g_set.rows[hub+14].label,L"键盘通道"));
-    assert(!wcscmp(g_set.rows[hub+13].value,L"本机 2 → B 1 → C 3"));
-    assert(!wcscmp(g_set.rows[hub+14].value,L"本机 1 → B 2 → C 3"));
-    assert(g_set.rows[hub+15].id==SID_HANDOFF_PROBE && !wcscmp(g_set.rows[hub+15].value,ready));
-    assert(g_set.rows[hub+16].kind==SR_GROUP && !wcscmp(g_set.rows[hub+16].label,L"切换方式"));
-    assert(g_set.rows[hub+17].id==SID_HANDOFF_EDGE && !wcscmp(g_set.rows[hub+17].value,L"关闭"));
-    assert(g_set.rows[hub+18].id==SID_HANDOFF_DWELL && !wcscmp(g_set.rows[hub+18].value,L"180 毫秒"));
-    assert(g_set.rows[hub+19].id==SID_HANDOFF_CHORD_EDGE && !wcscmp(g_set.rows[hub+19].value,L"关闭"));
-    assert(g_set.rows[hub+20].id==SID_HANDOFF_CHORD_KEY && !wcscmp(g_set.rows[hub+20].value,L"Ctrl"));
-    assert(g_set.rows[hub+21].id==SID_HANDOFF_DIRECT && g_set.rows[hub+21].kind==SR_SWITCH && g_set.rows[hub+21].on);
-    assert(g_set.rows[hub+22].id==SID_HANDOFF_DIRECT_KEY && !wcscmp(g_set.rows[hub+22].value,L"Ctrl + Alt + K"));
-    for(int i=hub+7;i<=hub+22;++i)if(g_set.rows[i].kind!=SR_GROUP)
-        assert(g_set.rows[i].enabled && g_set.rows[i].id>=SID_HANDOFF && g_set.rows[i].id<SID_HANDOFF_END);
-    for(int i=hub;i<afterHub;++i)if(g_set.rows[i].id)
-        for(int j=0;j<i;++j)assert(g_set.rows[i].id!=g_set.rows[j].id);
+    for(int i=0;i<3;i++){
+        const SetRow &member=g_set.rows[afterHub-3+i];
+        assert(member.member==i+1 && member.tab==STAB_LINK && !member.id && !member.enabled);
+        assert(member.on==(i<2));
+    }
+    // Each command has just one destination. Assertions stay independent
+    // of row order, so moving a group does not weaken a routing check.
+    auto row=[&](int command)->const SetRow&{
+        int at=-1;
+        for(int i=hub;i<afterHub;i++)if(g_set.rows[i].id==command){assert(at==-1);at=i;}
+        assert(at>=0 && g_set.rows[at].enabled);
+        return g_set.rows[at];
+    };
+    for(int id:{SID_LAYOUT,SID_EDGE,SID_TRIGGER_SIZE,SID_TRIGGER_SCREENS,SID_HUB_OPEN,SID_HUB_CLASSIC,SID_HOTKEY})
+        assert(row(id).tab==STAB_HUB);
+    assert(SID_HUB_OPEN==422 && !wcscmp(row(SID_TRIGGER_SIZE).value,L"标准 · 240 × 7"));
+    assert(!wcscmp(row(SID_TRIGGER_SCREENS).value,L"全部屏幕"));
+    assert(row(SID_HANDOFF_ROLE).tab==STAB_LINK && !wcscmp(row(SID_HANDOFF_ROLE).value,L"创建配置"));
+    assert(row(SID_SHELF).tab==STAB_CLIP);
+    for(int id:{SID_HANDOFF_DESK,SID_HANDOFF_SCREENS,SID_HANDOFF_MOUSE,SID_HANDOFF_KEYBOARD,
+                SID_HANDOFF_PROBE,SID_HANDOFF_EDGE,SID_HANDOFF_DWELL,SID_HANDOFF_CHORD_EDGE,
+                SID_HANDOFF_CHORD_KEY,SID_HANDOFF_DIRECT,SID_HANDOFF_DIRECT_KEY,SID_HANDOFF})
+        assert(row(id).tab==STAB_HANDOFF);
+    assert(wcsstr(row(SID_HANDOFF_DESK).value,L"3 台"));
+    assert(!wcscmp(row(SID_HANDOFF_SCREENS).value,L"泰坦军团"));
+    assert(!wcscmp(row(SID_HANDOFF_KEYBOARD).value,L"K380"));
+    assert(!wcscmp(row(SID_HANDOFF_MOUSE).value,L"MX Vertical"));
+    assert(wcsstr(row(SID_HANDOFF_MOUSE).detail,L"本机 2 → B 1 → C 3"));
+    assert(wcsstr(row(SID_HANDOFF_KEYBOARD).detail,L"本机 1 → B 2 → C 3"));
+    assert(row(SID_HANDOFF).kind==SR_SWITCH && !row(SID_HANDOFF).on);
+    assert(!wcscmp(row(SID_HANDOFF_PROBE).value,ready));
+    assert(!wcscmp(row(SID_HANDOFF_EDGE).value,L"关闭"));
+    assert(!wcscmp(row(SID_HANDOFF_DWELL).value,L"180 毫秒"));
+    assert(!wcscmp(row(SID_HANDOFF_CHORD_EDGE).value,L"关闭"));
+    assert(!wcscmp(row(SID_HANDOFF_CHORD_KEY).value,L"Ctrl"));
+    assert(row(SID_HANDOFF_DIRECT).kind==SR_SWITCH && row(SID_HANDOFF_DIRECT).on);
+    assert(!wcscmp(row(SID_HANDOFF_DIRECT_KEY).value,L"Ctrl + Alt + K"));
     const SetRow other[] = {
+        {STAB_LINK,SR_GROUP,0,0,L"连接诊断"},
+        {STAB_LINK,SR_ROW,0,0,L"本机地址",L"192.0.2.10:47823"},
+        {STAB_LINK,SR_ROW,0,0,L"对端版本",L"v3.1.0-beta.1"},
+        {STAB_LINK,SR_ROW,413,0,L"忘记配对",L"同时关闭联动",FALSE,TRUE},
         {STAB_DISPLAY,SR_GROUP,0,0,L"显示器与本机端口"},
         {STAB_DISPLAY,SR_ROW,100,0,L"显示器 1 名称",L"泰坦军团",FALSE,TRUE},
         {STAB_DISPLAY,SR_ROW,200,0,L"本机连接端口",L"DP",FALSE,TRUE},
@@ -159,10 +168,9 @@ int main() {
         {STAB_GENERAL,SR_GROUP,0,0,L"应用与更新"},
         {STAB_GENERAL,SR_SWITCH,400,0,L"开机自动启动",L"",TRUE,TRUE},
         {STAB_GENERAL,SR_ROW,404,0,L"检查更新",L"检查新版",FALSE,TRUE},
-        {STAB_GENERAL,SR_ROW,405,0,L"关于 OrbitHub",L"v3.0.0",FALSE,TRUE},
+        {STAB_GENERAL,SR_ROW,405,0,L"关于 OrbitHub",L"v3.1.0-beta.1",FALSE,TRUE},
         {STAB_GENERAL,SR_GROUP,0,0,L"配置与诊断"},
         {STAB_GENERAL,SR_ROW,403,0,L"编辑配置文件",L"inputs.ini",FALSE,TRUE},
-        {STAB_GENERAL,SR_ROW,0,0,L"对端版本",L"v3.0.0"},
         {STAB_GENERAL,SR_ROW,406,0,L"调试日志",L"点击打开",FALSE,TRUE}
     };
     assert(g_set.n + sizeof other / sizeof other[0] <= MAX_ROWS);
@@ -187,163 +195,93 @@ int main() {
     g_set.tab=STAB_LINK;
     computeSize();
     assert(h<=S(720));
-    for(int i=8;i<=10;i++) {
-        const RECT r=g_set.rowDip[i];
-        assert(r.bottom-r.top>H_ROW && g_set.rowDip[i+1].top==r.bottom);
-        assert(hitRow(NULL,S(r.right-30),S((r.top+r.bottom)/2))==i);
-    }
-    assert(S(g_set.rowDip[12].bottom+PAD_BOT)<=h+1);
-    Bitmap canvas(g_set.w,h,PixelFormat32bppPARGB);
-    {
-        Graphics g(&canvas);
-        drawSettings(g,g_set.w,h,g_set.scale);
-    }
     CLSID png={0x557cf406,0x1a04,0x11d3,{0x9a,0x73,0,0,0xf8,0x1e,0xf3,0x2e}};
     testDesk(png);
-    assert(canvas.Save(L"settings.png",&png,NULL)==Ok);
-    g_set.tab=STAB_HUB;
-    g_set.tabPosition=STAB_HUB;
-    computeSize();
-    int last=-1;
-    for(int next=nextFocus(-1,1);next>=0;next=nextFocus(last,1)) {
-        assert(next>last && g_set.rows[next].enabled && g_set.rows[next].tab==STAB_HUB);
-        assert(nextFocus(next,-1)==last);
-        last=next;
+    members=3;me=0;
+    const WCHAR *slugs[]={L"devices",L"handoff",L"display",L"clip",L"hub",L"general"};
+    static_assert(_countof(slugs)==TAB_COUNT);
+    for(float scale:{1.f,1.25f,1.5f,2.f}){
+        g_set.scale=scale;
+        g_set.maxHeight=0;
+        for(BOOL dark:{TRUE,FALSE})for(int tab=0;tab<TAB_COUNT;tab++){
+            g_set.tab=tab;g_set.tabPosition=float(tab);g_set.offset=g_set.targetOffset=0;
+            g_set.th.dark=dark;
+            computeSize();
+            assert(g_set.w==S(SET_W) && g_set.h<=S(PAGE_H)+1);
+            assert((g_set.maxOffset>0)==(tab==STAB_HANDOFF));
+            assert(hitRow(NULL,S(500),S(TITLE_H-1))==-1);
+            int last=-1;
+            for(int next=nextFocus(-1,1);next>=0;next=nextFocus(last,1)){
+                assert(next>last && g_set.rows[next].enabled && g_set.rows[next].tab==tab);
+                assert(nextFocus(next,-1)==last);
+                last=next;
+            }
+            assert(last!=-1 && nextFocus(g_set.n,-1)==last);
+            auto paintPage=[&](const WCHAR* suffix){
+                if(scale>1 && !dark)return;
+                Bitmap b(g_set.w,g_set.h,PixelFormat32bppPARGB);
+                {Graphics g(&b);drawSettings(g,g_set.w,g_set.h,scOf(NULL));}
+                WCHAR file[96];
+                swprintf(file,96,L"settings-%ls-%ls-%d%ls.png",slugs[tab],dark?L"dark":L"light",int(scale*100),suffix);
+                assert(b.Save(file,&png,NULL)==Ok);
+            };
+            paintPage(L"");
+            if(g_set.maxOffset>0){
+                g_set.targetOffset=g_set.maxOffset;
+                assert(advanceSettings(16) && g_set.offset>0 && g_set.offset<g_set.maxOffset);
+                assert(!advanceSettings(1000) && g_set.offset==g_set.maxOffset);
+                assert(fabsf(scrollThumb().GetBottom()-TITLE_H-g_set.viewportHeight)<.01f);
+                paintPage(L"-scroll");
+                movePage(NULL,0);
+            }
+            for(int i=0;i<g_set.n;i++)if(g_set.rowVis[i] && g_set.rows[i].kind!=SR_GROUP){
+                g_set.focusRow=i;
+                revealFocus(NULL);
+                auto r=g_set.rowDip[i];
+                assert(r.top-g_set.offset>=TITLE_H && r.bottom-g_set.offset<=TITLE_H+g_set.viewportHeight);
+                assert(hitRow(NULL,S(r.right-20),S((r.top+r.bottom)/2-g_set.offset))==i);
+                if(g_set.rows[i].detail[0])assert(r.bottom-r.top>H_ROW);
+                const float offset=g_set.offset;
+                computeSize();
+                assert(g_set.offset==offset && g_set.targetOffset==offset);
+            }
+            g_set.focusRow=-1;
+        }
     }
-    assert(last==afterHub-1 && nextFocus(g_set.n,-1)==last);
-    assert(g_set.h==h && g_set.maxOffset>0);
-    assert(g_set.rowDip[hub+13].bottom==g_set.rowDip[hub+14].top);
-    assert(S(g_set.rowDip[hub+12].bottom)<=h); // Both model pickers are visible.
-    assert(hitRow(NULL,S(500),S(TITLE_H-1))==-1);
-    {
-        Graphics g(&canvas);
-        drawSettings(g,g_set.w,h,g_set.scale);
-    }
-    assert(canvas.Save(L"settings-hub.png",&png,NULL)==Ok);
     assert(hubRows({1,3,L"检测中…",1,3,3,0,L"鼠标侧键",L"F8",4,2,0,2,
         L"2 台在线",L"本机 1 → 对端 2",L"本机 2 → 对端 1"})==afterHub-hub);
-    assert(!wcscmp(g_set.rows[hub+12].value,L"MX Keys"));
-    assert(g_set.rows[hub+10].on && !wcscmp(g_set.rows[hub+11].value,L"MX Master 3"));
-    assert(!wcscmp(g_set.rows[hub+13].value,L"本机 1 → 对端 2"));
-    assert(!wcscmp(g_set.rows[hub+14].value,L"本机 2 → 对端 1"));
-    assert(wcsstr(g_set.rows[hub+17].value,L"左边缘") && wcsstr(g_set.rows[hub+19].value,L"上边缘"));
-    assert(!wcscmp(g_set.rows[hub+18].value,L"500 毫秒") && !wcscmp(g_set.rows[hub+20].value,L"鼠标侧键"));
-    assert(!g_set.rows[hub+21].on && g_set.rows[hub+22].enabled && !wcscmp(g_set.rows[hub+22].value,L"F8"));
+    assert(!wcscmp(row(SID_HANDOFF_KEYBOARD).value,L"MX Keys"));
+    assert(row(SID_HANDOFF).on && !wcscmp(row(SID_HANDOFF_MOUSE).value,L"MX Master 3"));
+    assert(wcsstr(row(SID_HANDOFF_MOUSE).detail,L"本机 1 → 对端 2"));
+    assert(wcsstr(row(SID_HANDOFF_KEYBOARD).detail,L"本机 2 → 对端 1"));
+    assert(wcsstr(row(SID_HANDOFF_EDGE).value,L"左边缘") && wcsstr(row(SID_HANDOFF_CHORD_EDGE).value,L"上边缘"));
+    assert(!wcscmp(row(SID_HANDOFF_DWELL).value,L"500 毫秒") && !wcscmp(row(SID_HANDOFF_CHORD_KEY).value,L"鼠标侧键"));
+    assert(!row(SID_HANDOFF_DIRECT).on && !wcscmp(row(SID_HANDOFF_DIRECT_KEY).value,L"F8"));
     assert(handoffDwellIndex(0)==0 && handoffDwellIndex(2)==2 && handoffDwellIndex(4)==1);
     assert(handoffEdgeIndex(-1)==0 && handoffEdgeIndex(5)==0);
     auto mapped=modes;mapped.mapped=1;
     assert(hubRows(mapped)==afterHub-hub);
-    assert(!wcscmp(g_set.rows[hub+17].value,L"按屏幕摆放") && !wcscmp(g_set.rows[hub+19].value,L"按屏幕摆放"));
+    assert(!wcscmp(row(SID_HANDOFF_EDGE).value,L"按屏幕摆放") && !wcscmp(row(SID_HANDOFF_CHORD_EDGE).value,L"按屏幕摆放"));
     assert(hubRows(modes)==afterHub-hub);
-    assert(!wcscmp(g_set.rows[hub+13].value,L"本机 2 → 对端 1"));
-    assert(!wcscmp(g_set.rows[hub+14].value,L"本机 1 → 对端 2"));
-    assert(!wcscmp(g_set.rows[hub+15].value,ready));
-    assert(wcsstr(g_set.rows[hub+17].value,L"下边缘") && wcsstr(g_set.rows[hub+19].value,L"右边缘"));
-    assert(!wcscmp(g_set.rows[hub+20].value,L"Ctrl") && !wcscmp(g_set.rows[hub+22].value,L"鼠标中键"));
-    computeSize();
-    auto renderModes=[&](Bitmap &view,const WCHAR *path) {
-        movePage(NULL,float(g_set.rowDip[hub+11].top-TITLE_H-PAD_TOP));
-        const float offset=g_set.offset,scale=scOf(NULL);
-        assert(offset>0 && offset<g_set.maxOffset);
-        computeSize(); // A settings refresh must preserve the visible mode rows.
-        assert(g_set.offset==offset && g_set.targetOffset==offset);
-        for(int i=hub+11;i<=hub+22;++i) {
-            const RECT r=g_set.rowDip[i];
-            assert(r.top-offset>=TITLE_H && r.bottom-offset<=TITLE_H+g_set.viewportHeight);
-            const int y=int(((r.top+r.bottom)/2-offset)*scale);
-            assert(hitRow(NULL,int((r.right-25)*scale),y)==(g_set.rows[i].kind==SR_GROUP ? -1 : i));
+    assert(wcsstr(row(SID_HANDOFF_EDGE).value,L"下边缘") && wcsstr(row(SID_HANDOFF_CHORD_EDGE).value,L"右边缘"));
+    assert(!wcscmp(row(SID_HANDOFF_CHORD_KEY).value,L"Ctrl") && !wcscmp(row(SID_HANDOFF_DIRECT_KEY).value,L"鼠标中键"));
+    // Short work areas retain readable text and use the actual fitted scale.
+    for(int area:{400,600,720}){
+        g_set.maxHeight=area;
+        g_set.scale=1.5f;
+        g_set.tab=STAB_HANDOFF;computeSize();
+        assert(g_set.h<=area);
+        const float sc=scOf(NULL);
+        for(float y=0;y<g_set.maxOffset;y+=23.5f) {
+            movePage(NULL,y);
+            assert(hitRow(NULL,int(500*sc),int((TITLE_H-1)*sc))==-1);
+            for(int i=hub;i<afterHub;++i)if(g_set.rowVis[i]){
+                const RECT r=g_set.rowDip[i];
+                if(r.top-y<TITLE_H || r.bottom-y>TITLE_H+g_set.viewportHeight)continue;
+                const int pos=int(((r.top+r.bottom)/2-y)*sc);
+                assert(hitRow(NULL,int((r.right-25)*sc),pos)==(g_set.rows[i].kind==SR_GROUP ? -1 : i));
+            }
         }
-        {
-            Graphics g(&view);
-            drawSettings(g,g_set.w,g_set.h,scale);
-        }
-        assert(view.Save(path,&png,NULL)==Ok);
-        movePage(NULL,0);
-    };
-    renderModes(canvas,L"settings-hub-modes.png");
-    g_set.targetOffset=g_set.maxOffset;
-    assert(advanceSettings(16) && g_set.offset>0 && g_set.offset<g_set.maxOffset);
-    assert(!advanceSettings(1000) && g_set.offset==g_set.maxOffset);
-    assert(hitRow(NULL,S(500),S(TITLE_H-1))==-1);
-    assert(S(g_set.rowDip[afterHub-1].bottom+PAD_BOT-g_set.offset)<=h+1);
-    assert(fabsf(scrollThumb().GetBottom()-TITLE_H-g_set.viewportHeight)<.01f);
-    {
-        Graphics g(&canvas);
-        drawSettings(g,g_set.w,h,g_set.scale);
-    }
-    assert(canvas.Save(L"settings-hub-scroll.png",&png,NULL)==Ok);
-    for (int i=hub;i<afterHub;++i) {
-        const SetRow &entry=g_set.rows[i];
-        if (entry.kind==SR_GROUP) continue;
-        const RECT r=g_set.rowDip[i];
-        g_set.focusRow=i;
-        revealFocus(NULL);
-        assert(r.top-g_set.offset>=TITLE_H && r.bottom-g_set.offset<=TITLE_H+g_set.viewportHeight);
-        assert(hitRow(NULL,S(r.right-20),S((r.top+r.bottom)/2-g_set.offset))==i);
-        assert((entry.id!=0)==!!entry.enabled);
-        if (entry.detail[0]) assert(r.bottom-r.top>H_ROW);
-    }
-    g_set.focusRow=-1;
-    for (int t : {STAB_DISPLAY,STAB_GENERAL}) {
-        g_set.tab=t;
-        g_set.tabPosition=(float)t;
-        computeSize();
-        {
-            Graphics g(&canvas);
-            drawSettings(g,g_set.w,h,g_set.scale);
-        }
-        assert(canvas.Save(t==STAB_DISPLAY ? L"settings-display.png" : L"settings-general.png",&png,NULL)==Ok);
-    }
-    g_set.tab=STAB_LINK;
-    g_set.maxHeight=600;
-    computeSize();
-    assert(g_set.h<=600);
-    assert((g_set.rowDip[12].bottom+PAD_BOT)*g_set.w/SET_W<=g_set.h);
-    const float sc=scOf(NULL);
-    for(int i=0;i<g_set.n;i++) if(g_set.rowVis[i] && g_set.rows[i].kind!=SR_GROUP) {
-        const RECT r=g_set.rowDip[i];
-        assert(hitRow(NULL,(int)((r.right-25)*sc),(int)((r.top+r.bottom)*sc/2))==i);
-    }
-    // A height-constrained window uses the fitted width for hit testing, even
-    // halfway through a scroll. The fixed header is never a clickable row.
-    g_set.tab=STAB_HUB;
-    computeSize();
-    for(float y=0;y<g_set.maxOffset;y+=23.5f) {
-        movePage(NULL,y);
-        assert(hitRow(NULL,int(500*sc),int((TITLE_H-1)*sc))==-1);
-        for(int i=hub;i<afterHub;++i) {
-            const RECT r=g_set.rowDip[i];
-            if(r.top-y<TITLE_H || r.bottom-y>TITLE_H+g_set.viewportHeight)continue;
-            const int pos=int(((r.top+r.bottom)/2-y)*sc);
-            assert(hitRow(NULL,int((r.right-25)*sc),pos)==(g_set.rows[i].kind==SR_GROUP ? -1 : i));
-        }
-    }
-    g_set.tab=STAB_LINK;
-    for(BOOL dark : {TRUE,FALSE}) {
-        g_set.th.dark=dark;
-        g_set.tabPosition=STAB_LINK;
-        g_set.scale=1.f;
-        g_set.maxHeight=680;
-        computeSize();
-        assert(g_set.w==SET_W && g_set.h<=680);
-        Bitmap native(g_set.w,g_set.h,PixelFormat32bppPARGB);
-        {
-            Graphics g(&native);
-            drawSettings(g,g_set.w,g_set.h,scOf(NULL));
-        }
-        assert(native.Save(dark?L"settings-dark.png":L"settings-light.png",&png,NULL)==Ok);
-        g_set.tab=STAB_HUB;
-        g_set.tabPosition=STAB_HUB;
-        computeSize();
-        assert(g_set.offset==0 && g_set.maxOffset>0 && g_set.w==SET_W && g_set.h==PAGE_H);
-        {
-            Graphics g(&native);
-            drawSettings(g,g_set.w,g_set.h,scOf(NULL));
-        }
-        assert(native.Save(dark?L"settings-hub-dark.png":L"settings-hub-light.png",&png,NULL)==Ok);
-        renderModes(native,dark?L"settings-hub-modes-dark.png":L"settings-hub-modes-light.png");
-        g_set.tab=STAB_LINK;
-        computeSize();
     }
     const WCHAR *choices[]={L"10 MB",L"30 MB",L"50 MB"};
     g_pick.n=3;

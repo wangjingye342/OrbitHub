@@ -139,16 +139,25 @@ int main(){
     SendMessageW(ctl.receiver,WM_HOTKEY,shortcut,0);assert(!ctl.releaseBy);
     simulated={0,2,1};
     auto screen=(HMONITOR)1;
+    ctl.cooldown=0;
     auto hit=[&](int i,int y,ULONGLONG t){pointer={700,y};edges(screen,desktop[i],pointer,t);};
-    hit(1,500,10);hit(1,1079,100);hit(1,1079,200); // internal seam
+    auto owns=[&](int i,int y){return !!HandoffOwnsEdge(screen,&desktop[i],{700,y});};
+    hit(1,500,10);assert(!owns(1,1079));hit(1,1079,100);hit(1,1079,200); // internal seam
     assert(!ctl.worker && !ctl.releaseBy);
-    hit(2,1800,300);hit(2,2159,350);hit(2,2159,449);assert(!ctl.worker);
+    hit(2,1800,300);
+    assert(owns(2,2159) && !owns(2,2158));
+    mockDown[VK_LBUTTON]=true;assert(!owns(2,2159));mockDown[VK_LBUTTON]=false;
+    allowed=false;assert(!owns(2,2159));allowed=true;
+    route.slot=-1;assert(!owns(2,2159));route.slot=1;
+    hit(2,2159,350);hit(2,2159,449);assert(!ctl.worker);
     hit(2,2159,450);drain();assert(calls==4 && tips==2);
     allowed=false;hit(2,1600,500);hit(2,2159,600);hit(2,2159,750);
     assert(!ctl.worker);allowed=true;
     ctl.cooldown=0;
     auto now=GetTickCount64();
-    hit(0,-500,now);hit(0,-800,now+10);hit(0,-800,now+200);
+    hit(0,-500,now);assert(!owns(0,-800));
+    pressed=true;assert(owns(0,-800));pressed=false;
+    hit(0,-800,now+10);hit(0,-800,now+200);
     assert(!ctl.worker && !ctl.releaseBy);
     pressed=true;hit(0,-800,now+210);hit(0,-800,now+260);
     assert(!ctl.releaseBy && !ctl.worker); // bare arrival, then Ctrl+C
@@ -190,6 +199,7 @@ int main(){
     sample();drain();assert(calls==8);
     keyChoice=VK_F16;HandoffRecord(win,1);assert(!rawMouse && bound);
     HandoffTriggers(win,3,0,0);HandoffConfigure(win,1,0);
+    hit(0,-500,GetTickCount64());assert(!owns(0,-800));
     assert(!bound && !rawMouse && !HandoffEdge() && !HandoffChordEdge() && !HandoffDirect());
     assert(ctl.options.directKey.key==VK_F16 && ctl.options.chordKey.key==VK_XBUTTON2);
     for(UINT vk=0;vk<258;vk++){
@@ -206,6 +216,7 @@ int main(){
     triggers={Top,0,1,0,1,14,3};
     HandoffDeskTick();HandoffDeskDwell(0);
     assert(!bound && !HandoffEnabled() && HandoffEdge()==Top && HandoffDwell()==0);
+    hit(0,-500,GetTickCount64());assert(!owns(0,-800));
     assert(ctl.options.directKey.key=='K' && ctl.options.directKey.mods==(MOD_CONTROL|MOD_ALT));
     triggers.directKey=0x1009;
     HandoffDeskTick();
@@ -218,7 +229,7 @@ int main(){
     assert(!ctl.worker && calls==9);
     hit(1,500,300);hit(1,1079,320);hit(1,1079,440); // local seam
     assert(!ctl.worker && calls==9);
-    hit(2,1800,500);hit(2,2159,520);hit(2,2159,625);drain();
+    hit(2,1800,500);assert(owns(2,2159));hit(2,2159,520);hit(2,2159,625);drain();
     assert(calls==10 && sendMode && mouseTo==3 && keyboardTo==1 && keyboardModel==MI_MX_KEYS);
     assert(!wcscmp(HandoffStatus(),L"已发送 · 鼠标 3 · 键盘 1"));
     ctl.cooldown=0;

@@ -81,12 +81,25 @@ int main() {
     p.load();assert(p.span()==520 && p.depth()==18);
     for(int i=0;i<10;i++)assert(p.allowed(monitor(1))&&!p.allowed(monitor(2))&&p.allowed(monitor(3)));
     assert(scans==1 && wcsstr(p.screensName(),L"2 块"));
+    // Toolbar and device handoff use stable display IDs but independent
+    // selections. Either selection may be changed without disturbing the other.
+    Preferences devices(scan,true);devices.load();
+    assert(devices.allowed(monitor(2)) && devices.allowed(monitor(1)));
+    Draft handoff(true,1,{},live);
+    handoff.handoff=true;handoff.toggle(2);
+    preview(L"trigger-handoff.png",handoff,1);
+    assert(devices.persist(handoff));devices.load();
+    assert(!devices.allowed(monitor(1)) && devices.allowed(monitor(2)) && !devices.allowed(monitor(3)));
+    assert(p.allowed(monitor(1)) && !p.allowed(monitor(2)));
+    assert(prefs[screensKey]!=prefs[handoffScreensKey]);
+    int before=scans;
     // Same model, different path. A changed handle or ordinal never grants access.
     live[0].keys={L"PATH-B"};live[1].keys={L"PATH-A"};
     live[1].monitor=monitor(4);live.pop_back();
     p.invalidate();
     assert(!p.allowed(monitor(1)) && p.allowed(monitor(4)) && !p.allowed(monitor(2)));
-    assert(scans==2 && wcsstr(p.screensName(),L"未连接"));
+    assert(scans==before+1 && wcsstr(p.screensName(),L"未连接"));
+    devices.invalidate();assert(devices.allowed(monitor(1)) && !devices.allowed(monitor(4)));
     Draft offline(true,3,screens.selected,live);
     assert(offline.count()==4 && offline.checked(3));
     preview(L"trigger-offline.png",offline,1);

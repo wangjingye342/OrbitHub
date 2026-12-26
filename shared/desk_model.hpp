@@ -176,6 +176,7 @@ struct Model {
     std::array<Clock::time_point,3> seen{};
     int role=MI_DESK_UNSET;
     string trust;
+    std::set<string> rivals;
     bool initialized=false, conflict=false, dirty=false;
     uint64_t revision=1;
     int get(Field f)const{return cfg.values[f][0];}
@@ -207,6 +208,12 @@ struct Model {
         if(range(kl,1,3))set(map(MI_DESK_KEYBOARD),{assign(123,0,kl)});
     }
     void changeRole(int mode,const string& fingerprint){
+        rivals.clear();
+        if(role==MI_DESK_HOST && mode==role && fingerprint==trust){
+            // Reaffirming the same owner must not strand existing followers
+            // by dropping their slots or resetting the document clock.
+            conflict=false;touch();return;
+        }
         int old=self();
         if(old>0)for(auto f:{MouseMap,KeyMap,MasterMap,MXKeysMap})cfg.values[f][0]=assign(get(f),0,channel(get(f),old));
         if(old>0)cfg.values[Positions]={};
@@ -228,7 +235,7 @@ struct Model {
     }
     bool receive(const string& raw){
         Message msg;
-        if(!sharing() || conflict || !msg.decode(raw) || msg.sender.id==own.id ||
+        if(!sharing() || !msg.decode(raw) || msg.sender.id==own.id ||
            msg.cfg.clock>cfg.clock+1000000000u)return false;
         if(waiting()){
             // A new installation advertises only its identity and screens.
@@ -238,14 +245,25 @@ struct Model {
         }
         const int me=self();
         if(msg.full && msg.host!=cfg.ids[0]){
-            if(msg.host==msg.sender.id && !conflict){conflict=true;touch();}
+            if(msg.host==msg.sender.id && rivals.size()<3 && rivals.insert(msg.sender.id).second){
+                conflict=true;touch();
+            }
             return false;
+        }
+        if(conflict){
+            // A rival has explicitly changed from creating a group to joining
+            // ours. Other traffic, even a trusted peer's heartbeat, cannot
+            // resolve a conflict. Followers can miss the join introduction,
+            // so also accept the former creator's own joined snapshot.
+            if(!rivals.erase(msg.sender.id))return false;
+            conflict=!rivals.empty();touch();
+            if(conflict)return false;
         }
         if(role==MI_DESK_HOST && !msg.full && msg.host.empty() && cfg.slot(msg.sender.id)<0){
             int slot=cfg.ids[1].empty()?1:cfg.ids[2].empty()?2:-1;
             if(slot<0)return false;
+            if(slot==2 && get(Count)!=3 && !set(Count,{3}))return false;
             cfg.ids[slot]=msg.sender.id;
-            if(slot==2)set(Count,{3});
             touch();
         }
         int from=cfg.slot(msg.sender.id);
@@ -254,6 +272,11 @@ struct Model {
         if(msg.full && from==0){
             for(int i=1;i<3;i++)
                 if(!cfg.ids[i].empty() && cfg.ids[i]!=msg.cfg.ids[i])return false;
+            // An offline edit back to two slots can outrank the owner's
+            // concurrent admission of computer #3. Resolve it before installing
+            // the roster, or even our own next saved document cannot be read.
+            if(!msg.cfg.ids[2].empty() && get(Count)!=3 &&
+               cfg.stamps[Count]>=msg.cfg.stamps[Count] && !set(Count,{3}))return false;
             if(cfg.ids!=msg.cfg.ids){cfg.ids=msg.cfg.ids;touch();}
         }
         if(msg.full && msg.cfg.ids!=cfg.ids)return false;
@@ -277,7 +300,11 @@ struct Model {
     static bool overlaps(Rect a,Rect b){
         return overlap(a.x,a.w,b.x,b.w) && overlap(a.y,a.h,b.y,b.h);
     }
-    static Rect snap(Layout boxes,int count,int moving,int x,int y) {
+    static bool touches(Rect a,Rect b){
+        return ((a.x+a.w==b.x || b.x+b.w==a.x) && overlap(a.y,a.h,b.y,b.h)) ||
+               ((a.y+a.h==b.y || b.y+b.h==a.y) && overlap(a.x,a.w,b.x,b.w));
+    }
+    static Rect snap(Layout boxes,int count,int moving,int x,int y,int anchors=7) {
         Rect best=boxes[moving],r=best;
         int64_t distance=INT64_MAX;
         auto test=[&](int left,int top){
@@ -287,7 +314,7 @@ struct Model {
             int64_t cost=dx*dx+dy*dy;
             if(cost<distance){distance=cost;best=next;}
         };
-        for(int i=0;i<count;i++)if(i!=moving){
+        for(int i=0;i<count;i++)if(i!=moving && (anchors&(1<<i))){
             auto b=boxes[i];
             int mx=std::min({128,b.w,r.w}),my=std::min({128,b.h,r.h});
             int sx=std::clamp(x,b.x-r.w+mx,b.x+b.w-mx);
@@ -298,6 +325,30 @@ struct Model {
             test(sx,b.y-r.h);test(sx,b.y+b.h);
         }
         return best;
+    }
+    // A resolution change or moving the middle computer can leave a gap
+    // without causing overlap. Keep connected chains (including 0-2-1)
+    // intact and attach only stranded boxes to the nearest reachable edge.
+    static void reconnect(Layout& b,int count) {
+        int anchors=1;
+        while(anchors!=(1<<count)-1){
+            int pick=-1;
+            Rect next{};
+            int64_t best=INT64_MAX;
+            for(int i=1;i<count;i++)if(!(anchors&(1<<i))){
+                auto p=b[i];
+                for(int j=0;j<count;j++)if((anchors&(1<<j)) && touches(p,b[j])){
+                    pick=i;next=p;best=0;break;
+                }
+                if(!best)break;
+                auto q=snap(b,count,i,p.x,p.y,anchors);
+                if(same(p,q))continue;
+                int64_t dx=q.x-p.x,dy=q.y-p.y,cost=dx*dx+dy*dy;
+                if(cost<best){pick=i;next=q;best=cost;}
+            }
+            if(pick<0)break;
+            b[pick]=next;anchors|=1<<pick;
+        }
     }
     Layout boxes()const{
         Layout b{};
@@ -312,6 +363,7 @@ struct Model {
             }
             next=b[i].x+b[i].w;
         }
+        if(custom)reconnect(b,get(Count));
         return b;
     }
     bool move(int i,int x,int y) {

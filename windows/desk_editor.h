@@ -107,9 +107,9 @@ struct Editor {
     void paint(Graphics &g)const{
         using Glass::rgb;
         Color text=rgb(dark?0xf6f9fc:0x1c2c3b),muted=rgb(dark?0xb8c7d3:0x536578);
-        Color accent=rgb(dark?0xa3edff:0x075eaa),surface=rgb(dark?0x18232f:0xe3ebf3);
+        Color accent=rgb(dark?0x8ec6ff:0x075eaa),surface=rgb(dark?0x17191e:0xe9edf4);
         Color hoverFill=rgb(dark?0xffffff:0x5186bc,24);
-        g.Clear(rgb(dark?0x202e3b:0xf1f6fb));
+        g.Clear(rgb(dark?0x22252b:0xf7f8fa));
         g.ScaleTransform(scale,scale);
         g.SetSmoothingMode(SmoothingModeAntiAlias);
         g.SetPixelOffsetMode(PixelOffsetModeHalf);
@@ -123,7 +123,7 @@ struct Editor {
         auto key=[&](int id,const WCHAR *caption,bool selected){
             auto r=region(id);
             r.Inflate(-2,-2);
-            if(selected)Glass::flat(g,r,6,rgb(dark?0x3a536c:0xffffff));
+            if(selected)Glass::flat(g,r,6,rgb(dark?0x364961:0xffffff));
             if(active(id))Glass::flat(g,r,6,hoverFill);
             label(caption,selected?badge:body,r,selected?accent:muted);
         };

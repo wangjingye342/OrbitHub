@@ -23,6 +23,7 @@ constexpr Size sizes[]={
 };
 constexpr WCHAR path[]=L"Software\\MonitorInputSwitcher";
 constexpr WCHAR sizeKey[]=L"HubTriggerSize",screensKey[]=L"HubTriggerScreens";
+constexpr WCHAR handoffScreensKey[]=L"HandoffTriggerScreens";
 constexpr int defaultSize=1;
 
 struct Screen {
@@ -109,7 +110,8 @@ struct Draft {
     Keys selected;
     vector<Screen> rows;
     int focus=-1,hot=-1,pressed=-1;
-    bool dark=true,accepted=false,all=true;
+    bool dark=true,accepted=false,all=true,handoff=false;
+    const WCHAR *caption()const{return handoff?L"键鼠触边屏幕":screens?L"触发屏幕":L"触发区域";}
     static constexpr int width=372,top=72,step=42;
     Draft(bool chooseScreens,int index,const Keys &saved,const vector<Screen> &live)
         :screens(chooseScreens),size(index),selected(saved),rows(live) {
@@ -171,8 +173,9 @@ struct Draft {
             SolidBrush brush(tint);
             g.DrawString(s,-1,&f,r,&fmt,&brush);
         };
-        label(screens?L"触发屏幕":L"触发区域",title,{21,13,width-42,26},ink);
-        const WCHAR *help=screens?L"可多选。仅在所选屏幕边缘唤出工具台。":L"沿边缘的长度 × 向内的深度，随屏幕缩放。";
+        label(caption(),title,{21,13,width-42,26},ink);
+        const WCHAR *help=handoff?L"可多选。仅影响键鼠触边，快捷键仍可在所有屏幕使用。":
+            screens?L"可多选。仅在所选屏幕边缘唤出工具台。":L"沿边缘的长度 × 向内的深度，随屏幕缩放。";
         if(!enabled(count()+1))help=L"请至少选择一块屏幕，或选择「全部屏幕」。";
         label(help,
               hint,{21,39,width-42,22},sub);
@@ -294,7 +297,7 @@ inline bool show(HWND owner,Draft &draft) {
     auto x=std::clamp((parent.left+parent.right-w)/2,r.left,r.right-w);
     auto y=std::clamp((parent.top+parent.bottom-height)/2,r.top,r.bottom-height);
     UiTheme th={};PopupGetTheme(&th);draft.dark=th.dark!=FALSE;
-    HWND h=CreateWindowExW(WS_EX_TOOLWINDOW,wc.lpszClassName,draft.screens?L"触发屏幕":L"触发区域",
+    HWND h=CreateWindowExW(WS_EX_TOOLWINDOW,wc.lpszClassName,draft.caption(),
                            WS_POPUP,x,y,w,height,owner,nullptr,wc.hInstance,&draft);
     if(!h)return false;
     // Use the same corner treatment as the layout editor.
@@ -326,6 +329,8 @@ inline bool show(HWND owner,Draft &draft) {
 class Preferences {
     using Scan=vector<Screen>(*)();
     Scan scan;
+    bool handoff;
+    const WCHAR *screenSetting()const{return handoff?handoffScreensKey:screensKey;}
     int index=defaultSize;
     Keys saved;
     vector<Screen> displays;
@@ -344,7 +349,7 @@ class Preferences {
         return false;
     }
 public:
-    explicit Preferences(Scan reader=enumerate):scan(reader){}
+    explicit Preferences(Scan reader=enumerate,bool forHandoff=false):scan(reader),handoff(forHandoff){}
     void load() {
         DWORD v=0,bytes=sizeof v;
         index=RegGetValueW(HKEY_CURRENT_USER,path,sizeKey,RRF_RT_REG_DWORD,nullptr,&v,&bytes)==ERROR_SUCCESS &&
@@ -352,7 +357,7 @@ public:
         saved.clear();
         vector<WCHAR> data(16384);
         bytes=DWORD(data.size()*sizeof(WCHAR));
-        if(RegGetValueW(HKEY_CURRENT_USER,path,screensKey,RRF_RT_REG_MULTI_SZ,nullptr,data.data(),&bytes)==ERROR_SUCCESS) {
+        if(RegGetValueW(HKEY_CURRENT_USER,path,screenSetting(),RRF_RT_REG_MULTI_SZ,nullptr,data.data(),&bytes)==ERROR_SUCCESS) {
             auto end=data.begin()+bytes/sizeof(WCHAR);
             for(auto p=data.begin();p<end && *p;) {
                 auto q=std::find(p,end,L'\0');
@@ -376,7 +381,7 @@ public:
             }
             if(data.empty())data.push_back(0);
             data.push_back(0);
-            if(data.size()>16384 || RegSetKeyValueW(HKEY_CURRENT_USER,path,screensKey,REG_MULTI_SZ,
+            if(data.size()>16384 || RegSetKeyValueW(HKEY_CURRENT_USER,path,screenSetting(),REG_MULTI_SZ,
                   data.data(),DWORD(data.size()*sizeof(WCHAR))))return false;
             saved=d.selected;invalidate();
         }
@@ -418,7 +423,7 @@ public:
     }
     bool chooseScreens(HWND owner) {
         invalidate();update();
-        Draft d(true,index,saved,displays);return commit(owner,d);
+        Draft d(true,index,saved,displays);d.handoff=handoff;return commit(owner,d);
     }
 };
 } // namespace HubTrigger

@@ -26,6 +26,7 @@ int mi_desk_set_count(int count);
 const char *mi_desk_name(int slot);
 const char *mi_desk_status(void);
 int mi_desk_online(int slot);
+int mi_desk_member(int slot); // registered computer, not a placeholder
 int mi_desk_model(int kind);
 int mi_desk_set_model(int kind,int model);
 int mi_desk_channel(int slot,int kind);

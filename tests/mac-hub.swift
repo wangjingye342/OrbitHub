@@ -45,11 +45,11 @@ do {
         custom["Label"] = "example.other"
         precondition(Autostart.repaired(custom, executable: current) == nil)
     }
-    // Both navigation treatments must expose all four pages and map the
+    // Both navigation treatments must expose all six pages and map the
     // arrow keys to the visual order without loading any actual settings.
     for sidebar in [true,false] {
         let tabs = SettingsTabs(selected:0,sidebar:sidebar)
-        tabs.frame = NSRect(x:0,y:0,width:sidebar ? 142 : 526,height:sidebar ? 168 : 42)
+        tabs.frame = NSRect(x:0,y:0,width:sidebar ? 142 : 526,height:sidebar ? SettingsTabs.sidebarHeight : 52)
         tabs.needsLayout = true
         tabs.layoutSubtreeIfNeeded()
         let buttons = tabs.subviews.compactMap { $0 as? NSButton }.sorted { $0.tag < $1.tag }
@@ -59,6 +59,8 @@ do {
         for (previous,next) in zip(frames,frames.dropFirst()) {
             precondition(sidebar ? next.minY > previous.minY : next.minX > previous.minX)
         }
+        let gap = sidebar ? frames[4].minY-frames[3].maxY : frames[4].minX-frames[3].maxX
+        precondition(gap >= 14)
         var chosen = -1
         tabs.onSelect = { chosen = $0 }
         let arrow = NSEvent.keyEvent(with:.keyDown,location:.zero,modifierFlags:[],timestamp:1,
@@ -770,6 +772,8 @@ do {
     }
     let actions = hubView.contextActions(at:NSPoint(x:431,y:keyY)).map { $0.action }
     precondition(actions.contains(.mirror) && !actions.contains(.monitor(1)))
+    precondition(actions.contains(.preferences(.display)) && actions.contains(.preferences(.hub)))
+    precondition(hubView.contextActions(at:NSPoint(x:660,y:keyY)).contains { $0.action == .preferences(.files) })
     for (i,kind) in ClipboardKind.allCases.enumerated() {
         let x = CGFloat(clipCenters[i])
         precondition(hubView.action(at:NSPoint(x:x-23,y:keyY)) == .toggle(kind))
@@ -959,8 +963,8 @@ do {
     try renderHub("clip-error")
     precondition(hubView.snapshot.clipWarning && hubView.hoverHint == "图片 · 同步端口不可用")
     click(hubView,660,38)
-    precondition(picked.last == .connection)
-    precondition(hubView.action(at:NSPoint(x:660,y:38)) == .connection)
+    precondition(picked.last == .preferences(.files))
+    precondition(hubView.action(at:NSPoint(x:660,y:38)) == .preferences(.files))
     precondition(hubView.bounds.height == builtIn.canvas.height)
     screen.close()
 

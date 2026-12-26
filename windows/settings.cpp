@@ -1,6 +1,6 @@
 // settings.cpp — OrbitHub 侧边导航与分组设置
 //
-// 工具台 / 显示器 / 互联与同步 / 通用。标签顺序见 settings.h。
+// 前四页用于多设备协同，后两页用于工具台和应用设置。
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
 #include <windowsx.h>
@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <stdio.h>
 #include "settings.h"
+#include "../shared/desk.h"
 #include "glass.h"
 #include "motion_clock.h"
 #include "orbit_mark.h"
@@ -28,25 +29,25 @@ using namespace Gdiplus;
 typedef HRESULT (WINAPI *PFN_DwmSet2)(HWND, DWORD, LPCVOID, DWORD);
 
 // ---------------- 布局常量（DIP） ----------------
-static const int SET_W      = 724;
-static const int RAIL_W     = 172;
-static const int TITLE_H    = 60;
+static const int SET_W      = 760;
+static const int RAIL_W     = 186;
+static const int TITLE_H    = 64;
 static const int H_GROUP    = 22;
 static const int H_ROW      = 44;
 static const int H_SEP      = 10;
-static const int PAD_X      = 22;
+static const int PAD_X      = 26;
 static const int CARD_X     = RAIL_W + PAD_X;
 static const int CARD_W     = SET_W - CARD_X - PAD_X;
 static const int PAD_TOP    = 2;
 static const int PAD_BOT    = 22;
-static const int CARD_GAP   = 12;
+static const int CARD_GAP   = 17;
 // Keep the original window size. Longer pages scroll below the fixed title.
-static const int PAGE_H     = 668;
+static const int PAGE_H     = 626;
 static const int TAB_COUNT  = STAB_COUNT;
 static const int MAX_ROWS   = SETTINGS_MAX_ROWS;
 
 static const WCHAR *TAB_NAMES[TAB_COUNT] = {
-    L"工具台", L"显示器", L"互联与同步", L"通用"
+    L"设备与同步", L"键鼠切换", L"显示器", L"剪贴板与文件", L"工具台", L"通用"
 };
 
 typedef struct {
@@ -55,6 +56,7 @@ typedef struct {
     int    n;
     int    tab;            // 当前选中的标签页
     float tabPosition, switchProgress;
+    float savedOffset[TAB_COUNT];
     float offset, targetOffset, maxOffset, viewportHeight, thumbGrab;
     bool draggingThumb;
     int slidingSwitch;
@@ -139,7 +141,9 @@ static void Text2(Graphics &g, const WCHAR *s, Font *f, RectF rc, Color c, Strin
 
 // ---------------- 分页布局计算 ----------------
 static RectF tabItemDip(float t) {
-    return RectF(12, TITLE_H + 3.f + t * 42.f, RAIL_W - 24, 38);
+    // Interpolate the separator gap as well, so the focus bar never jumps.
+    const float gap=20.f*std::clamp(t-3.f,0.f,1.f);
+    return RectF(12, TITLE_H + 3.f + t * 42.f + gap, RAIL_W - 24, 38);
 }
 
 static RectF closeBtnDip(void) {
@@ -147,10 +151,10 @@ static RectF closeBtnDip(void) {
 }
 
 static int rowHeight(const SetRow &row) {
+    if (row.member) return 40;
     if (row.detail[0]) return 58;
     if (row.kind==SR_SWITCH && row.value[0]) return 54;
-    // Keep the LAN page within a 720p work area at native scale.
-    return row.tab==STAB_LINK ? 40 : H_ROW;
+    return H_ROW;
 }
 
 static void computeSize(void) {
@@ -204,7 +208,9 @@ static void computeSize(void) {
     }
     for (int content:heights) y=std::max(y,TITLE_H+PAD_TOP+content);
     y=std::max(y,(int)tabItemDip(TAB_COUNT-1).GetBottom());
-    int hgt = std::min(PAGE_H,y + PAD_BOT);
+    // Short work areas scroll content before reducing the type size.
+    int hgt=std::min(PAGE_H,std::max(474,y+PAD_BOT));
+    if(g_set.maxHeight>0)hgt=std::min(hgt,std::max(440,int(g_set.maxHeight/g_set.scale)));
     g_set.viewportHeight=float(hgt-TITLE_H);
     g_set.maxOffset=float(std::max(0,contentBottom+PAD_BOT-hgt));
     g_set.offset=std::min(g_set.offset,g_set.maxOffset);
@@ -242,8 +248,8 @@ static void drawSwitch(Graphics &g, RECT r, BOOL on,float amount,BOOL enabled) {
 static void drawCard(Graphics &g, int topY, int botY) {
     if (botY <= topY) return;
     RectF card(CARD_X, (REAL)topY, CARD_W, (REAL)(botY - topY));
-    Glass::flat(g,card,15,Glass::rgb(0xffffff,g_set.th.dark?16:233),
-                Glass::rgb(0x1a3245,g_set.th.dark?0:16));
+    Glass::flat(g,card,12,Glass::rgb(g_set.th.dark?0x292c32:0xffffff),
+                Glass::rgb(g_set.th.dark?0xffffff:0x1a2638,g_set.th.dark?13:21));
 }
 
 static float scOf(HWND h) {
@@ -253,7 +259,7 @@ static float scOf(HWND h) {
     return (float)cr.right / (float)SET_W;
 }
 
-// Four marks on an 18-DIP grid, independent of installed symbol fonts.
+// Navigation marks on an 18-DIP grid, independent of installed symbol fonts.
 static void drawSectionIcon(Graphics &g,int tab,float x,float y,Color color) {
     GraphicsState transform=g.Save();
     g.TranslateTransform(x,y);
@@ -271,6 +277,25 @@ static void drawSectionIcon(Graphics &g,int tab,float x,float y,Color color) {
             g.DrawLine(&pen,9.f,13.f,9.f,16.f);
             g.DrawLine(&pen,5.7f,16.f,12.3f,16.f);
         }
+    } else if(tab==STAB_HANDOFF) {
+        GraphicsPath shell;
+        Glass::outline(shell,RectF(3.5f,1.1f,11.f,15.8f),5.5f);
+        g.DrawPath(&pen,&shell);
+        g.DrawLine(&pen,9.f,4.3f,9.f,7.2f);
+    } else if(tab==STAB_CLIP) {
+        GraphicsPath clip;
+        Glass::outline(clip,RectF(6.f,1.1f,6.f,3.5f),1.5f);
+        g.DrawPath(&pen,&clip);
+        GraphicsPath sheet;
+        sheet.AddLine(5.5f,2.7f,4.3f,2.7f);
+        sheet.AddArc(2.3f,2.7f,4.f,4.f,-90.f,-90.f);
+        sheet.AddArc(2.3f,12.8f,4.f,4.f,180.f,-90.f);
+        sheet.AddArc(11.7f,12.8f,4.f,4.f,90.f,-90.f);
+        sheet.AddArc(11.7f,2.7f,4.f,4.f,0.f,-90.f);
+        sheet.AddLine(13.7f,2.7f,12.5f,2.7f);
+        g.DrawPath(&pen,&sheet);
+        g.DrawLine(&pen,6.f,8.4f,12.f,8.4f);
+        g.DrawLine(&pen,6.f,12.f,10.f,12.f);
     } else if(tab==STAB_LINK) {
         g.TranslateTransform(9.f,9.f);
         g.RotateTransform(-45.f);
@@ -297,41 +322,38 @@ static void drawSectionIcon(Graphics &g,int tab,float x,float y,Color color) {
 static void drawSettings(Graphics &g,int W,int H,float sc) {
     g.SetSmoothingMode(SmoothingModeAntiAlias);
     g.SetPixelOffsetMode(PixelOffsetModeHalf);
-    g.SetTextRenderingHint(TextRenderingHintAntiAlias);
+    g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
 
     g.ScaleTransform(sc, sc);
     const bool dark=g_set.th.dark;
-    const Color main=Glass::rgb(dark?0xf7faff:0x1c2c3b);
-    const Color sub=Glass::rgb(dark?0xd1dce6:0x45576a);
-    const Color hint=Glass::rgb(dark?0xbdcbd9:0x506274);
-    const Color selected=Glass::rgb(dark?0xa3edff:0x075eaa);
-    const Color hover=Glass::rgb(dark?0xffffff:0x0a315d,dark?14:12);
+    const Color main=Glass::rgb(dark?0xf3f5f8:0x1c2230);
+    const Color sub=Glass::rgb(dark?0xc6cad2:0x475265);
+    const Color hint=Glass::rgb(dark?0xaeb5c0:0x596479);
+    const Color selected=Glass::rgb(dark?0x8ec6ff:0x0758b2);
+    const Color hover=Glass::rgb(dark?0xffffff:0x162b4e,dark?13:11);
     const float height=H/sc;
-    LinearGradientBrush base(PointF(0,-1),PointF(0,height+1),
-                             Glass::rgb(dark?0x202e3b:0xf5f9fd),
-                             Glass::rgb(dark?0x182835:0xecf1f7));
-    g.FillRectangle(&base,0.f,0.f,(REAL)SET_W,height);
-    SolidBrush rail(Glass::rgb(dark?0xa0aec4:0x325381,dark?23:17));
+    g.Clear(Glass::rgb(dark?0x1e2025:0xf7f8fa));
+    SolidBrush rail(Glass::rgb(dark?0x17191e:0xedf0f5));
     g.FillRectangle(&rail,0.f,0.f,(REAL)RAIL_W,height);
-    Pen split(Glass::rgb(0x071828,dark?38:16),1/sc);
+    Pen split(Glass::rgb(dark?0xffffff:0x071828,dark?18:22),1/sc);
     g.DrawLine(&split,(REAL)RAIL_W,0.f,(REAL)RAIL_W,height);
-    OrbitMark::draw(g,30.f,TITLE_H*.5f,25.f,Glass::rgb(dark?0xe8eff7:0x202630));
+    OrbitMark::draw(g,32.f,TITLE_H*.5f,25.f,main);
 
     const WCHAR *fam = L"Microsoft YaHei UI";
     { FontFamily ff(fam); if (!ff.IsAvailable()) fam = L"Segoe UI"; }
     FontFamily ff(fam);
 
     Font fBrand(L"Segoe UI",17.5f,FontStyleBold,UnitPixel);
-    Font fTitle(&ff, 18.0f, FontStyleBold, UnitPixel);
-    Font fTab(&ff, 13.5f, FontStyleRegular, UnitPixel);
-    Font fTabSel(&ff, 13.5f, FontStyleBold, UnitPixel);
-    Font fGroup(&ff, 12.5f, FontStyleRegular, UnitPixel);
-    Font fRow(&ff, 13.5f, FontStyleRegular, UnitPixel);
-    Font fVal(&ff, 13.0f, FontStyleRegular, UnitPixel);
+    Font fTitle(&ff, 19.f, FontStyleBold, UnitPixel);
+    Font fTab(&ff, 14.f, FontStyleRegular, UnitPixel);
+    Font fTabSel(&ff, 14.f, FontStyleBold, UnitPixel);
+    Font fGroup(&ff, 13.f, FontStyleBold, UnitPixel);
+    Font fRow(&ff, 14.f, FontStyleRegular, UnitPixel);
+    Font fVal(&ff, 13.5f, FontStyleRegular, UnitPixel);
     Font fHint(&ff, 12.5f, FontStyleRegular, UnitPixel);
 
     // ---- 标题栏 ----
-    Text2(g,L"Orbit Hub",&fBrand,RectF(45,-1,RAIL_W-50,TITLE_H),main,StringAlignmentNear);
+    Text2(g,L"OrbitHub",&fBrand,RectF(48,-1,RAIL_W-50,TITLE_H),main,StringAlignmentNear);
     Text2(g,TAB_NAMES[g_set.tab],&fTitle,RectF(CARD_X-1,0,CARD_W-42,TITLE_H),main,StringAlignmentNear);
 
     // 关闭按钮
@@ -349,17 +371,33 @@ static void drawSettings(Graphics &g,int W,int H,float sc) {
 
     // The selection slides, while all hit targets and labels stay in place.
     {
+        const float line=(tabItemDip(3).GetBottom()+tabItemDip(4).Y)*.5f;
+        g.DrawLine(&split,23.f,line,float(RAIL_W-23),line);
         const RectF marker=tabItemDip(g_set.tabPosition);
-        Glass::flat(g,marker,10,Glass::rgb(0xffffff,dark?22:232));
-        SolidBrush dot(selected);
-        g.FillEllipse(&dot,marker.GetRight()-17.f,marker.Y+16.5f,5.f,5.f);
-        for (int t = 0; t < TAB_COUNT; t++) {
-            RectF ir = tabItemDip(t);
-            BOOL sel = (t == g_set.tab);
-            if (!sel && t == g_set.hoverTab) Glass::flat(g,ir,10,hover);
-            Color c = sel ? selected : main;
-            drawSectionIcon(g,t,ir.X+12,ir.Y+10,c);
-            Text2(g,TAB_NAMES[t],sel ? &fTabSel : &fTab,RectF(ir.X+37,ir.Y,ir.Width-58,ir.Height),c,StringAlignmentNear);
+        Glass::flat(g,marker,9,Glass::rgb(dark?0x29384e:0xd9e7fc));
+        for(int t=0;t<TAB_COUNT;t++){
+            auto ir=tabItemDip(t);
+            bool sel=t==g_set.tab;
+            if(!sel && t==g_set.hoverTab)Glass::flat(g,ir,9,hover);
+            drawSectionIcon(g,t,ir.X+11,ir.Y+10,sel?selected:sub);
+            Text2(g,TAB_NAMES[t],sel?&fTabSel:&fTab,RectF(ir.X+38,ir.Y,ir.Width-44,ir.Height),
+                  sel?selected:main,StringAlignmentNear);
+        }
+        // Keep this computer identifiable while editing the other pages.
+        const int self=mi_desk_self();
+        if(self>=0 && height>=tabItemDip(TAB_COUNT-1).GetBottom()+84){
+            int online=0;
+            const int count=mi_desk_count();
+            for(int i=0;i<count;i++)if(mi_desk_online(i))++online;
+            WCHAR name[108]={},info[48]={};
+            MultiByteToWideChar(CP_UTF8,0,mi_desk_name(self),-1,name,_countof(name));
+            if(online>1)swprintf(info,_countof(info),L"%d 台设备在线",online);
+            else wcscpy(info,L"本机");
+            g.DrawLine(&split,23.f,height-76.f,float(RAIL_W-23),height-76.f);
+            Text2(g,name,&fTabSel,RectF(21,height-64,RAIL_W-37,22),main,StringAlignmentNear);
+            SolidBrush status(online>1?Glass::rgb(dark?0x5bd5ab:0x168564):hint);
+            g.FillEllipse(&status,24.f,height-31.f,6.f,6.f);
+            Text2(g,info,&fHint,RectF(36,height-40,RAIL_W-50,23),sub,StringAlignmentNear);
         }
     }
 
@@ -406,7 +444,7 @@ static void drawSettings(Graphics &g,int W,int H,float sc) {
 
         if (r->kind == SR_GROUP) {
             Text2(g, r->label, &fGroup,
-                  RectF((REAL)(CARD_X + 3), (REAL)y, (REAL)(CARD_W - 8), (REAL)rh),
+                  RectF((REAL)(CARD_X + 2), (REAL)y, (REAL)(r->value[0]?164:CARD_W-8), (REAL)rh),
                   sub, StringAlignmentNear);
             if (r->value[0])
                 Text2(g,r->value,&fHint,RectF(CARD_X+172,(REAL)y,CARD_W-176,(REAL)rh),
@@ -429,7 +467,17 @@ static void drawSettings(Graphics &g,int W,int H,float sc) {
         float textL = (REAL)(CARD_X + 13);
         float textR = (REAL)(SET_W - PAD_X - 14);
 
-        if (r->kind == SR_SWITCH) {
+        if(r->member>=1 && r->member<=3){
+            const int slot=r->member-1;
+            static const unsigned hues[][3]={{0x126bbb,0x097463,0x734abc},{0x90ccff,0x76e4c5,0xcab2ff}};
+            const unsigned hue=hues[dark][slot];
+            const WCHAR tag[]={WCHAR(L'A'+slot),0};
+            const float mid=y+rh*.5f;
+            Glass::flat(g,RectF(textL+2,mid-11,22,22),6,Glass::rgb(hue,dark?36:26));
+            Text2(g,tag,&fGroup,RectF(textL+2,mid-11.5f,22,22),Glass::rgb(hue),StringAlignmentCenter);
+            Text2(g,r->label,&fRow,RectF(textL+32,y,textR-textL-125,rh),main,StringAlignmentNear);
+            Text2(g,r->value,&fVal,RectF(textR-86,y,86,rh),r->on?sub:hint,StringAlignmentFar);
+        } else if (r->kind == SR_SWITCH) {
             float width = textR - textL - 52;
             if (r->value[0]) {
                 Text2(g,r->label,&fRow,RectF(textL,y+7,width,22),lc,StringAlignmentNear);
@@ -470,6 +518,9 @@ static void drawSettings(Graphics &g,int W,int H,float sc) {
         }
     }
     g.Restore(content);
+    if(g_set.offset>0){
+        g.DrawLine(&split,float(RAIL_W),float(TITLE_H),float(SET_W),float(TITLE_H));
+    }
     if(g_set.maxOffset>0)
         Glass::flat(g,scrollThumb(),2,Glass::rgb(dark?0xd2dfef:0x293e54,g_set.draggingThumb?134:69));
 }
@@ -592,8 +643,10 @@ static void revealFocus(HWND h) {
 }
 static void switchTab(HWND h, int tab) {
     if (tab < 0 || tab >= TAB_COUNT || tab == g_set.tab) return;
+    g_set.savedOffset[g_set.tab]=g_set.offset;
     g_set.tab = tab;
-    g_set.offset=g_set.targetOffset=0;
+    g_set.offset=g_set.targetOffset=g_set.savedOffset[tab];
+    g_set.draggingThumb=false;g_set.pressedAction=-1;
     g_set.focusRow = -1;
     if (!startSettingMotion(h)) g_set.tabPosition=(float)tab;
     g_set.hover = -1;
@@ -793,7 +846,7 @@ void SettingsShow(HWND owner, const SetRow *rows, int n, SetActionFn fn, int ini
     g_set.used = TRUE;
     g_set.cb = fn;
     g_set.focusRow = -1;
-    g_set.tab = initialTab>=0 && initialTab<STAB_COUNT ? initialTab : STAB_HUB;
+    g_set.tab = initialTab>=0 && initialTab<STAB_COUNT ? initialTab : STAB_LINK;
     g_set.n = (n > MAX_ROWS) ? MAX_ROWS : n;
     for (int i = 0; i < g_set.n; i++) g_set.rows[i] = rows[i];
     g_set.hover = -1;
@@ -919,11 +972,11 @@ static RectF pickClose() { return RectF(PICK_W-40,8,30,30); }
 static void drawPicker(Graphics &g,float sc) {
     g.SetSmoothingMode(SmoothingModeAntiAlias);
     g.SetPixelOffsetMode(PixelOffsetModeHalf);
-    g.SetTextRenderingHint(TextRenderingHintAntiAlias);
+    g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
     const bool dark=g_pick.th.dark;
-    const Color main=Glass::rgb(dark?0xf7faff:0x1c2c3b);
-    const Color accent=Glass::rgb(dark?0xa3edff:0x075eaa);
-    g.Clear(Glass::rgb(dark?0x202e3b:0xf1f6fb));
+    const Color main=Glass::rgb(dark?0xf3f5f8:0x1c2230);
+    const Color accent=Glass::rgb(dark?0x8ec6ff:0x0758b2);
+    g.Clear(Glass::rgb(dark?0x22252b:0xf7f8fa));
     g.ScaleTransform(sc,sc);
     const WCHAR *fam=L"Microsoft YaHei UI";
     { FontFamily ff(fam); if (!ff.IsAvailable()) fam=L"Segoe UI"; }

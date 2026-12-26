@@ -750,8 +750,11 @@ enum ClipboardSync {
             // Only poll when authorized and online. Avoid reloading link
             // settings or rebuilding the panel on each pasteboard check.
             let timer = Timer(timeInterval: 0.05, repeats: true) { _ in
-                guard Link.online, session?.generation == Link.generation,
-                      session?.ip == Link.peerIp else { stop(); return }
+                guard Link.online, let active = session, active.generation == Link.generation,
+                      active.ip == Link.peerIp else { stop(); return }
+                // A shared pause may arrive between two discovery ticks.
+                // Drop the old mask before inspecting the next copy event.
+                if mi_desk_clip(active.mask) != active.mask { tick(); return }
                 if let next = clipboard?.poll() { mi_clip_changed(next) }
             }
             timer.tolerance = 0.005
@@ -1881,8 +1884,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         hub.perform = { [weak self] action in
             guard let self else { return }
             switch action {
-            case .settings: self.showSettings(openHub: true)
-            case .connection: self.showSettings(openLink: true)
+            case .settings: self.showSettings()
+            case .preferences(let section): self.showSettings(section:section)
+            case .connection: self.showSettings(section:.link)
             case .monitor(let index): self.selectMonitor(index)
             case .source(let code): self.commitInput(code)
             case .mirror: self.toggleMirrorManual()
@@ -1963,7 +1967,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         view.onToggleMirror = { [weak self] in self?.toggleMirrorManual() }
         view.onLink = { [weak self] in
             self?.closePanel()
-            self?.showSettings(openLink: true)
+            self?.showSettings(section:.link)
         }
         view.onRow = { [weak self] kind in self?.handleRow(kind) }
 
@@ -2302,7 +2306,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private var settingsWC: SettingsWindowController?
 
-    private func showSettings(openLink: Bool = false, openHub: Bool = false) {
+    private func showSettings(section:SettingsSection? = nil) {
         if settingsWC == nil {
             let c = SettingsWindowController()
             c.hub = hub
@@ -2330,7 +2334,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             c.onAbout = { [weak self] in self?.showAbout() }
             settingsWC = c
         }
-        settingsWC?.show(openLink: openLink, openHub: openHub)
+        settingsWC?.show(section:section)
     }
 
     private func title(for code: UInt16) -> String {

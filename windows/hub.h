@@ -28,7 +28,7 @@ typedef struct {
     BOOL monitorHidden[HUB_MAX_MONITORS];
 } HubSnapshot;
 enum { HUB_SETTINGS=1, HUB_LINK, HUB_CLASSIC, HUB_INPUT, HUB_CYCLE, HUB_CLIP, HUB_RESTORE,
-       HUB_DISPLAY_SETTINGS, HUB_SELECT_MONITOR }; // value = zero-based index, no input switch
+       HUB_DISPLAY_SETTINGS, HUB_SELECT_MONITOR, HUB_CLIP_SETTINGS }; // select by zero-based index, no input switch
 
 typedef BOOL (*HubRead)(HubSnapshot *, BOOL showClipType);
 typedef void (*HubAction)(int action, DWORD value, const HubSnapshot *target);
@@ -42,6 +42,8 @@ void Hub_ChooseHotkey(HWND owner);
 void Hub_ChooseEdge(HWND owner);
 void Hub_ChooseSize(HWND owner);
 void Hub_ChooseScreens(HWND owner);
+void Hub_ChooseHandoffScreens(HWND owner);
+const WCHAR *Hub_HandoffScreensName(void);
 BOOL Hub_AllowsHandoff(HMONITOR monitor);
 const WCHAR *Hub_SizeName(void);
 const WCHAR *Hub_ScreensName(void);

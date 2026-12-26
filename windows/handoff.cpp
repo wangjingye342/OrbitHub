@@ -133,6 +133,13 @@ bool eligible(HMONITOR at,const RECT &r,int side,POINT point) {
            EnumDisplayMonitors(nullptr,nullptr,otherScreen,reinterpret_cast<LPARAM>(&check)) &&
            !check.neighbor;
 }
+bool gestureHeld(const Options &o,bool chord) {
+    if(mainButton())return false;
+    if(chord)return o.chordKey.held();
+    // Chords take precedence over automatic dwell, including on release.
+    return !modifiers() && !otherButton() && !(o.chordEdge && down(o.chordKey.key))
+           && !(o.direct && down(o.directKey.key));
+}
 void edges(HMONITOR at,RECT r,POINT p,ULONGLONG now) {
     const auto &o=ctl.options;
     if(!EqualRect(&r,&ctl.screen)){ctl.gate={};ctl.chord={};ctl.screen=r;}
@@ -144,18 +151,7 @@ void edges(HMONITOR at,RECT r,POINT p,ULONGLONG now) {
         route.slot=-1;
         if(d.distance==0 && gate.armed) {
             route=mi_desk_route(side,p.x,p.y);
-            blocked=route.slot<0 || mainButton() || !eligible(at,r,side,p);
-            if(chord) {
-                // Pressing Ctrl to copy after parking at an edge must not
-                // turn an idle pointer into a handoff.
-                blocked|=!o.chordKey.held();
-            } else {
-                // A deliberate chord takes precedence over an automatic
-                // dwell on the same edge, including while it is released.
-                blocked|=modifiers()!=0 || otherButton() ||
-                         (o.chordEdge && down(o.chordKey.key)) ||
-                         (o.direct && down(o.directKey.key));
-            }
+            blocked=route.slot<0 || !gestureHeld(o,chord) || !eligible(at,r,side,p);
         }
         if(!gate.sample(at,d.distance,d.corner,blocked,now,chord?45:o.delay(),route.slot))return false;
         if(chord)latch(now,o.chordKey,route,at,side);
@@ -318,6 +314,27 @@ void HandoffShutdown() {
 void HandoffResetGesture() {
     ctl.gate={};ctl.chord={};ctl.releaseBy=0;ctl.waitScreen=nullptr;
     timer();
+}
+BOOL HandoffOwnsEdge(HMONITOR at,const RECT *r,POINT p) {
+    // Query only. The sampler alone arms a gesture and performs a switch.
+    // Dragging or hovering just inside the edge must still open the toolbar.
+    const auto &o=ctl.options;
+    if(!at || !r || !available(GetTickCount64()) || (!o.edge && !o.chordEdge) ||
+       mainButton() || !EqualRect(r,&ctl.screen))return FALSE;
+    bool mapped=mi_desk_layout()!=0;
+    for(int side=Left;side<=Bottom;++side){
+        auto d=EdgePosition::at(side,*r,p);
+        if(d.distance!=0 || d.corner<30)continue;
+        if(ctl.releaseBy)return ctl.waitScreen==at && ctl.waitSide==side;
+        auto owns=[&](int selected,const Gate &gate,bool chord){
+            return selected && (mapped || selected==side) && gate.armed &&
+                   gate.monitor==at && gestureHeld(o,chord);
+        };
+        return (owns(o.edge,ctl.gate[side-1],false) ||
+                owns(o.chordEdge,ctl.chord[side-1],true)) &&
+               eligible(at,*r,side,p) && mi_desk_route(side,p.x,p.y).slot>=0;
+    }
+    return FALSE;
 }
 int HandoffEnabled(){return ctl.options.enabled;}
 int HandoffLocal(){

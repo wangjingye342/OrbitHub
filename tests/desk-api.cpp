@@ -4,6 +4,7 @@
 #error Compile with -DMI_SHELF_TEST for loopback-only sockets
 #endif
 #include "../shared/desk.h"
+#include "../shared/desk_model.hpp"
 #include "../shared/handoff.h"
 #include "../shared/hub_layout.h"
 #include "../shared/shelf_sync.hpp"
@@ -73,6 +74,55 @@ int main(){
     std::string raw;
     assert(std::getline(f,raw) && raw.find(key)==std::string::npos);
     f.close();
+
+    // Seed a prior installation without using the network, then let the
+    // real C ABI save/reload it. A known rival must survive that round trip.
+    desk::Model owner,peer,rival;
+    owner.init(std::string(32,'a'),MI_VERTICAL,1,2);
+    peer.init(std::string(32,'b'),MI_MASTER3,3,1);
+    rival.init(std::string(32,'c'),MI_VERTICAL,2,1);
+    const std::string trust(32,'e');
+    owner.changeRole(MI_DESK_HOST,trust);peer.changeRole(MI_DESK_FOLLOW,trust);
+    rival.changeRole(MI_DESK_HOST,trust);
+    assert(owner.receive(peer.payload()) && peer.receive(owner.payload()));
+    assert(!owner.receive(rival.payload()) && owner.conflict);
+    auto seed=[&](const desk::Model& m,bool suffix){
+        std::ofstream out(folder/"OrbitDesk.v1",std::ios::binary|std::ios::trunc);
+        out.imbue(std::locale::classic());
+        out<<"OrbitDesk1 "<<m.role<<' '<<std::quoted(m.trust)<<' '<<m.conflict;
+        m.own.write(out);m.cfg.write(out);
+        out<<" 0 0 0";
+        if(suffix)out<<" R1 1 "<<rival.own.id;
+        assert(out.good());
+    };
+    seed(owner,true);
+    configure("");
+    assert(mi_desk_role()==MI_DESK_HOST && mi_desk_route(0,0,0).slot==-1);
+    mi_desk_screens(screens,2);
+    mi_desk_stop();
+    std::ifstream saved(folder/"OrbitDesk.v1",std::ios::binary);
+    assert(std::getline(saved,raw) && raw.find(" R1 1 "+rival.own.id)!=std::string::npos);
+    saved.close();
+    configure("");
+    assert(mi_desk_route(0,0,0).slot==-1);
+    assert(mi_desk_set_role(MI_DESK_HOST) && mi_desk_route(0,0,0).slot==1);
+    assert(mi_desk_member(1));
+    mi_desk_stop();
+    seed(owner,false); // a pre-extension conflict still permits manual recovery
+    configure("");
+    assert(mi_desk_role()==MI_DESK_HOST && mi_desk_route(0,0,0).slot==-1);
+    assert(mi_desk_set_role(MI_DESK_HOST));
+    mi_desk_stop();
+    seed(peer,false);
+    configure("");
+    assert(mi_desk_role()==MI_DESK_FOLLOW && mi_desk_self()==1);
+    configure(""); // a regular tick does not request a seed
+    assert(mi_desk_self()==1);
+    assert(mi_desk_set_role(MI_DESK_FOLLOW) && mi_desk_self()==-1);
+    mi_desk_stop();
+    configure("");
+    assert(mi_desk_role()==MI_DESK_FOLLOW && mi_desk_self()==-1);
+    mi_desk_stop();
     fs::remove_all(folder);
     std::cout<<"Profile restart, independent mouse/keyboard channels, stacked 4K display and consent passed.\n";
 }

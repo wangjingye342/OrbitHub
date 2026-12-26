@@ -19,6 +19,10 @@ def block(start, end):
 
 stubs = r'''
 #include <assert.h>
+int mi_desk_self(void){return 0;}
+int mi_desk_member(int slot){return slot==0;}
+int mi_desk_online(int slot){return slot==0;}
+const char *mi_desk_name(int slot){return "Local";}
 static char stored[3][33], ip[16]="192.0.2.1";
 static DWORD limit;
 static int online, enabled, changed, choice, listenerReady, registered;
@@ -88,6 +92,7 @@ tests = r'''
 static void checkRows(int mask,int ready){
     SetRow rows[8];
     assert(buildClipboardRows(rows)==6 && rows[0].value[0]);
+    for(int i=0;i<6;i++)assert(rows[i].tab==STAB_CLIP);
     const int ids[]={SID_IMAGE_SYNC,SID_TEXT_SYNC,SID_FILES_SYNC};
     for(int i=0;i<3;i++){
         SetRow *r=rows+i+1;

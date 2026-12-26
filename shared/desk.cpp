@@ -81,6 +81,10 @@ struct Engine {
             out<<' '<<!peer.id.empty();
             if(!peer.id.empty())peer.write(out);
         }
+        if(!m.rivals.empty()){
+            out<<" R1 "<<m.rivals.size();
+            for(const auto& id:m.rivals)out<<' '<<id;
+        }
         out.close();
         if(out.good()){
 #ifdef _WIN32
@@ -112,6 +116,18 @@ struct Engine {
             bool cached;
             if(!(in>>cached))return false;
             if(cached && (!next.peers[i].read(in) || next.peers[i].id!=next.cfg.ids[i]))return false;
+        }
+        // Older snapshots end at the peer list. New conflicts also remember
+        // which creator(s) must withdraw, so a restart cannot clear the guard.
+        if(in.peek()!=std::char_traits<char>::eof()){
+            int count;
+            if(!next.conflict || !next.sharing() || !(in>>version>>count) ||
+               version!="R1" || !range(count,1,3))return false;
+            for(int i=0;i<count;i++){
+                string id;
+                if(!(in>>id) || !shelf::hexId(id) || id==next.own.id ||
+                   id==next.cfg.ids[0] || !next.rivals.insert(id).second)return false;
+            }
         }
         if(in.peek()!=std::char_traits<char>::eof() || next.self()<0)return false;
         if(next.role==MI_DESK_FOLLOW && next.self()==0)next.cfg.ids={};
@@ -228,8 +244,12 @@ int mi_desk_role(){Guard g;return g.m.role;}
 int mi_desk_set_role(int role){
     Guard g;
     if(!g.m.initialized||!range(role,1,3))return 0;
-    if(g.m.role==role && !g.m.conflict)return 1;
-    string id=g.e.key.empty()?"":shelf::derive(g.e.key,"OrbitHub/desk/trust/v1");
+    // This setter runs only on an explicit role choice. Choosing Join again
+    // requests a new seed even when the former owner lost its roster.
+    if(g.m.role==role && !g.m.conflict && role!=MI_DESK_FOLLOW)return 1;
+    // Reconfirming a role while the link is offline must not discard the
+    // previous group binding or transfer that decision to a future new key.
+    string id=g.e.key.empty()?g.m.trust:shelf::derive(g.e.key,"OrbitHub/desk/trust/v1");
     g.m.changeRole(role,id);g.e.mirrors={};g.e.session();g.e.flush();
     return !g.e.saveError;
 }
@@ -268,6 +288,7 @@ const char* mi_desk_status(){
     if(count==1)return "等待其他电脑加入 · 本机配置已保留";
     return copyText(std::to_string(count)+" 台在线 · 任意设备均可编辑");
 }
+int mi_desk_member(int i){Guard g;return range(i,0,2)&&!g.m.cfg.ids[i].empty();}
 int mi_desk_online(int i){Guard g;return range(i,0,2)&&g.m.online(i);}
 int mi_desk_model(int k){
     Guard g;

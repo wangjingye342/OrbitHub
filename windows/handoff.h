@@ -6,6 +6,7 @@ extern "C" {
 void HandoffInit(HWND hwnd,UINT statusMessage);
 void HandoffShutdown(void);
 void HandoffResetGesture(void);
+BOOL HandoffOwnsEdge(HMONITOR monitor, const RECT *screen, POINT cursor);
 int HandoffEnabled(void);
 int HandoffLocal(void);
 int HandoffKeyboardLocal(void);

@@ -741,6 +741,7 @@ struct HubSnapshot {
 
 enum HubAction: Equatable {
     case settings, connection, editLayout, dismiss
+    case preferences(SettingsSection)
     case add, clear([HubFile]), export(HubFile), browse(Int), capacity
     case monitor(Int), source(UInt16), mirror, inputs(Int), toggle(ClipboardKind)
 }
@@ -1489,7 +1490,7 @@ final class HubSurface: NSView, NSDraggingSource {
             if model.canMirror {
                 results.append((model.isMirrored ? "恢复扩展桌面" : "镜像到内建屏",.mirror))
             }
-            results.append(("工具台设置",.settings))
+            results.append(("显示器设置",.preferences(.display)))
         case .shelf:
             if case .export(let file)? = action(at:p) {
                 let items = selectedFiles.contains(file.id) ? selection : [file]
@@ -1497,10 +1498,15 @@ final class HubSurface: NSView, NSDraggingSource {
             }
             results.append(("添加文件",.add))
             if temporaryShelf { results.append(("返回暂存容量",.capacity)) }
-        case .clipboard, .device: results.append(("互联与同步",.connection))
+            results.append(("暂存区设置",.preferences(.files)))
+        case .clipboard: results.append(("剪贴板与文件",.preferences(.files)))
+        case .device:
+            results.append(("设备与同步",.connection))
+            results.append(("键鼠切换",.preferences(.handoff)))
         default: break
         }
         results.append(("编辑模块布局",.editLayout))
+        results.append(("工具台设置",.preferences(.hub)))
         return results
     }
     private var chosenCommand: Int?
@@ -1983,7 +1989,7 @@ final class HubSurface: NSView, NSDraggingSource {
         label(module.label,in:box(x+42,y-1,112,19),size:11.5,weight:.medium,color:muted)
         if module == .device {
             let value = snapshot.online ? (snapshot.peerAddress.isEmpty ? "已连接" : snapshot.peerAddress) : "离线"
-            target(rect,.connection,hint:"互联与同步 · " + value)
+            target(rect,.connection,hint:"设备与同步 · " + value)
             label(value,in:box(x+42,y+18,rect.width-68,24),size:12.5,weight:.medium,color:ink)
             g.symbol("chevron.right",box(rect.maxX-22,HubRail.center-7,10,14),muted)
         } else {
@@ -2267,7 +2273,7 @@ final class HubSurface: NSView, NSDraggingSource {
         }
         if snapshot.clipWarning {
             let warning = box(rect.midX-32,0,64,HubRail.margin)
-            target(warning,.connection,hint:snapshot.clipHeaderHint)
+            target(warning,snapshot.canEnable ? .preferences(.files) : .connection,hint:snapshot.clipHeaderHint)
             g.flat(box(rect.midX-2,HubRail.margin/2-2,4,4),2,snapshot.canEnable ? g.color(0xffbe75) : muted)
         }
     }
@@ -2827,7 +2833,7 @@ final class DesktopHub {
             let screen = panel?.screen
             editLayout()
             if let screen { show(on: HubAnchor(screen), hover: false) }
-        case .settings, .connection, .source:
+        case .settings, .connection, .preferences, .source:
             suppressUntilLeave = true
             closeImmediately()
             perform(action)

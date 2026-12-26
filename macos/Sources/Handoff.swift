@@ -678,7 +678,7 @@ final class HubHandoff {
                 guard let frame = HandoffGate.eligibleFrame(point,edge:side,screens:screenList,
                                                             selected:selection,excluded:nil) else { return }
                 let slot = route(side:side,point:point).slot
-                guard slot >= 0 else { resetGestures(); return }
+                guard slot >= 0 else { resetGestures(); missingTarget(side); return }
                 let held = plan.extraChord.flatMap { $0.modifiers == modifiers ? $0 : nil } ?? plan.chord
                 pending = HandoffRelease(binding:held,began:time,edgeFrame:frame,side:side,target:slot)
                 return
@@ -713,6 +713,13 @@ final class HubHandoff {
         startTimer()
     }
 
+    private func missingTarget(_ side:HandoffEdge) {
+        let reason = mi_desk_self() < 0 ? "等待载入共享配置。" :
+            side.label + "没有相邻电脑，请检查「设备与屏幕」中的排列。"
+        guard status != reason else { return }
+        status = reason
+        onChange?()
+    }
     func probe() { run(test:true) }
     private func run(test:Bool,side:HandoffEdge = .off,point:NSPoint = .zero,expectedSlot:Int32? = nil) {
         guard running, !busy, !recording, test || options.enabled else { return }
@@ -725,7 +732,7 @@ final class HubHandoff {
                 status = "请先在「设备与屏幕」确认本机和对端通道。"
                 onChange?()
                 if !test { ClipboardHUD.shared.showHandoff(status,warning:true) }
-            }
+            } else { missingTarget(side) }
             return
         }
         let local = HandoffChannels(mouse:route.ml,keyboard:route.kl)

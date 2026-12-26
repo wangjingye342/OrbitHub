@@ -42,16 +42,19 @@ static uint64_t rev=1;
 static int available=128;
 static const char *fakeKey="0123456789abcdef0123456789abcdef";
 static bool online=true;
-static string configured,hint;
+static string configured,hint,deskTrust,deskHint;
 extern "C" {
 int HandoffLocal(){return 2;}
 int HandoffKeyboardLocal(){return 1;}
 int HandoffMouse(){return 1;}
 int HandoffDwell(){return 1;}
+BOOL HandoffOwnsEdge(HMONITOR,const RECT*,POINT){return FALSE;}
 void HandoffDeskDwell(int){}
 void HandoffDeskTick(){}
 void HandoffDeskPrompt(HWND){assert(false);}
-void mi_desk_configure(const char*,const char*,const char*,const char*,int,int,int){}
+void mi_desk_configure(const char*,const char*key,const char*ip,const char*,int,int,int){
+    deskTrust=key;deskHint=ip;
+}
 void mi_desk_screens(const MIDeskRect*,int){}
 void mi_desk_stop(){}
 int mi_desk_prompt(){return 0;}
@@ -317,9 +320,11 @@ static void testMembership() {
     ui.share.root="private-test-shelf";ui.share.mode=Paired;ui.share.grant="same";
     Hub_UpdatePeer(TRUE,"same","unused","192.0.2.5");
     assert(configured==fakeKey && hint=="192.0.2.5");
+    assert(deskTrust==fakeKey && deskHint==hint);
     ui.files.push_back({"stale",L"only in previous shelf",L"C:\\sample",0});ui.selected.insert("stale");
     Hub_UpdatePeer(FALSE,"same","unused","");
     assert(configured.empty() && hint.empty() && ui.files.empty() && ui.selected.empty());
+    assert(deskTrust.empty() && deskHint.empty());
     Hub_UpdatePeer(TRUE,"same","unused","192.0.2.5");
     assert(configured==fakeKey);
     assert(ui.share.persist(Paired,{}));
@@ -327,11 +332,21 @@ static void testMembership() {
     reboot.restoreGrant();assert(reboot.mode==Paired && reboot.grant=="same");
     Hub_UpdatePeer(TRUE,"someone-else","unused","192.0.2.7");
     reboot.restoreGrant();assert(reboot.mode==Local && reboot.grant.empty() && configured.empty());
+    // Local shelf still permits a paired desk. A deliberately selected
+    // invitation group is independent of the current display peer.
+    assert(deskTrust==fakeKey && deskHint=="192.0.2.7");
+    const string group="123456789abcdef0123456789abcdef0";
+    assert(ui.share.persist(Group,group));
+    Hub_UpdatePeer(TRUE,"someone-else","unused","192.0.2.7");
+    assert(configured==group && deskTrust==group && deskHint.empty());
+    Hub_UpdatePeer(FALSE,"","","");
+    assert(deskTrust==group && deskHint.empty());
     assert(ui.share.persist(Group,fakeKey));
     reboot.restoreGrant();assert(reboot.mode==Group && reboot.group==fakeKey);
     assert(save(L"HubEdge",Right) && save(L"HubShortcut",2));
     assert(pref(L"HubEdge",Off)==Right && pref(L"HubShortcut",4)==2);
     assert(save(L"HubEdge",255) && pref(L"HubEdge",Off)==Top);
+    Hub_UpdatePeer(TRUE,"someone-else","unused","192.0.2.7");
     assert(ui.share.persist(Paired,{}));
     Hub_UpdatePeer(TRUE,"someone-else","unused","192.0.2.7");
 }
@@ -396,7 +411,10 @@ static void testControls() {
     wcscpy(ui.model.clipStatus,L"不支持此内容");
     assert(ui.clipIssue());auto cm=actionsFor(ClipBase,ui.model);
     assert(cm.items.front().command==ClipLink);
-    menuCommand(cm.items[0].command,ui.model);assert(invoked==HUB_LINK);
+    menuCommand(cm.items[0].command,ui.model);assert(invoked==HUB_CLIP_SETTINGS);
+    auto shelf=actionsFor(Browse,ui.model);assert(shelf.items[1].command==ClipLink);
+    auto devices=actionsFor(Devices,ui.model);
+    menuCommand(devices.items.front().command,ui.model);assert(invoked==HUB_LINK);
     wcscpy(ui.model.clipStatus,L"已发送图片");
     for(int n=0;n<=8;n++) {
         ui.model.count=n;ui.inputStart=0;

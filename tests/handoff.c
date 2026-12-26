@@ -85,6 +85,134 @@ static void route(int m,int k,int to_m,int to_k,int mouse_model,int keyboard_mod
     verify(mi_handoff_route(m,k,to_m,to_k,mouse_model,keyboard_model,send),code,writes);
 }
 
+typedef struct {
+    Fake *slot[6];
+    int pid[6],kind[6];
+    int reads[6],indexes,stale,unsupported,no_reply;
+} Unifying;
+
+static int usb_exchange(void *ctx,const unsigned char *q,int n,unsigned char *r,int read) {
+    Unifying *usb=ctx;
+    if(q[1]==0xff) {
+        // Read-only 1.0 pairing information is a short request whose
+        // positive response arrives on a different (long) report ID.
+        assert(read && r && n==7 && q[0]==0x10 && q[2]==0x83 && q[3]==0xb5);
+        assert(!q[5] && !q[6] && q[4]>=0x20 && q[4]<=0x25);
+        int i=q[4]-0x20;
+        ++usb->indexes;
+        if(usb->no_reply)return 0;
+        if(!usb->pid[i] || usb->unsupported) {
+            unsigned char error[]={0x10,0xff,0x8f,0x83,0xb5,3,0};
+            if(usb->unsupported)error[5]=1;
+            memcpy(r,error,sizeof error);
+        } else {
+            memcpy(r,q,5);r[0]=0x11;
+            if(usb->stale)r[4]++;
+            r[7]=(unsigned char)(usb->pid[i]>>8);
+            r[8]=(unsigned char)usb->pid[i];
+            r[11]=(unsigned char)usb->kind[i];
+        }
+        return 1;
+    }
+    assert(q[1]>=1 && q[1]<=6);
+    int i=q[1]-1;
+    if(read)++usb->reads[i];
+    if(!usb->slot[i]) {
+        assert(read && r);
+        r[0]=0x10;r[1]=q[1];r[2]=0x8f;r[3]=q[2];r[4]=q[3];r[5]=8;
+        return 1;
+    }
+    return exchange(usb->slot[i],q,n,r,read);
+}
+
+static int reverse(Unifying *usb,int both,int model,int key_target,int result,int writes) {
+    // Mac: receiver mouse on host 1, direct Bluetooth keyboard on 2 or 3.
+    MIHandoff s={0};
+    s.local[0]=1;s.local[1]=keyboard.channel;
+    s.target[0]=expected[0]=2;s.target[1]=expected[1]=key_target;
+    s.send=MI_HANDOFF_SEND;s.mouse=model;s.keyboard=MI_K380;
+    count=usb->indexes=0;
+    memset(usb->reads,0,sizeof usb->reads);
+    int slots=mi_handoff_receiver(&s,usb,usb_exchange,20,both);
+    mi_handoff_offer(&s,&keyboard,exchange,keyboard.slot,keyboard.length,MI_K380);
+    mi_handoff_finish(&s);
+    verify((MIHandoffResult){s.result,s.devices[0].host,s.devices[1].host},result,writes);
+    return slots;
+}
+
+static void receiver_paths(void) {
+    unsigned char q[]={0x10,255,0x83,0xb5,0x21,0,0},r[20]={0x11,255,0x83,0xb5,0x21};
+    assert(mi_handoff_matches(q,r,20));
+    r[4]=0x22;assert(!mi_handoff_matches(q,r,20));
+    r[4]=0x21;r[1]=0;assert(!mi_handoff_matches(q,r,20));
+    r[1]=255;r[0]=0x10;assert(!mi_handoff_matches(q,r,7));
+    r[2]=0x8f;r[3]=0x83;r[4]=0xb5;r[5]=3;
+    assert(mi_handoff_matches(q,r,7));
+    r[4]=0xb4;assert(!mi_handoff_matches(q,r,7));
+
+    for(int model=MI_VERTICAL;model<=MI_MASTER3;model+=2) {
+        Unifying usb={0};
+        mouse=(Fake){1,4,20,1,3,10,0,
+                     model==MI_VERTICAL?"MX Vertical Wireless Mouse":"MX Master 3 Wireless Mouse"};
+        keyboard=(Fake){1,0,20,2,3,7,0,"Keyboard K380"};
+        usb.slot[3]=&mouse;usb.kind[3]=2;
+        int pid=usb.pid[3]=model==MI_VERTICAL?0x407b:0x4082;
+        assert(reverse(&usb,1,model,1,MI_HANDOFF_OK,2)==1);
+        assert(usb.indexes==6);
+        for(int i=0;i<6;i++)assert(usb.reads[i]==(i==3?2:0));
+        sleeping=1;keyboard.channel=3;
+        assert(reverse(&usb,1,model,2,MI_HANDOFF_OK,2)==1);
+        assert(!sleeping && usb.reads[3]==3);
+        keyboard.channel=2;keyboard.hosts=2;
+        reverse(&usb,1,model,3,MI_HANDOFF_UNSUPPORTED,0);
+        keyboard.hosts=3;
+        reverse(&usb,1,model,3,MI_HANDOFF_OK,2);
+        mouse.channel=2;reverse(&usb,1,model,1,MI_HANDOFF_WRONG_HOST,0);mouse.channel=1;
+        // A paired device can be offline. Never infer the host from its slot.
+        usb.slot[3]=NULL;reverse(&usb,1,model,1,MI_HANDOFF_NO_MOUSE,0);usb.slot[3]=&mouse;
+        usb.pid[3]=0x9999;reverse(&usb,1,model,1,MI_HANDOFF_NO_MOUSE,0);
+        assert(!usb.reads[3]);
+        usb.pid[3]=pid;usb.kind[3]=1;
+        reverse(&usb,1,model,1,MI_HANDOFF_NO_MOUSE,0);
+        assert(!usb.reads[3]);usb.kind[3]=2;
+        reverse(&usb,1,model==MI_VERTICAL?MI_MASTER3:MI_VERTICAL,1,MI_HANDOFF_OTHER_MOUSE,0);
+        assert(!usb.reads[3]);
+        Fake extra=mouse;extra.slot=6;
+        usb.slot[5]=&extra;usb.kind[5]=2;usb.pid[5]=pid;
+        assert(reverse(&usb,1,model,1,MI_HANDOFF_DUPLICATE,0)==2);
+        usb.slot[5]=NULL;usb.pid[5]=0;
+        // Unsupported older receiver, late answer for a different slot,
+        // missing read, and a single long interface all use exact names.
+        usb.unsupported=1;assert(reverse(&usb,1,model,1,MI_HANDOFF_OK,2)==-1);
+        assert(usb.indexes==1 && usb.reads[3]>2);usb.unsupported=0;
+        usb.stale=1;assert(reverse(&usb,1,model,1,MI_HANDOFF_OK,2)==-1);
+        assert(usb.indexes==4 && usb.reads[3]>2);usb.stale=0;
+        usb.no_reply=1;assert(reverse(&usb,1,model,1,MI_HANDOFF_OK,2)==-1);
+        assert(usb.indexes==1);usb.no_reply=0;
+        assert(reverse(&usb,0,model,1,MI_HANDOFF_OK,2)==-1);
+        assert(!usb.indexes && usb.reads[3]>2);
+        mouse.name="MX Master 3S";
+        reverse(&usb,0,model,1,MI_HANDOFF_NO_MOUSE,0);
+    }
+    // Shared receiver, keyboard in a lower slot. Device order must not
+    // change the requested host numbers or allow either write before both
+    // live host checks have succeeded.
+    Unifying usb={0};
+    mouse=(Fake){1,5,20,1,3,10,0,"MX Vertical"};
+    keyboard=(Fake){1,2,20,3,3,7,0,"MX Keys"};
+    usb.pid[4]=0x407b;usb.kind[4]=2;usb.slot[4]=&mouse;
+    usb.pid[1]=0x408a;usb.kind[1]=1;usb.slot[1]=&keyboard;
+    MIHandoff s={0};
+    s.mouse=MI_VERTICAL;s.keyboard=MI_MX_KEYS;s.send=MI_HANDOFF_SEND;
+    s.local[0]=1;s.local[1]=3;
+    s.target[0]=expected[0]=3;s.target[1]=expected[1]=1;
+    count=0;
+    assert(mi_handoff_receiver(&s,&usb,usb_exchange,20,1)==2);
+    assert(!count && usb.reads[1]==2 && usb.reads[4]==2);
+    mi_handoff_finish(&s);
+    verify((MIHandoffResult){s.result,s.devices[0].host,s.devices[1].host},MI_HANDOFF_OK,2);
+}
+
 static void three_channels(void) {
     assert(mi_handoff_model(0xb35b)==MI_MX_KEYS && mi_handoff_model(0xb342)==MI_K380);
     assert(mi_handoff_model(0xb020)==MI_VERTICAL && mi_handoff_model(0xb023)==MI_MASTER3);
@@ -200,5 +328,6 @@ int main(void) {
         keyboard.feature=0;check(m,k,MI_VERTICAL,1,2,0);
     }
     three_channels();
-    puts("Handoff: three channels, independent models and targets, legacy mode, probes, routing and failures passed.");
+    receiver_paths();
+    puts("Handoff: three channels, Unifying slots, Bluetooth return path, legacy mode and failures passed.");
 }

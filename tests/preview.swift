@@ -146,7 +146,7 @@ for enlarged in [false,true] {
 }
 print("Panel alpha at all four corners, both themes, display sizing and input hit areas passed.")
 
-// Capture the display tab on the isolated runner. Keep network settings out of previews.
+// Capture every settings page with sample names, addresses and permissions.
 UserDefaults.standard.register(defaults:["SharedDisplay":"LHC907D","LinkEnabled":true])
 let settings = SettingsWindowController()
 let previewHub = DesktopHub() // not started, no network listener or hotkey registration
@@ -154,19 +154,16 @@ settings.hub = previewHub
 settings.displayCount = { 1 }
 settings.displayKey = { _ in "LHC907D" }
 settings.inputList = { sample.inputs }
+settings.localAddress = { "192.0.2.11" }
 settings.show()
 let window = app.windows.first { $0.title == "OrbitHub 设置" }!
 let content = window.contentView!
 content.layoutSubtreeIfNeeded()
 window.displayIfNeeded()
 let bitmap = content.bitmapImageRepForCachingDisplay(in: content.bounds)!
-content.cacheDisplay(in: content.bounds, to: bitmap)
-try bitmap.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: "mac-settings.png"))
-// Settings are informational. Opening them does not transmit anything.
-settings.localAddress = { "192.0.2.11" }
-settings.show(openLink:true)
-content.layoutSubtreeIfNeeded()
-window.displayIfNeeded()
+// The first settings view should open the device connection page even
+// before any user has chosen to synchronize a profile.
+precondition(visibleLabels(content).contains("设置来源"))
 precondition(!ClipboardSync.enabled && !ClipboardSync.canEnable && ClipboardSync.limitMB == 30)
 do {
     let suite = "OrbitHub.PreviewConsent." + UUID().uuidString
@@ -190,24 +187,40 @@ func visibleLabels(_ view: NSView) -> [String] {
     if let field = view as? NSTextField { return [field.stringValue] }
     return view.subviews.flatMap(visibleLabels)
 }
-let linkLabels = visibleLabels(content)
-precondition(["剪贴板同步", "同步图片", "同步文本", "同步文件", "单张图片上限", "同步状态"]
-    .allSatisfy(linkLabels.contains))
-content.cacheDisplay(in:content.bounds,to:bitmap)
-try bitmap.representation(using:.png,properties:[:])!.write(to:URL(fileURLWithPath:"mac-pairing.png"))
-precondition(SettingsSection.allCases.map { $0.title } == ["工具台","显示器","互联与同步","通用"])
-settings.show(openHub: true)
+precondition(SettingsSection.allCases.map { $0.title } == ["设备与同步","键鼠切换","显示器","剪贴板与文件","工具台","通用"])
+let settingPages: [(SettingsSection,String,[String])] = [
+    (.link,"pairing",["当前连接","对端电脑","设置来源","同步状态","连接诊断","移除配对"]),
+    (.handoff,"handoff-settings",["本机键鼠","设备与屏幕","按屏幕排列切换","联动键盘","联动鼠标",
+                                  "鼠标通道","键盘通道","兼容互换键位","触边屏幕"]),
+    (.display,"settings",["显示器与本机端口","桌面与 HDR","切走后自动收拢桌面到内建屏"]),
+    (.files,"files-settings",["剪贴板同步","同步图片","同步文本","同步文件","单张图片上限","同步状态",
+                               "文件暂存区","同步范围","保留时间","暂存容量"]),
+    (.hub,"hub-settings",["呼出方式","全局快捷键","悬停展开","模块布局","显示与排序","快捷入口","经典显示器面板"]),
+    (.general,"general-settings",["启动与权限","开机自动启动","系统权限","应用与更新","诊断与日志"])
+]
+precondition(settingPages.map { $0.0 } == SettingsSection.allCases)
+for dark in [false,true] {
+    window.appearance = NSAppearance(named:dark ? .darkAqua : .aqua)
+    for (section,filename,required) in settingPages {
+        settings.show(section:section)
+        content.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+        let labels = visibleLabels(content)
+        precondition(required.allSatisfy(labels.contains), "Incomplete settings page \(section.title)")
+        if section == .hub { precondition(!labels.contains("设备与屏幕") && !labels.contains("剪贴板同步")) }
+        if section == .link { precondition(!labels.contains("文件暂存区") && !labels.contains("启用键鼠切换")) }
+        if section == .files || section == .handoff || section == .general || section == .link {
+            precondition(permissionButton(content) != nil)
+        }
+        content.cacheDisplay(in:content.bounds,to:bitmap)
+        let suffix = dark ? "-dark" : ""
+        try bitmap.representation(using:.png,properties:[:])!.write(to:URL(fileURLWithPath:"mac-\(filename)\(suffix).png"))
+    }
+}
+settings.show(section:.handoff)
 content.layoutSubtreeIfNeeded()
 window.displayIfNeeded()
-let hubLabels = visibleLabels(content)
-precondition(permissionButton(content) != nil)
-precondition(["呼出方式","全局快捷键","悬停展开","模块布局","显示与排序","文件暂存区","同步范围","保留时间","暂存容量","快捷入口","经典显示器面板"]
-    .allSatisfy(hubLabels.contains))
-content.cacheDisplay(in:content.bounds,to:bitmap)
-try bitmap.representation(using:.png,properties:[:])!.write(to:URL(fileURLWithPath:"mac-hub-settings.png"))
 do {
-    precondition(["设备与屏幕","按屏幕排列切换","联动键盘","联动鼠标","鼠标通道","键盘通道","兼容互换键位"]
-        .allSatisfy(hubLabels.contains))
     func findDesk(_ view:NSView) -> DeskMapView? {
         if let map = view as? DeskMapView { return map }
         for child in view.subviews {
@@ -217,6 +230,7 @@ do {
     }
     let map = findDesk(content)!
     precondition(map.computers.count == 3 && map.computers[0].screens.count == 2)
+    precondition(map.computers.map { $0.letter } == ["A","B","C"])
     func box(_ i:Int,_ j:Int) -> NSRect {
         let device = map.computers[i]
         let r = map.frame(for:device,screen:device.screens[j])
@@ -236,8 +250,14 @@ do {
     settings.refreshDesk()
     let updated = findDesk(content)!.enclosingScrollView!
     precondition(abs(oldOffset-updated.contentView.bounds.origin.y) < 1)
+    let bottom = max(0,(updated.documentView?.bounds.height ?? 0)-updated.contentView.bounds.height)
+    updated.contentView.scroll(to:NSPoint(x:0,y:bottom))
+    updated.reflectScrolledClipView(updated.contentView)
+    window.displayIfNeeded()
+    content.cacheDisplay(in:content.bounds,to:bitmap)
+    try bitmap.representation(using:.png,properties:[:])!.write(to:URL(fileURLWithPath:"mac-handoff-methods.png"))
 }
-settings.show(openLink: true)
+settings.show(section:.link)
 content.layoutSubtreeIfNeeded()
 window.displayIfNeeded()
 // Verify the visible settings button opens the same window as the guide.

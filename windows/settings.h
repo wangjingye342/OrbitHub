@@ -15,7 +15,7 @@ enum {
 
 // 设置窗口的标签页（与 macOS 端保持一致）
 enum {
-    STAB_HUB, STAB_DISPLAY, STAB_LINK, STAB_GENERAL, STAB_COUNT
+    STAB_LINK, STAB_HANDOFF, STAB_DISPLAY, STAB_CLIP, STAB_HUB, STAB_GENERAL, STAB_COUNT
 };
 
 #define SETTINGS_MAX_ROWS 80
@@ -30,6 +30,7 @@ typedef struct {
     BOOL  on;            // SR_SWITCH 用
     BOOL  enabled;
     BOOL  primary;
+    int   member;        // 设置组内的计算机编号 1..3，其他行 0
     WCHAR detail[96];    // 普通行的补充说明
 } SetRow;
 

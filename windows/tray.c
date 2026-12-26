@@ -2084,7 +2084,7 @@ static void setRow(SetRow *r, int tab, int kind, int id, int index, const WCHAR 
     r->kind = kind;
     r->id = id;
     r->index = index;
-    r->enabled = TRUE;
+    r->enabled = id != 0;
     if (label) wcsncpy(r->label, label, 63);
     if (value) wcsncpy(r->value, value, 71);
 }
@@ -2093,25 +2093,46 @@ static int buildClipboardRows(SetRow *rows) {
     char binding[33];
     BOOL ready=clipPeerReady(binding);
     int enabled=clipMask(binding),paused=clipAuthorized(binding)&~enabled,n=0;
-    setRow(&rows[n++],STAB_LINK,SR_GROUP,0,0,L"剪贴板同步",L"两台电脑都需开启对应类型");
+    setRow(&rows[n++],STAB_CLIP,SR_GROUP,0,0,L"剪贴板同步",L"在两台电脑上分别开启");
     for(size_t i=0;i<CLIP_OPTION_COUNT;i++) {
         ClipOption *option=&clipOptions[i];
         const WCHAR *hint=(paused&option->kind) ?
             (ready ? L"已在其他电脑暂停，点击恢复同步" : L"同步已暂停，请先连接另一台电脑") : option->hint;
-        setRow(&rows[n],STAB_LINK,SR_SWITCH,option->id,0,option->label,hint);
+        setRow(&rows[n],STAB_CLIP,SR_SWITCH,option->id,0,option->label,hint);
         rows[n].on=(enabled & option->kind)!=0;
         rows[n].enabled=rows[n].on || ready;
         n++;
     }
     WCHAR limit[32];
     swprintf(limit,32,L"%lu MB",clipLimitMB);
-    setRow(&rows[n++],STAB_LINK,SR_ROW,SID_CLIP_LIMIT,0,L"单张图片上限",limit);
-    setRow(&rows[n],STAB_LINK,SR_ROW,0,0,L"同步状态",clipStatus(ready,enabled));
+    setRow(&rows[n++],STAB_CLIP,SR_ROW,SID_CLIP_LIMIT,0,L"单张图片上限",limit);
+    setRow(&rows[n],STAB_CLIP,SR_ROW,0,0,L"同步状态",clipStatus(ready,enabled));
     rows[n++].enabled=FALSE;
     return n;
 }
 
 static void buildSettingsRows(SetRow *rows, int *pn) {
+    int n=0;
+    WCHAR pairVal[96];
+    if(!g_linkOn)wcscpy(pairVal,L"已关闭");
+    else if(!listening)wcscpy(pairVal,L"无法监听端口，正在重试");
+    else if(Link_Online()) {
+        WCHAR ip[40]=L"";
+        MultiByteToWideChar(CP_UTF8,0,Link_PeerIp(),-1,ip,40);
+        swprintf(pairVal,96,L"在线 · %ls",ip);
+    } else if(mi_pair_conflict(pairSession)) wcscpy(pairVal,L"匹配到多个设备或屏幕，已暂停");
+    else if(!*sharedKey && !g_monTotal) wcscpy(pairVal,L"等待显示器接入");
+    else wcscpy(pairVal,*peerPin?L"等待对方重新上线":L"正在自动发现");
+    setRow(&rows[n++], STAB_LINK, SR_GROUP, 0, 0, L"局域网联动", NULL);
+    setRow(&rows[n], STAB_LINK, SR_SWITCH, SID_LINK, 0, L"连接另一台电脑", pairVal);
+    rows[n++].on=g_linkOn;
+    int si=uniqueMonitor(sharedKey);
+    WCHAR screen[72];
+    if(si>=0) swprintf(screen,72,L"%.30ls · %.7ls",g_mons[si].name,sharedKey);
+    else wcscpy(screen,sharedKey[0]?L"未连接或型号重复":L"自动识别");
+    setRow(&rows[n++],STAB_LINK,SR_ROW,SID_SHARED,0,L"共享显示器",screen);
+
+    n+=buildClipboardRows(rows+n);
     WCHAR capacity[72];
     int count = mi_shelf_count();
     uint64_t bytes = 0;
@@ -2126,15 +2147,35 @@ static void buildSettingsRows(SetRow *rows, int *pn) {
         HandoffEdge(), HandoffDwell(), HandoffChordEdge(), HandoffDirect(),
         HandoffBindingName(0), HandoffBindingName(1),
         mi_desk_model(MI_DESK_KEYBOARD),mi_desk_count(),mi_desk_layout(),mi_desk_role(),
-        deskStatus,mouseRoute,keyboardRoute
+        deskStatus,mouseRoute,keyboardRoute,Hub_HandoffScreensName()
     };
-    int n = buildHubRows(rows, Hub_Shortcut(), Hub_EdgeName(), Hub_SizeName(), Hub_ScreensName(),
+    n += buildHubRows(rows+n, Hub_Shortcut(), Hub_EdgeName(), Hub_SizeName(), Hub_ScreensName(),
                          Hub_Scope(), capacity, Hub_LayoutName(), &handoff);
+
+    setRow(&rows[n++], STAB_LINK, SR_GROUP, 0, 0, L"连接诊断", NULL);
+    WCHAR addr[96]={0};
+    MultiByteToWideChar(CP_UTF8, 0, Link_LocalIp(), -1, addr, 96);
+    addr[95] = 0;
+    WCHAR addrFull[128];
+    swprintf(addrFull, 128, L"%ls:%d", addr, g_linkPort);
+    setRow(&rows[n++], STAB_LINK, SR_ROW, 0, 0, L"本机地址", addrFull);
+
+    WCHAR pv[64]={0};
+    if (Link_PeerVersion()[0]) {
+        MultiByteToWideChar(CP_UTF8, 0, Link_PeerVersion(), -1, pv, 64);
+        pv[63] = 0;
+    } else {
+        wcscpy(pv, L"暂不可用");
+    }
+    setRow(&rows[n++], STAB_LINK, SR_ROW, 0, 0, L"对端版本", pv);
+
+    setRow(&rows[n++],STAB_LINK,SR_ROW,SID_RESET,0,L"忘记配对",L"同时关闭联动");
+    rows[n-1].enabled=*peerPin || Link_Online();
 
     // 显示器
     setRow(&rows[n++], STAB_DISPLAY, SR_GROUP, 0, 0, L"显示器与本机端口", NULL);
 
-    for (int i = 0; i < g_monTotal && i < 4; i++) {
+    for (int i = 0; i < g_monTotal && i < HUB_MAX_MONITORS; i++) {
         WCHAR lbl[64];
         if (g_monTotal>1) swprintf(lbl,64,L"显示器 %d 名称",i+1);
         else wcscpy(lbl,L"显示器名称");
@@ -2162,46 +2203,7 @@ static void buildSettingsRows(SetRow *rows, int *pn) {
     setRow(&rows[n],STAB_DISPLAY,SR_SWITCH,SID_HIDE,0,L"切走后自动复制桌面",NULL);
     rows[n++].on=g_autoHide;
 
-    setRow(&rows[n++], STAB_LINK, SR_GROUP, 0, 0, L"自动连接", NULL);
-    setRow(&rows[n], STAB_LINK, SR_SWITCH, SID_LINK, 0, L"启用局域网联动", NULL);
-    rows[n].on = g_linkOn;
-    n++;
-
-    int si=uniqueMonitor(sharedKey);
-    WCHAR screen[72];
-    if(si>=0) swprintf(screen,72,L"%.30ls · %.7ls",g_mons[si].name,sharedKey);
-    else wcscpy(screen,sharedKey[0]?L"未连接或型号重复":L"自动识别");
-    setRow(&rows[n++],STAB_LINK,SR_ROW,SID_SHARED,0,L"共享显示器",screen);
-    setRow(&rows[n++],STAB_LINK,SR_GROUP,0,0,L"连接状态",NULL);
-    WCHAR pairVal[96];
-    if(!g_linkOn)wcscpy(pairVal,L"已关闭");
-    else if(!listening)wcscpy(pairVal,L"无法监听端口，正在重试");
-    else if(Link_Online()) {
-        WCHAR ip[40]=L"";
-        MultiByteToWideChar(CP_UTF8,0,Link_PeerIp(),-1,ip,40);
-        swprintf(pairVal,96,L"在线 · %ls",ip);
-    } else if(mi_pair_conflict(pairSession)) wcscpy(pairVal,L"匹配到多个设备或屏幕，已暂停");
-    else if(!*sharedKey && !g_monTotal) wcscpy(pairVal,L"等待显示器接入");
-    else wcscpy(pairVal,*peerPin?L"等待对方重新上线":L"正在自动发现");
-    setRow(&rows[n++],STAB_LINK,SR_ROW,0,0,L"对端状态",pairVal);
-    rows[n-1].enabled=FALSE;
-
-    WCHAR addr[96];
-    MultiByteToWideChar(CP_UTF8, 0, Link_LocalIp(), -1, addr, 96);
-    addr[95] = 0;
-    WCHAR addrFull[128];
-    swprintf(addrFull, 128, L"%s:%d", addr, g_linkPort);
-    setRow(&rows[n++], STAB_LINK, SR_ROW, 0, 0, L"本机地址", addrFull);
-    rows[n - 1].enabled = FALSE;
-
-
-    setRow(&rows[n++],STAB_LINK,SR_ROW,SID_RESET,0,L"忘记此电脑",L"同时关闭联动");
-    rows[n-1].enabled=*peerPin || Link_Online();
-
-    n+=buildClipboardRows(rows+n);
-
     // 通用
-
     setRow(&rows[n++], STAB_GENERAL, SR_GROUP, 0, 0, L"应用与更新", NULL);
 
     setRow(&rows[n], STAB_GENERAL, SR_SWITCH, SID_AUTOSTART, 0, L"开机自动启动", NULL);
@@ -2216,24 +2218,13 @@ static void buildSettingsRows(SetRow *rows, int *pn) {
     } else if (g_onlineState == 2 && g_onlineInfo.version[0]) {
         WCHAR wv[64] = L"";
         MultiByteToWideChar(CP_UTF8, 0, g_onlineInfo.version, -1, wv, 64);
-        swprintf(updVal, 72, L"更新到 v%s", wv);
+        swprintf(updVal, 72, L"更新到 v%ls", wv);
     }
     setRow(&rows[n++], STAB_GENERAL, SR_ROW, SID_UPDATE, 0, L"检查更新", updVal);
     setRow(&rows[n++], STAB_GENERAL, SR_ROW, SID_ABOUT, 0, L"关于 OrbitHub", L"v" APP_VERSION);
 
-    setRow(&rows[n++], STAB_GENERAL, SR_GROUP, 0, 0, L"配置与诊断", NULL);
+    setRow(&rows[n++], STAB_GENERAL, SR_GROUP, 0, 0, L"配置与日志", NULL);
     setRow(&rows[n++], STAB_GENERAL, SR_ROW, SID_EDITCFG, 0, L"编辑配置文件", L"inputs.ini");
-
-    WCHAR pv[64];
-    if (Link_PeerVersion()[0]) {
-        MultiByteToWideChar(CP_UTF8, 0, Link_PeerVersion(), -1, pv, 64);
-        pv[63] = 0;
-    } else {
-        wcscpy(pv, L"未报版本");
-    }
-    setRow(&rows[n++], STAB_GENERAL, SR_ROW, 0, 0, L"对端版本", pv);
-    rows[n - 1].enabled = FALSE;
-
     setRow(&rows[n++], STAB_GENERAL, SR_ROW, SID_LOG, 0, L"调试日志", L"点击打开");
 
     *pn = n;
@@ -2399,6 +2390,11 @@ static void onSettingsAction(int id, int index) {
     case SID_HANDOFF_KEYBOARD_CHANNEL:
         HandoffDeskOpen(SettingsHandle(),id==SID_HANDOFF_DESK ? 3 :
                         id==SID_HANDOFF_MOUSE_CHANNEL ? MI_DESK_MOUSE : MI_DESK_KEYBOARD);
+        refreshSettings();
+        break;
+    case SID_HANDOFF_SCREENS:
+        Hub_ChooseHandoffScreens(SettingsHandle());
+        HandoffResetGesture();
         refreshSettings();
         break;
     case SID_HANDOFF_EDGE:
@@ -2743,7 +2739,7 @@ static void handleCommand(int id) {
         // 右键面板上的端口，直接改名
         doRenameInput(id - ID_RENAME_BASE);
     } else if (id == ID_SETTINGS || id == ID_LINK_SETTINGS) {
-        openSettings(id == ID_LINK_SETTINGS ? STAB_LINK : STAB_HUB);
+        openSettings(STAB_LINK);
     } else if (id == ID_EXIT) {
         DestroyWindow(g_hwnd);
     } else if (id >= 100 && id < 1000) {
@@ -2858,8 +2854,9 @@ static BOOL hubMatchesMonitors(const HubSnapshot *view) {
 
 static void hubAction(int action,DWORD value,const HubSnapshot *view) {
     switch(action) {
-    case HUB_LINK: openSettings(STAB_LINK);return;
-    case HUB_SETTINGS: openSettings(STAB_HUB);return;
+    case HUB_LINK:
+    case HUB_SETTINGS: openSettings(STAB_LINK);return;
+    case HUB_CLIP_SETTINGS: openSettings(STAB_CLIP);return;
     case HUB_DISPLAY_SETTINGS: openSettings(STAB_DISPLAY);return;
     case HUB_CLASSIC: g_hasAnchor=FALSE;showMenu();return;
     case HUB_CLIP: {

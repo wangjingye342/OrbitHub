@@ -137,13 +137,17 @@ struct Glass {
 // The sidebar and the compact tab strip use the same page IDs, buttons,
 // animated selection position and keyboard navigation.
 enum SettingsSection: Int, CaseIterable {
-    case hub, display, link, general
+    case link, handoff, display, files, hub, general
+    static let dividerIndex = 4
+    var short: String { ["设备","键鼠","显示器","剪贴板","工具台","通用"][rawValue] }
 
     var title: String {
         switch self {
         case .hub: return "工具台"
         case .display: return "显示器"
-        case .link: return "互联与同步"
+        case .link: return "设备与同步"
+        case .handoff: return "键鼠切换"
+        case .files: return "剪贴板与文件"
         case .general: return "通用"
         }
     }
@@ -151,13 +155,16 @@ enum SettingsSection: Int, CaseIterable {
         switch self {
         case .hub: return "rectangle.split.2x1"
         case .display: return "display"
-        case .link: return "link"
+        case .link: return "network"
+        case .handoff: return "keyboard"
+        case .files: return "doc.on.clipboard"
         case .general: return "gearshape"
         }
     }
 }
 
 private final class TabButton: NSButton {
+    override var isFlipped: Bool { true }
     var sidebar = false
     var isCurrent = false
     override func keyDown(with event:NSEvent) {
@@ -167,19 +174,19 @@ private final class TabButton: NSButton {
     }
     override func draw(_ dirtyRect:NSRect) {
         let g = Glass(dark:effectiveAppearance.bestMatch(from:[.aqua,.darkAqua]) == .darkAqua)
-        let focus = g.color(g.dark ? 0xa5eaff : 0x125794)
-        let tint = sidebar ? (isCurrent ? focus : g.ink) : (isCurrent ? g.ink : g.sub)
+        let tint = isCurrent ? g.accent : (sidebar ? g.ink : g.sub)
+        let section = SettingsSection.allCases[tag]
         let attrs: [NSAttributedString.Key:Any] = [
             .font:font ?? NSFont.systemFont(ofSize:13), .foregroundColor:tint]
-        let size = (title as NSString).size(withAttributes:attrs)
-        let x = sidebar ? CGFloat(12) : (bounds.width-size.width-23)/2
+        let fits = (title as NSString).size(withAttributes:attrs).width <= bounds.width-6
+        let text = (sidebar || fits ? title : section.short) as NSString
+        let size = text.size(withAttributes:attrs)
         if isHighlighted { g.highlight(bounds) }
-        g.symbol(SettingsSection.allCases[tag].symbol,NSRect(x:x,y:bounds.midY-8,width:16,height:16),tint)
-        (title as NSString).draw(at:NSPoint(x:x+(sidebar ? 25 : 23),y:(bounds.midY-size.height/2).rounded()),withAttributes:attrs)
-        if sidebar && isCurrent {
-            focus.setFill()
-            NSBezierPath(ovalIn:NSRect(x:bounds.maxX-15,y:bounds.midY-2.5,width:5,height:5)).fill()
-        }
+        let icon = NSRect(x:sidebar ? 12 : bounds.midX-8,
+                          y:sidebar ? bounds.midY-8 : 6,width:16,height:16)
+        g.symbol(section.symbol,icon,tint)
+        text.draw(at:NSPoint(x:sidebar ? 38 : (bounds.midX-size.width/2).rounded(),
+                             y:sidebar ? (bounds.midY-size.height/2).rounded() : 25),withAttributes:attrs)
     }
 }
 
@@ -206,6 +213,7 @@ final class SettingsTabs: NSView {
             button.sidebar = sidebar
             button.tag = i
             button.setAccessibilityLabel(title)
+            if !sidebar { button.toolTip = title }
             button.setAccessibilityRole(.radioButton)
             items.append(button)
             addSubview(button)
@@ -223,13 +231,18 @@ final class SettingsTabs: NSView {
             window?.makeFirstResponder(items[next])
         } else { super.keyDown(with:event) }
     }
+    private static let spacing: CGFloat = 14
+    static var sidebarHeight: CGFloat { CGFloat(SettingsSection.allCases.count)*39 + spacing }
     private func segment(_ index:CGFloat) -> NSRect {
+        let gap = Self.spacing
+        let count = CGFloat(max(1,items.count))
+        let fraction = max(0,min(1,index-CGFloat(SettingsSection.dividerIndex-1)))
         if sidebar {
-            let height = bounds.height/CGFloat(max(1,items.count))
-            return NSRect(x:0,y:height*index+2,width:bounds.width,height:max(0,height-4))
+            let height = (bounds.height-gap)/count
+            return NSRect(x:0,y:height*index+2+gap*fraction,width:bounds.width,height:max(0,height-4))
         }
-        let width = max(0,(bounds.width-8)/CGFloat(max(1,items.count)))
-        return NSRect(x:4+index*width,y:4,width:width,height:max(0,bounds.height-8))
+        let width = max(0,(bounds.width-gap)/count)
+        return NSRect(x:width*index+gap*fraction+1,y:2,width:max(0,width-2),height:max(0,bounds.height-4))
     }
     override func layout() {
         super.layout()
@@ -252,7 +265,7 @@ final class SettingsTabs: NSView {
         guard items.indices.contains(index) else { return }
         selected = index
         for (i,button) in items.enumerated() {
-            button.font = .systemFont(ofSize:13,weight:index == i ? .semibold : .regular)
+            button.font = .systemFont(ofSize:sidebar ? 13 : 11.5,weight:index == i ? .medium : .regular)
             button.isCurrent = index == i
             button.setAccessibilityValue(index == i ? 1 : 0)
             button.needsDisplay = true
@@ -275,11 +288,15 @@ final class SettingsTabs: NSView {
     }
     override func draw(_ dirtyRect:NSRect) {
         let g = glass
-        if !sidebar { g.track(bounds) }
+        let before = segment(CGFloat(SettingsSection.dividerIndex-1))
+        let after = segment(CGFloat(SettingsSection.dividerIndex))
+        let divider = sidebar
+            ? NSRect(x:11,y:floor((before.maxY+after.minY)/2),width:max(0,bounds.width-22),height:1)
+            : NSRect(x:floor((before.maxX+after.minX)/2),y:10,width:1,height:max(0,bounds.height-20))
+        g.ink.withAlphaComponent(0.10).setFill()
+        divider.fill()
         if hover>=0 && hover != selected { g.highlight(segment(CGFloat(hover))) }
-        if sidebar {
-            g.flat(segment(position),10,g.color(g.dark ? 0xe3f6ff : 0x166fbe,g.dark ? 0.115 : 0.10))
-        } else { g.slider(segment(position)) }
+        g.flat(segment(position),8,g.accent.withAlphaComponent(g.dark ? 0.14 : 0.10))
         if window?.firstResponder === self {
             g.flat(segment(CGFloat(selected)).insetBy(dx:1,dy:1),9,.clear,.keyboardFocusIndicatorColor)
         }
