@@ -160,13 +160,23 @@ static void downloads(void) {
     puts("OrbitHub Windows: beta/stable, channel fallback, cooldown, pinned redirects and verified downloads passed.");
 }
 
+static void upgradeOptions(void) {
+    WCHAR cmd[MAX_PATH*3];
+    assert(setupCommand(L"C:\\下载目录\\更新包.exe",L"D:\\My Apps\\OrbitHub\\MonitorInput.exe",cmd,_countof(cmd)));
+    assert(!wcscmp(cmd,L"\"C:\\下载目录\\更新包.exe\" /SILENT /SP- /SUPPRESSMSGBOXES /NORESTART /DIR=\"D:\\My Apps\\OrbitHub\""));
+    assert(!setupCommand(L"app.exe",L"MonitorInput.exe",cmd,_countof(cmd)));
+    assert(!setupCommand(L"app.exe",L"C:\\Apps\\MonitorInput.exe",cmd,8));
+    assert(Update_CompareVersion("3.1.0","3.1.0-beta.1")>0);
+    assert(Update_CompareVersion("3.1.0","3.0.2")>0);
+}
+
 static void limited(enum Endpoint route,const WCHAR *path,Response *r) {
     if (route==RAW) r->status=403;
     else fetch(route,path,r);
 }
 
 int main(int argc,char **argv) {
-    if (argc==1) { versions();redirects();channels();downloads();return 0; }
+    if (argc==1) { versions();redirects();channels();downloads();upgradeOptions();return 0; }
     int fallback=!strcmp(argv[1],"--live");
     if (!fallback && strcmp(argv[1],"--online")) return 1;
     UpdateOnlineInfo info;

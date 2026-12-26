@@ -4,6 +4,15 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      mac_runner:
+        description: macOS test runner (shipping app is always arm64)
+        required: false
+        type: choice
+        default: macos-15-intel
+        options:
+          - macos-15-intel
+          - macos-15
 
 permissions:
   contents: read
@@ -11,8 +20,8 @@ permissions:
 jobs:
   macos:
     name: macOS (Apple Silicon)
-    # Run native UI tests on the Intel pool. Build the shipping app for arm64.
-    runs-on: macos-15-intel
+    # AppKit runs natively on either pool. The shipping app is always arm64.
+    runs-on: ${{ inputs.mac_runner || 'macos-15-intel' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -303,6 +312,16 @@ jobs:
           & $iscc "/DMyAppVersion=$env:VER" windows/installer.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-Item -ErrorAction Stop "windows/OrbitHub-Setup-$env:VER.exe"
+
+      - name: Validate Windows installation and two in-place upgrades
+        shell: pwsh
+        run: ./tests/windows-upgrade.ps1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OrbitHub-win64-installed-hash
+          if-no-files-found: error
+          path: installed-sha256.txt
 
       - uses: actions/upload-artifact@v4
         with:

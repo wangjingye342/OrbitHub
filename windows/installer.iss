@@ -11,7 +11,7 @@ AppPublisher=OrbitHub
 AppPublisherURL=https://github.com/wangjingye342/OrbitHub
 AppSupportURL=https://github.com/wangjingye342/OrbitHub/issues
 AppUpdatesURL=https://github.com/wangjingye342/OrbitHub/releases
-DefaultDirName={autopf}\MonitorInput
+DefaultDirName={autopf}\OrbitHub
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 OutputDir=.
@@ -24,8 +24,9 @@ SolidCompression=yes
 WizardStyle=modern
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
-AppMutex=Local\MonitorInputSwitcher_Instance
-CloseApplications=force
+; Close OrbitHub through its own message loop, including during a manual
+; upgrade. Do not use Restart Manager to force-close unrelated applications.
+CloseApplications=no
 RestartApplications=no
 
 [Languages]
@@ -33,7 +34,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a &desktop shortcut"; Flags: unchecked
-Name: "autostart"; Description: "Start OrbitHub automatically when Windows starts"; Flags: checkedonce
+Name: "autostart"; Description: "Start OrbitHub automatically when Windows starts"; Flags: checkedonce; Check: OfferStartupChoice
 
 [Files]
 Source: "MonitorInput.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -48,18 +49,18 @@ Name: "{autoprograms}\OrbitHub"; Filename: "{app}\MonitorInput.exe"
 Name: "{autodesktop}\OrbitHub"; Filename: "{app}\MonitorInput.exe"; Tasks: desktopicon
 
 [Registry]
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "MonitorInputSwitcher"; ValueData: """{app}\MonitorInput.exe"""; Tasks: autostart; Check: AllowStartupEntry; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "MonitorInputSwitcher"; ValueData: """{app}\MonitorInput.exe"""; Check: AllowStartupEntry; Flags: uninsdeletevalue
 
 [Run]
 Filename: "{app}\MonitorInput.exe"; Description: "Launch OrbitHub"; Flags: nowait postinstall skipifsilent
-Filename: "{app}\MonitorInput.exe"; Flags: nowait skipifnotsilent
+Filename: "{app}\MonitorInput.exe"; Flags: nowait skipifnotsilent; Check: LaunchAfterUpgrade
 
 [Code]
 const
   WM_CLOSE = $0010;
 
 var
-  SilentUpgrade: Boolean;
+  Upgrading, StartupEnabled: Boolean;
 
 function IsPreviousShortcut(Location: String): Boolean;
 var
@@ -80,41 +81,61 @@ begin
   end;
 end;
 
-function AllowStartupEntry: Boolean;
+function OfferStartupChoice: Boolean;
 begin
-  { An in-app upgrade must not undo a later opt-out in the tray settings. }
-  Result := (not SilentUpgrade) or
-    RegValueExists(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'MonitorInputSwitcher');
+  Result := not FileExists(ExpandConstant('{app}\MonitorInput.exe'));
 end;
 
-procedure CloseRunningApp;
+function AllowStartupEntry: Boolean;
+begin
+  { The in-app preference is more recent than a previous installer task. }
+  if Upgrading then
+    Result := StartupEnabled
+  else
+    Result := WizardIsTaskSelected('autostart');
+end;
+
+function LaunchAfterUpgrade: Boolean;
+begin
+  Result := ExpandConstant('{param:NoLaunch|0}') <> '1';
+end;
+
+function CloseRunningApp: Boolean;
 var
   Wnd: HWND;
   Tries: Integer;
 begin
   Wnd := FindWindowByClassName('MonitorInputSwitcherWnd');
   if Wnd <> 0 then
-  begin
     PostMessage(Wnd, WM_CLOSE, 0, 0);
-    Tries := 0;
-    while (FindWindowByClassName('MonitorInputSwitcherWnd') <> 0) and (Tries < 30) do
+  for Tries := 0 to 149 do
+  begin
+    if not CheckForMutexes('Local\MonitorInputSwitcher_Instance') then
     begin
-      Sleep(100);
-      Tries := Tries + 1;
+      Result := True;
+      Exit;
     end;
-    Sleep(250);
+    if Wnd = 0 then
+    begin
+      Wnd := FindWindowByClassName('MonitorInputSwitcherWnd');
+      if Wnd <> 0 then PostMessage(Wnd, WM_CLOSE, 0, 0);
+    end;
+    Sleep(100);
   end;
+  Result := False;
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
-  SilentUpgrade := WizardSilent and FileExists(ExpandConstant('{app}\MonitorInput.exe'));
-  CloseRunningApp;
-  Result := '';
+  Upgrading := FileExists(ExpandConstant('{app}\MonitorInput.exe'));
+  StartupEnabled := RegValueExists(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'MonitorInputSwitcher');
+  if CloseRunningApp then
+    Result := ''
+  else
+    Result := 'Please quit OrbitHub and try again.';
 end;
 
 function InitializeUninstall(): Boolean;
 begin
-  CloseRunningApp;
-  Result := True;
+  Result := CloseRunningApp;
 end;

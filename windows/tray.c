@@ -559,8 +559,8 @@ static void updateTooltip(void) {
     BOOL ok = g_curOk; DWORD cur = g_cur;
     LeaveCriticalSection(&g_cs);
 
-    if (ok) swprintf(tip, 128, L"%s · %s · 左键工具台，右键切换输入", APP_TITLE, labelOf(cur));
-    else    swprintf(tip, 128, L"%s · 左键打开工具台，右键切换输入", APP_TITLE);
+    if (ok) swprintf(tip, 128, L"%ls · %ls · 左键工具台，右键切换输入", APP_TITLE, labelOf(cur));
+    else    swprintf(tip, 128, L"%ls · 左键打开工具台，右键切换输入", APP_TITLE);
 
     NOTIFYICONDATAW nid = {0};
     nid.cbSize = sizeof(nid);
@@ -983,7 +983,7 @@ static BOOL addTrayIcon(void) {
     nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     nid.uCallbackMessage = WM_TRAY;
     nid.hIcon = g_icon;
-    swprintf(nid.szTip, 128, L"%s", APP_TITLE);
+    swprintf(nid.szTip, 128, L"%ls", APP_TITLE);
     if (!Shell_NotifyIconW(NIM_ADD, &nid)) return FALSE;
     nid.uVersion = NOTIFYICON_VERSION_4;
     trayVersion4=Shell_NotifyIconW(NIM_SETVERSION, &nid);
@@ -1045,7 +1045,7 @@ static void setAutostart(BOOL on) {
                       0, KEY_SET_VALUE, &k) != ERROR_SUCCESS) return;
     if (on) {
         WCHAR cmd[MAX_PATH + 8];
-        swprintf(cmd, MAX_PATH + 8, L"\"%s\"", g_exePath);
+        swprintf(cmd, MAX_PATH + 8, L"\"%ls\"", g_exePath);
         RegSetValueExW(k, APP_REG_NAME, 0, REG_SZ, (const BYTE *)cmd,
                        (DWORD)((wcslen(cmd) + 1) * sizeof(WCHAR)));
     } else {
@@ -1733,7 +1733,7 @@ static void promptUpdate(void) {
 
     WCHAR msg[768];
     swprintf(msg, 768,
-        L"发现新版本：%s\n\n"
+        L"发现新版本：%ls\n\n"
         L"现在替换当前的 OrbitHub 并重启吗？\n\n"
         L"旧版本会被直接覆盖，inputs.ini 和显示设置都保留。",
         name);
@@ -1827,7 +1827,7 @@ static void promptOnlineUpdate(void) {
 
     WCHAR msg[512];
     swprintf(msg, 512,
-        L"发现新版本 v%s（当前 v%s）。\n\n"
+        L"发现新版本 v%ls（当前 v%ls）。\n\n"
         L"现在下载并自动更新吗？\n\n"
         L"更新完成后程序会自动重启，配置和设置都会保留。",
         wver, wcur);
@@ -2077,7 +2077,7 @@ static BOOL cfgSetSelf(const WCHAR *key, DWORD port) {
         if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\MonitorInputSwitcher",
                           0, KEY_SET_VALUE, &hk) == ERROR_SUCCESS) {
             WCHAR name[48];
-            swprintf(name, 48, L"Self_%s", key);
+            swprintf(name, 48, L"Self_%ls", key);
             RegDeleteValueW(hk, name);
             RegCloseKey(hk);
         }
@@ -2600,7 +2600,7 @@ static void openDebugLog(void) {
     if (sl) sl[1] = 0;
 
     WCHAR log[MAX_PATH];
-    swprintf(log, MAX_PATH, L"%sdebug.log", dir);
+    swprintf(log, MAX_PATH, L"%lsdebug.log", dir);
     if (GetFileAttributesW(log) == INVALID_FILE_ATTRIBUTES) {
         MessageBoxW(NULL,
             L"还没有生成调试日志。\n\n"
@@ -2619,10 +2619,10 @@ static void showAbout(void) {
     LeaveCriticalSection(&g_cs);
 
     swprintf(msg, 768,
-        L"%s\n\n"
-        L"显示器：%s\n"
-        L"型号码：%s\n"
-        L"当前输入：%s\n"
+        L"%ls\n\n"
+        L"显示器：%ls\n"
+        L"型号码：%ls\n"
+        L"当前输入：%ls\n"
         L"检测到 %d 台显示器\n"
         L"配置：inputs.ini（与本程序同目录）\n\n"
         L"文件暂存、显示器切换和跨设备剪贴板。\n"
@@ -2667,7 +2667,7 @@ static void saveSelfPort(const WCHAR *key, DWORD port) {
     if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\MonitorInputSwitcher",
                         0, NULL, 0, KEY_WRITE, NULL, &k, NULL) != ERROR_SUCCESS) return;
     WCHAR name[48];
-    swprintf(name, 48, L"Self_%s", key);
+    swprintf(name, 48, L"Self_%ls", key);
     RegSetValueExW(k, name, 0, REG_DWORD, (const BYTE *)&port, sizeof(port));
     RegCloseKey(k);
 }
@@ -2678,7 +2678,7 @@ static BOOL loadSelfPort(const WCHAR *key, DWORD *out) {
     if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\MonitorInputSwitcher",
                       0, KEY_READ, &k) != ERROR_SUCCESS) return FALSE;
     WCHAR name[48];
-    swprintf(name, 48, L"Self_%s", key);
+    swprintf(name, 48, L"Self_%ls", key);
     DWORD v = 0, sz = sizeof(v), t = 0;
     BOOL ok = RegQueryValueExW(k, name, NULL, &t, (LPBYTE)&v, &sz) == ERROR_SUCCESS;
     RegCloseKey(k);
@@ -3165,7 +3165,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow) {
         WCHAR *s = wcsrchr(dir, L'\\');
         if (s) s[1] = 0;
         WCHAR on[MAX_PATH];
-        swprintf(on, MAX_PATH, L"%sdebug.on", dir);
+        swprintf(on, MAX_PATH, L"%lsdebug.on", dir);
         if (GetFileAttributesW(on) != INVALID_FILE_ATTRIBUTES) {
             WideCharToMultiByte(CP_ACP, 0, on, -1, g_logPath, MAX_PATH, NULL, NULL);
             char *dot = strstr(g_logPath, "debug.on");

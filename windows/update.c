@@ -392,14 +392,21 @@ BOOL Update_Download(const UpdateOnlineInfo *info,WCHAR *outPath,int cap) {
     return download(info,outPath,cap,fetch);
 }
 
+static BOOL setupCommand(const WCHAR *path,const WCHAR *current,WCHAR *cmd,int cap) {
+    const WCHAR *slash=wcsrchr(current,L'\\');
+    if(!slash || slash-current<3 || wcschr(path,L'"') || wcschr(current,L'"'))return FALSE;
+    int n=swprintf(cmd,cap,L"\"%ls\" /SILENT /SP- /SUPPRESSMSGBOXES /NORESTART /DIR=\"%.*ls\"",
+                   path,(int)(slash-current),current);
+    return n>0 && n<cap;
+}
+
 BOOL Update_RunDownloaded(const WCHAR *path, BOOL isSetup) {
     if (!path || !path[0]) return FALSE;
     if (!isSetup) return Update_Launch(path);
 
-    WCHAR cmd[MAX_PATH * 3];
-    swprintf(cmd, MAX_PATH * 3,
-             L"\"%s\" /SILENT /SP- /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS",
-             path);
+    WCHAR cmd[MAX_PATH * 3],current[MAX_PATH];
+    DWORD length=GetModuleFileNameW(NULL,current,MAX_PATH);
+    if(!length || length>=MAX_PATH || !setupCommand(path,current,cmd,_countof(cmd)))return FALSE;
 
     STARTUPINFOW si;
     ZeroMemory(&si, sizeof(si));
@@ -435,7 +442,7 @@ BOOL Update_FindNew(WCHAR *out, int cap) {
 
     // 优先认约定名
     WCHAR preferred[MAX_PATH];
-    swprintf(preferred, MAX_PATH, L"%s%s", dir, APP_NEW_NAME);
+    swprintf(preferred, MAX_PATH, L"%ls%ls", dir, APP_NEW_NAME);
     if (GetFileAttributesW(preferred) != INVALID_FILE_ATTRIBUTES) {
         wcsncpy(out, preferred, cap - 1);
         out[cap - 1] = 0;
@@ -444,7 +451,7 @@ BOOL Update_FindNew(WCHAR *out, int cap) {
 
     // 其余情况：浏览器另存的 "MonitorInput (1).exe" 之类也认
     WCHAR pattern[MAX_PATH];
-    swprintf(pattern, MAX_PATH, L"%sMonitorInput*.exe", dir);
+    swprintf(pattern, MAX_PATH, L"%lsMonitorInput*.exe", dir);
 
     WIN32_FIND_DATAW fd;
     HANDLE h = FindFirstFileW(pattern, &fd);
@@ -454,7 +461,7 @@ BOOL Update_FindNew(WCHAR *out, int cap) {
     do {
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
         if (!isCandidate(fd.cFileName)) continue;
-        swprintf(out, cap, L"%s%s", dir, fd.cFileName);
+        swprintf(out, cap, L"%ls%ls", dir, fd.cFileName);
         found = TRUE;
         break;
     } while (FindNextFileW(h, &fd));
@@ -470,7 +477,7 @@ BOOL Update_Launch(const WCHAR *newPath) {
     GetModuleFileNameW(NULL, self, MAX_PATH);
 
     WCHAR cmd[MAX_PATH * 3];
-    swprintf(cmd, MAX_PATH * 3, L"\"%s\" --apply-update %lu \"%s\"",
+    swprintf(cmd, MAX_PATH * 3, L"\"%ls\" --apply-update %lu \"%ls\"",
              newPath, (unsigned long)GetCurrentProcessId(), self);
 
     STARTUPINFOW si;
@@ -525,7 +532,7 @@ int Update_ApplySelf(int argc, LPWSTR *argv) {
     if (!ok) {
         WCHAR msg[512];
         swprintf(msg, 512,
-                 L"替换 %s 失败。\n\n"
+                 L"替换 %ls 失败。\n\n"
                  L"可能是权限不足或者文件被占用。\n"
                  L"可以手动退出程序后，把新下载的 exe 改名成 MonitorInput.exe 覆盖。",
                  target);
