@@ -1064,7 +1064,10 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         guard let controller = hub?.handoff, !controller.busy, !controller.recording else { return }
         controller.recording = true
         defer { controller.recording = false }
-        guard let binding = HandoffRecorder(direct:direct).run() else { return }
+        // NSPanel's delegate and the local event monitor both use weak references.
+        // Keep the recorder alive until the modal loop has completely unwound.
+        let recorder = HandoffRecorder(direct:direct)
+        guard let binding = withExtendedLifetime(recorder, { recorder.run() }) else { return }
         if direct { controller.options.direct = binding }
         else { controller.options.chord = binding }
     }

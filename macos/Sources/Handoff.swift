@@ -255,7 +255,7 @@ struct HandoffGate {
         let distance = edge.distance(p,in:r)
         if distance >= 16 { armed = true; since = nil; return false }
         guard distance <= 1 else { since = nil; return false }
-        guard armed, Self.touching(p,edge:edge,frame:r), !busy else { self = HandoffGate(); return false }
+        guard armed, Self.touching(p,edge:edge,frame:r), !busy() else { self = HandoffGate(); return false }
         guard let began = since else { since = now; return false }
         // Ignore stale samples after a stalled run loop or desktop change.
         guard now-began < 0.75 else { self = HandoffGate(); return false }
