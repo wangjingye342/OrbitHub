@@ -238,6 +238,19 @@ int main(){
     assert(!ctl.worker && !ctl.releaseBy && calls==10);
     ctl.recording=true;HandoffDeskDwell(3);assert(HandoffDwell()==0);
     ctl.recording=false;HandoffDeskTick();assert(HandoffDwell()==3);
+    // The prior manual edge must survive mapped choices and any unrelated
+    // save, even across a restart. A foreign key must still let us pause.
+    assert(ctl.spatial && ctl.manualEdge==Top);
+    triggers={0,2,0,0,1,0x1009,0};
+    HandoffDeskTick();
+    assert(!HandoffEdge() && HandoffChordEdge() && !HandoffDirect());
+    assert(Options::unpack(raw).edge==Top && !Options::unpack(raw).chordEdge);
+    HandoffShutdown();
+    HandoffInit(win,WM_APP+14);
+    assert(HandoffEdge()==Top && !HandoffChordEdge());
+    HandoffDeskTick();assert(!HandoffEdge() && HandoffChordEdge());
+    mapped=0;applyTriggers=false;HandoffDeskTick();
+    assert(HandoffEdge()==Top && !HandoffChordEdge() && !HandoffDirect());
     route.slot=-1;HandoffProbe();assert(!ctl.worker && calls==10);
     HandoffShutdown();DestroyWindow(win);
     puts("Windows handoff control: opt-in, probe, migration, mouse/keyboard bindings, stacked screens, release and concurrent modes passed.");

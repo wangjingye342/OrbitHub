@@ -186,7 +186,11 @@ struct HandoffChannels: Equatable {
 
 struct HandoffOptions {
     let defaults: UserDefaults
-    init(_ defaults:UserDefaults = .standard) { self.defaults = defaults }
+    private let mapped: () -> Bool
+    init(_ defaults:UserDefaults = .standard, mapped:@escaping () -> Bool = { mi_desk_layout() != 0 }) {
+        self.defaults = defaults
+        self.mapped = mapped
+    }
 
     // Older installations had a single selector, implicitly 2 on Mac. Keep
     // both directions when upgrading, including an enabled default setup.
@@ -227,13 +231,19 @@ struct HandoffOptions {
         get { defaults.integer(forKey:"Handoff.Mouse") == 3 ? .master3 : .vertical }
         nonmutating set { save(Int(newValue.rawValue),forKey:"Handoff.Mouse") }
     }
+    // Preserve the manually chosen sides when a shared map enables or
+    // pauses a gesture. Seed each mapped flag from its legacy value once.
+    private func direction(_ key:String) -> HandoffEdge {
+        let activeKey = mapped() && defaults.object(forKey:key + ".Mapped") != nil ? key + ".Mapped" : key
+        return HandoffEdge(rawValue:defaults.integer(forKey:activeKey)) ?? .off
+    }
     var edge: HandoffEdge {
-        get { HandoffEdge(rawValue:defaults.integer(forKey:"Handoff.Edge")) ?? .off }
-        nonmutating set { save(newValue.rawValue,forKey:"Handoff.Edge") }
+        get { direction("Handoff.Edge") }
+        nonmutating set { save(newValue.rawValue,forKey:mapped() ? "Handoff.Edge.Mapped" : "Handoff.Edge") }
     }
     var chordEdge: HandoffEdge {
-        get { HandoffEdge(rawValue:defaults.integer(forKey:"Handoff.ChordEdge")) ?? .off }
-        nonmutating set { save(newValue.rawValue,forKey:"Handoff.ChordEdge") }
+        get { direction("Handoff.ChordEdge") }
+        nonmutating set { save(newValue.rawValue,forKey:mapped() ? "Handoff.ChordEdge.Mapped" : "Handoff.ChordEdge") }
     }
     static let delays = [100,180,300,500]
     var delay: Int {
@@ -316,8 +326,10 @@ struct HandoffOptions {
 struct HandoffGate {
     static let dwell: TimeInterval = 0.180
     static let heldDwell: TimeInterval = 0.045
-    private var armed = false
+    private(set) var armed = false
     private var since: TimeInterval?
+    private(set) var destination: HandoffDestination?
+    private var lastSample: TimeInterval?
     private var frame: NSRect?
     private var side: HandoffEdge = .off
     private var approach: (NSPoint,TimeInterval)?
@@ -328,7 +340,7 @@ struct HandoffGate {
     }
 
     static func eligibleFrame(_ p:NSPoint, edge:HandoffEdge, screens:[HubTriggerScreen],
-                              selected:[String:String], excluded:CGDirectDisplayID?) -> NSRect? {
+                              selected:[String:String], excluded:CGDirectDisplayID?, mapped:Bool = false) -> NSRect? {
         guard edge != .off else { return nil }
         // NSEvent returns coordinates in logical points, including maxY
         // and, on scaled displays, fractional values at the last pixel.
@@ -340,7 +352,17 @@ struct HandoffGate {
               excluded == nil || current.id != excluded else { return nil }
         let r = current.anchor.frame
         let limit = edge.limit(r)
-        return screens.contains { edge.limit($0.anchor.frame) > limit } ? nil : r
+        // A manual edge uses the whole desktop's extreme. In map mode only
+        // another display in the pointer's path blocks that part of the edge.
+        // Include unselected local displays so a seam can never hand off.
+        let blocked = screens.contains { other in
+            let f = other.anchor.frame
+            guard edge.limit(f) > limit else { return false }
+            guard mapped else { return true }
+            if edge == .left || edge == .right { return p.y >= f.minY && p.y < f.maxY }
+            return p.x >= f.minX && p.x < f.maxX
+        }
+        return blocked ? nil : r
     }
 
     // Normalize a fractional outermost coordinate onto the last logical
@@ -361,8 +383,10 @@ struct HandoffGate {
     mutating func sample(_ p:NSPoint, at now:TimeInterval, edge:HandoffEdge,
                          screens:[HubTriggerScreen], selected:[String:String],
                          excluded:CGDirectDisplayID?, dwell:TimeInterval = HandoffGate.dwell,
+                         mapped:Bool = false, resolve: (NSRect) -> HandoffDestination? = { _ in nil },
                          busy: @autoclosure () -> Bool) -> Bool {
-        guard let r = Self.eligibleFrame(p,edge:edge,screens:screens,selected:selected,excluded:excluded)
+        if let lastSample, now < lastSample || now-lastSample > 0.55 { self = HandoffGate() }
+        guard let r = Self.eligibleFrame(p,edge:edge,screens:screens,selected:selected,excluded:excluded,mapped:mapped)
         else {
             self = HandoffGate()
             // A quick flick can cross the entire upper display in one poll.
@@ -385,16 +409,40 @@ struct HandoffGate {
                 armed = true
             }
         }
+        lastSample = now
         let distance = edge.distance(p,in:r)
         if distance >= 16 { armed = true; since = nil; return false }
         guard distance <= 1 else { since = nil; return false }
         guard armed, Self.touching(p,edge:edge,frame:r), !busy() else { self = HandoffGate(); return false }
-        guard let began = since else { since = now; return false }
+        // Drifting from B's part of a shared edge onto C's starts a fresh
+        // dwell. The same applies to a model/channel edit from another host.
+        let current = resolve(r)
+        guard let began = since, current == destination else {
+            destination = current
+            since = now
+            return false
+        }
         // Ignore stale samples after a stalled run loop or desktop change.
         guard now-began < 0.75 else { self = HandoffGate(); return false }
         guard now-began >= dwell else { return false }
         self = HandoffGate()
+        destination = current
         return true
+    }
+}
+
+// Snapshot the complete hardware route, not just a letter. A remote change
+// while the user holds a key must never switch a newly assigned channel.
+struct HandoffDestination: Equatable {
+    let slot, mouse, keyboard, ml, kl, mt, kt: Int32
+    init(_ value:MIDeskRoute) {
+        slot = value.slot
+        mouse = value.mouse
+        keyboard = value.keyboard
+        ml = value.ml
+        kl = value.kl
+        mt = value.mt
+        kt = value.kt
     }
 }
 
@@ -407,7 +455,7 @@ struct HandoffRelease {
     var click: NSPoint?
     var edgeFrame: NSRect?
     var side: HandoffEdge = .off
-    var target: Int32?
+    var target: HandoffDestination?
 
 
     func state(at now:TimeInterval, point:NSPoint, buttons:Int, modifiers:NSEvent.ModifierFlags,
@@ -611,11 +659,12 @@ final class HubHandoff {
     func ownsTopEdge(_ point:NSPoint) -> Bool {
         guard running && !recording && !screenList.isEmpty else { return false }
         let spatial = mi_desk_layout() != 0
-        let auto = plan.edge == .top || (spatial && plan.edge != .off)
-        let held = plan.chordEdge == .top || (spatial && plan.chordEdge != .off)
-        guard auto || held,
+        let top = HandoffEdge.top.rawValue
+        let auto = gates[top].armed && (plan.edge == .top || (spatial && plan.edge != .off))
+        let held = chordGates[top].armed && (plan.chordEdge == .top || (spatial && plan.chordEdge != .off))
+        guard auto || held || pending?.side == .top,
               let frame = HandoffGate.eligibleFrame(point,edge:.top,screens:screenList,
-                                                     selected:selection,excluded:nil),
+                                                     selected:selection,excluded:nil,mapped:spatial),
               HandoffGate.touching(point,edge:.top,frame:frame) else { return false }
         let buttons = NSEvent.pressedMouseButtons
         let mods = NSEvent.modifierFlags.intersection(HandoffBinding.supported)
@@ -643,7 +692,7 @@ final class HubHandoff {
             let atEdge = pending.edgeFrame.map { frame in
                 !panelBusy() &&
                     HandoffGate.eligibleFrame(point,edge:pending.side,screens:screenList,
-                                              selected:selection,excluded:nil) == frame &&
+                                              selected:selection,excluded:nil,mapped:mapped) == frame &&
                     HandoffGate.touching(point,edge:pending.side,frame:frame)
             } ?? false
             let lastDown = CGEventSource.secondsSinceLastEventType(.combinedSessionState,eventType:.keyDown)
@@ -655,13 +704,14 @@ final class HubHandoff {
             guard state == .ready else { return }
             // A click or modifier-only chord followed by typing is not a switch.
             if pending.binding.key == nil && typing { return }
-            run(test:false,side:pending.side,point:point,expectedSlot:pending.target)
+            run(test:false,side:pending.side,point:point,expected:pending.target)
             return
         }
         let click = modifiers == plan.direct?.modifiers ? plan.direct : plan.extraDirect
         if pressed, !rawFlags.contains(.function), let binding = click, binding.buttonMask == buttons,
            binding.modifiers == modifiers, !typing {
-            pending = HandoffRelease(binding:binding,began:time,click:point)
+            pending = HandoffRelease(binding:binding,began:time,click:point,
+                                     target:HandoffDestination(mi_desk_route(0,0,0)))
             return
         }
         guard plan.edge != .off || plan.chordEdge != .off else { return }
@@ -670,24 +720,27 @@ final class HubHandoff {
         // would lose the arming sample when approaching from the centre.
         for side in HandoffEdge.allCases where side != .off {
             let index = side.rawValue
+            let resolve: (NSRect) -> HandoffDestination? = { frame in
+                let p = HandoffGate.desktopPoint(point,in:frame)
+                return HandoffDestination(mi_desk_route(Int32(side.rawValue),p.x,p.y))
+            }
             if plan.chordEdge != .off && (mapped || side == plan.chordEdge),
                chordGates[index].sample(point,at:time,edge:side,screens:screenList,selected:selection,
-                   excluded:nil,dwell:HandoffGate.heldDwell,
+                   excluded:nil,dwell:HandoffGate.heldDwell,mapped:mapped,resolve:resolve,
                    busy:(plan.chord.key == nil && rawFlags.contains(.function)) ||
                        !chordHeld(buttons,modifiers)) {
                 guard let frame = HandoffGate.eligibleFrame(point,edge:side,screens:screenList,
-                                                            selected:selection,excluded:nil) else { return }
-                let slot = route(side:side,point:point).slot
-                guard slot >= 0 else { resetGestures(); missingTarget(side); return }
+                                                            selected:selection,excluded:nil,mapped:mapped) else { return }
+                guard let destination = chordGates[index].destination, destination.slot >= 0 else { resetGestures(); missingTarget(side); return }
                 let held = plan.extraChord.flatMap { $0.modifiers == modifiers ? $0 : nil } ?? plan.chord
-                pending = HandoffRelease(binding:held,began:time,edgeFrame:frame,side:side,target:slot)
+                pending = HandoffRelease(binding:held,began:time,edgeFrame:frame,side:side,target:destination)
                 return
             }
             if plan.edge != .off && (mapped || side == plan.edge),
                gates[index].sample(point,at:time,edge:side,screens:screenList,selected:selection,excluded:nil,
-                   dwell:plan.delay,busy:buttons != 0 || !modifiers.isEmpty || rawFlags.contains(.function) ||
+                   dwell:plan.delay,mapped:mapped,resolve:resolve,busy:buttons != 0 || !modifiers.isEmpty || rawFlags.contains(.function) ||
                        typing || (plan.chordEdge != .off && chordKeyDown())) {
-                run(test:false,side:side,point:point)
+                run(test:false,side:side,point:point,expected:gates[index].destination)
                 return
             }
         }
@@ -696,7 +749,7 @@ final class HubHandoff {
     private func route(side:HandoffEdge,point:NSPoint) -> MIDeskRoute {
         guard side != .off,
               let frame = HandoffGate.eligibleFrame(point,edge:side,screens:screenList,
-                                                     selected:selection,excluded:nil) else {
+                                                     selected:selection,excluded:nil,mapped:mapped) else {
             return mi_desk_route(Int32(side.rawValue),Int32(floor(point.x)),Int32(floor(-point.y)))
         }
         let desktop = HandoffGate.desktopPoint(point,in:frame)
@@ -709,7 +762,7 @@ final class HubHandoff {
               !busy, pending == nil, now >= nextSwitch, NSApp.modalWindow == nil,
               NSEvent.pressedMouseButtons == 0 else { return }
         // Carbon signals the main key release. Wait for all modifiers too.
-        pending = HandoffRelease(binding:binding,began:now)
+        pending = HandoffRelease(binding:binding,began:now,target:HandoffDestination(mi_desk_route(0,0,0)))
         startTimer()
     }
 
@@ -721,11 +774,12 @@ final class HubHandoff {
         onChange?()
     }
     func probe() { run(test:true) }
-    private func run(test:Bool,side:HandoffEdge = .off,point:NSPoint = .zero,expectedSlot:Int32? = nil) {
+    private func run(test:Bool,side:HandoffEdge = .off,point:NSPoint = .zero,expected:HandoffDestination? = nil) {
         guard running, !busy, !recording, test || options.enabled else { return }
         let route = self.route(side:side,point:point)
         resetGestures()
-        guard route.slot >= 0, expectedSlot == nil || expectedSlot == route.slot,
+        if let expected, expected != HandoffDestination(route) { return }
+        guard route.slot >= 0,
               let mouse = HandoffMouse(rawValue:route.mouse),
               let keyboard = HandoffKeyboard(rawValue:route.keyboard) else {
             if side == .off {

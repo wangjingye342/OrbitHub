@@ -202,6 +202,14 @@ do {
         func plan(_ allowed:Bool = true) -> HandoffPlan {
             HandoffPlan(reloaded,toolbar:.space,canCheckKey:allowed)
         }
+        // Mapped enable flags do not replace the pre-existing manual edges.
+        let mappedOptions = HandoffOptions(ephemeral,mapped:{ true })
+        precondition(mappedOptions.edge == .left && mappedOptions.chordEdge == .bottom)
+        mappedOptions.edge = .off
+        mappedOptions.chordEdge = .right
+        let savedMap = HandoffOptions(UserDefaults(suiteName:suite)!,mapped:{ true })
+        precondition(savedMap.edge == .off && savedMap.chordEdge == .right)
+        precondition(options.edge == .left && options.chordEdge == .bottom)
         let original = options.portable
         var synced = MIDeskTriggers(edge:4,chordEdge:3,direct:1,chordKey:0,chordMods:1,directKey:14,directMods:3)
         precondition(options.merge(synced,toolbar:.space).isEmpty)
@@ -290,6 +298,33 @@ do {
         precondition(!sample(200,19.4,900,edge:.top))
         precondition(!sample(200,19.5,982,edge:.top,dwell:HandoffGate.heldDwell))
         precondition(sample(200,19.6,982,edge:.top,dwell:HandoffGate.heldDwell))
+        // Offset screens have exposed ledges. Only a mapped route may use
+        // them. A local screen along the ray still wins even if unselected.
+        do {
+            let ledge = NSPoint(x:-400,y:970)
+            precondition(HandoffGate.eligibleFrame(ledge,edge:.top,screens:screens,
+                selected:[:],excluded:nil) == nil)
+            precondition(HandoffGate.eligibleFrame(ledge,edge:.top,screens:screens,
+                selected:[:],excluded:nil,mapped:true) == external.frame)
+            precondition(HandoffGate.eligibleFrame(ledge,edge:.top,screens:screens,
+                selected:["R":"Same"],excluded:nil,mapped:true) == nil)
+            precondition(HandoffGate.eligibleFrame(NSPoint(x:-0.25,y:585),edge:.right,screens:screens,
+                selected:["L":"Same"],excluded:nil,mapped:true) == nil)
+            let b = MIDeskRoute(mouse:1,keyboard:2,ml:2,kl:1,mt:1,kt:2,slot:1)
+            let c = MIDeskRoute(mouse:1,keyboard:2,ml:2,kl:1,mt:3,kt:3,slot:2)
+            var changed = c
+            changed.kt = 2
+            precondition(HandoffDestination(changed) != HandoffDestination(c))
+            var tracked = HandoffGate()
+            func hit(_ t:Double, _ r:MIDeskRoute, _ y:CGFloat = 970) -> Bool {
+                tracked.sample(NSPoint(x:-400,y:y),at:t,edge:.top,screens:screens,selected:[:],
+                    excluded:nil,mapped:true,resolve:{ _ in HandoffDestination(r) },busy:false)
+            }
+            precondition(!hit(1,b,740) && !hit(1.03,b) && !hit(1.17,c))
+            precondition(!hit(1.25,c) && !hit(1.31,changed) && !hit(1.41,changed))
+            precondition(hit(1.51,changed) && tracked.destination == HandoffDestination(changed))
+            precondition(!hit(2,b,740) && !hit(4,b) && !hit(4.25,b))
+        }
         // A 4K external desktop above the built-in display. Top-centre
         // belongs to the keyboard/mouse gesture even though the toolbar
         // also recognises it. Coordinates are AppKit points at both scales.

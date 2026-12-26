@@ -25,6 +25,10 @@ struct Controller {
     HWND target=nullptr,receiver=nullptr;
     UINT statusMessage=0;
     Options options;
+    // The registry stores local directions. In map mode only the two
+    // enabled flags come from the shared document; retain the local choices.
+    int manualEdge=Off,manualChord=Off;
+    bool spatial=false;
     std::array<Gate,4> gate{},chord{};
     uint64_t revision=0;
     int waitSide=Off,pendingDwell=-1;
@@ -153,7 +157,7 @@ void edges(HMONITOR at,RECT r,POINT p,ULONGLONG now) {
             route=mi_desk_route(side,p.x,p.y);
             blocked=route.slot<0 || !gestureHeld(o,chord) || !eligible(at,r,side,p);
         }
-        if(!gate.sample(at,d.distance,d.corner,blocked,now,chord?45:o.delay(),route.slot))return false;
+        if(!gate.sample(at,d.distance,d.corner,blocked,now,chord?45:o.delay(),route))return false;
         if(chord)latch(now,o.chordKey,route,at,side);
         else run(false,route);
         return true;
@@ -168,11 +172,6 @@ bool stillPending(){
     if(mainButton() || otherButton(key.key) || (modifiers()&~key.mods))return false;
     // A response can arrive between pressing a key and releasing it. Never
     // send the previous channels if that route has since changed.
-    auto sameRoute=[](MIDeskRoute r){
-        const auto &a=ctl.pendingRoute;
-        return r.slot==a.slot && r.mouse==a.mouse && r.keyboard==a.keyboard &&
-               r.ml==a.ml && r.kl==a.kl && r.mt==a.mt && r.kt==a.kt;
-    };
     POINT p;
     if(ctl.waitScreen){
         if(!GetCursorPos(&p) || !PtInRect(&ctl.screen,p))return false;
@@ -182,9 +181,9 @@ bool stillPending(){
         if(ctl.waitSide==Right)p.x=ctl.screen.right-1;
         if(ctl.waitSide==Top)p.y=ctl.screen.top;
         if(ctl.waitSide==Bottom)p.y=ctl.screen.bottom-1;
-        return sameRoute(mi_desk_route(ctl.waitSide,p.x,p.y));
+        return sameRoute(ctl.pendingRoute,mi_desk_route(ctl.waitSide,p.x,p.y));
     }
-    if(!sameRoute(mi_desk_route(0,0,0)))return false;
+    if(!sameRoute(ctl.pendingRoute,mi_desk_route(0,0,0)))return false;
     if(!key.mouse() || key.tilt())return true;
     return GetCursorPos(&p) && abs(p.x-ctl.pressAt.x)<=10 && abs(p.y-ctl.pressAt.y)<=10;
 }
@@ -272,7 +271,12 @@ void configure(HWND owner,const Options &next,bool background=false) {
                     L"这个快捷键已被占用或被系统保留，请换一个组合。",L"键鼠切换",MB_OK|MB_ICONINFORMATION);
         return;
     }
-    ULONGLONG raw=next.packed();
+    Options saved=next;
+    if(ctl.spatial){
+        saved.edge=ctl.manualEdge;
+        saved.chordEdge=ctl.manualChord;
+    }
+    ULONGLONG raw=saved.packed();
     if(RegSetKeyValueW(HKEY_CURRENT_USER,prefs,value,REG_QWORD,&raw,sizeof(raw))!=ERROR_SUCCESS) {
         bind(ctl.options);
         if(background){status(L"保存同步设置失败");return;}
@@ -404,18 +408,28 @@ void HandoffDeskTick(){
     if(ctl.pendingDwell>=0)HandoffDeskDwell(ctl.pendingDwell);
     if(ctl.revision!=mi_desk_revision())HandoffDeskRefresh();
     const auto &o=ctl.options;
-    MIDeskTriggers state{o.edge,o.chordEdge,o.direct,usage(o.chordKey.key),sharedMods(o.chordKey.mods),
-                         usage(o.directKey.key),sharedMods(o.directKey.mods)};
-    if(!mi_desk_triggers(&state))return;
-    // Never enable the local handoff master switch via remote preferences.
     Options next=o;
+    bool mapped=mi_desk_layout()!=0;
+    bool transition=mapped!=ctl.spatial;
+    if(transition){
+        if(mapped){ctl.manualEdge=o.edge;ctl.manualChord=o.chordEdge;}
+        else {next.edge=ctl.manualEdge;next.chordEdge=ctl.manualChord;}
+        ctl.spatial=mapped;
+        HandoffResetGesture();
+    }
+    MIDeskTriggers state{next.edge,next.chordEdge,o.direct,usage(o.chordKey.key),sharedMods(o.chordKey.mods),
+                         usage(o.directKey.key),sharedMods(o.directKey.mods)};
+    if(!mi_desk_triggers(&state) && !transition)return;
+    // Never enable the local handoff master switch via remote preferences.
     next.edge=state.edge;
     next.chordEdge=state.chordEdge;
     next.direct=state.direct;
     bool chord=sharedBinding(state.chordKey,state.chordMods,false,next.chordKey);
     bool direct=sharedBinding(state.directKey,state.directMods,true,next.directKey);
-    if(!chord)next.chordEdge=o.chordEdge;
-    if(!direct)next.direct=o.direct;
+    // A native-only key must not enable a different local shortcut.
+    // Turning a gesture off is safe even if its key cannot be represented.
+    if(!chord && state.chordEdge)next.chordEdge=mapped?o.chordEdge:state.chordEdge;
+    if(!direct && state.direct)next.direct=o.direct;
     if(next.valid() && next.packed()!=o.packed())configure(ctl.target,next,true);
 }
 
@@ -432,5 +446,6 @@ void HandoffDeskOpen(HWND owner,int kind){
     ctl.cooldown=GetTickCount64()+350;
     ctl.recording=false;
     HandoffDeskRefresh();
+    HandoffDeskTick();
 }
 void HandoffDeskPrompt(HWND owner){HandoffDeskOpen(owner,0);}

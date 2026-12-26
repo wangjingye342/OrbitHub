@@ -47,6 +47,20 @@ int main(){
         assert(!dwell.sample(screen,0,50,false,20+ms-1,ms));
         assert(dwell.sample(screen,0,50,false,20+ms,ms));
     }
+    // Two computers can share an edge. Require the new route's full
+    // dwell even if only a remote channel or model changed.
+    Gate mapped;
+    MIDeskRoute target{1,2,2,1,1,2,1};
+    assert(!mapped.sample(screen,32,250,false,10,180,target));
+    assert(!mapped.sample(screen,0,250,false,20,180,target));
+    target.slot=2;
+    assert(!mapped.sample(screen,0,250,false,190,180,target));
+    target.kt=3;
+    assert(!mapped.sample(screen,0,250,false,360,180,target));
+    target.mouse=3;
+    assert(!mapped.sample(screen,0,250,false,540,180,target));
+    assert(!mapped.sample(screen,0,250,false,719,180,target));
+    assert(mapped.sample(screen,0,250,false,720,180,target));
     assert((Binding{0,MOD_CONTROL}.valid(false)));
     assert((!Binding{0,MOD_CONTROL}.valid(true)));
     assert((!Binding{'Z',0}.valid(true)));

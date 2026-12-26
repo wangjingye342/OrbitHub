@@ -1,21 +1,26 @@
 #pragma once
 #include "handoff_keys.h"
+#include "../shared/desk.h"
 namespace OrbitHandoff {
+inline bool sameRoute(const MIDeskRoute &a,const MIDeskRoute &b){
+    return a.slot==b.slot && a.mouse==b.mouse && a.keyboard==b.keyboard &&
+           a.ml==b.ml && a.kl==b.kl && a.mt==b.mt && a.kt==b.kt;
+}
 struct Gate {
     HMONITOR monitor=nullptr;
     ULONGLONG began=0,previous=0;
     bool armed=false;
-    int destination=-1;
+    MIDeskRoute destination{};
     // Parked at the edge on wake or after a switch? Re-enter the desktop
     // before another crossing. A drag must never hand off a held button.
-    bool sample(HMONITOR at,int distance,int corner,bool blocked,ULONGLONG now,int dwell=180,int slot=-1) {
+    bool sample(HMONITOR at,int distance,int corner,bool blocked,ULONGLONG now,int dwell=180,MIDeskRoute route={}) {
         if(!at || at!=monitor || (previous && now-previous>500)){*this={}; monitor=at;}
         previous=now;
         if(!at)return false;
         if(distance>=16){armed=true;began=0;return false;}
         if(distance>0){began=0;return false;}
         if(!armed || blocked || corner<30){*this={};return false;}
-        if(!began || destination!=slot){began=now;destination=slot;return false;}
+        if(!began || !sameRoute(destination,route)){began=now;destination=route;return false;}
         if(now-began<ULONGLONG(dwell))return false;
         *this={};return true;
     }

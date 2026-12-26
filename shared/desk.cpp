@@ -349,6 +349,11 @@ int mi_desk_triggers(MIDeskTriggers* p){
         };
         share(Edge,p->edge);
         share(ChordEdge,p->chordEdge);
+    }else{
+        // Manual directions are private. On re-entering map mode the
+        // existing shared flags must win over these unrelated directions.
+        g.e.mirrors[Edge]={};
+        g.e.mirrors[ChordEdge]={};
     }
     changed|=g.e.poll(Direct,p->direct);
     changed|=g.e.poll(desk::Chord,p->chordKey,&p->chordMods);

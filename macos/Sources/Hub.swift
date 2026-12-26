@@ -2454,6 +2454,7 @@ final class DesktopHub {
     // The first connection chooses an initial source. Once joined, edits
     // from any member flow through the shared per-field merge.
     private var profileRevision: UInt64?
+    private var profileMapped: Bool?
     private(set) var profileWarning = ""
     var profileChanged: (() -> Void)?
     func syncDesk(allowPrompt:Bool = false) {
@@ -2519,6 +2520,11 @@ final class DesktopHub {
         if ClipboardPreferences.sizes.contains(limit), limit != ClipboardSync.limitMB {
             ClipboardSync.limitMB = limit
             reload = true
+        }
+        let mapped = mi_desk_layout() != 0
+        if mapped != profileMapped {
+            profileMapped = mapped
+            triggersChanged = true
         }
         var keys = options.portable
         if mi_desk_triggers(&keys) != 0 {

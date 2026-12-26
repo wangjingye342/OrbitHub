@@ -40,6 +40,17 @@ int main(){
     MIDeskRect screens[]={{0,0,1440,900},{-1200,-2160,3840,2160}};
     mi_desk_screens(screens,2);
     assert(mi_desk_set_layout(1));
+    // Leaving map mode restores native directions, entering it again
+    // must reapply the mapped flags, not overwrite them with local choices.
+    MIDeskTriggers triggers{3,0,1,0,1,14,3};
+    assert(!mi_desk_triggers(&triggers));
+    triggers.edge=0; triggers.chordEdge=1;
+    assert(!mi_desk_triggers(&triggers));
+    assert(mi_desk_set_layout(0));
+    triggers.edge=3;triggers.chordEdge=0;
+    assert(!mi_desk_triggers(&triggers) && triggers.edge==3 && !triggers.chordEdge);
+    assert(mi_desk_set_layout(1) && mi_desk_triggers(&triggers));
+    assert(!triggers.edge && triggers.chordEdge);
     auto revision=mi_desk_revision();
     auto before=mi_desk_bounds(1);
     MIDeskRect preview[3]{};
