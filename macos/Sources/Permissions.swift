@@ -115,7 +115,8 @@ enum Permissions {
     static var clipboardStatus: Status {
         #if HUB_PREVIEW
         return .ask
-        #elseif compiler(>=6.1)
+        #else
+        #if compiler(>=6.1)
         if #available(macOS 15.4, *) {
             // Query the policy, never the contents or types on the pasteboard.
             switch NSPasteboard.general.accessBehavior {
@@ -128,6 +129,7 @@ enum Permissions {
         }
         #endif
         return .review
+        #endif
     }
 
     private static let history = History(defaults: .standard)

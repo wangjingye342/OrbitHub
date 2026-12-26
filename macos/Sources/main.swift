@@ -631,7 +631,7 @@ enum ClipboardSync {
         if !enabled { return canEnable ? "已关闭" : "请先连接另一台电脑" }
         guard Link.online else { return "等待对端上线" }
         if clipboard?.readFailed == true { return "无法读取图片，请重新复制" }
-        if clipboardDenied { return "请允许从其他 App 粘贴" }
+        if Permissions.clipboardStatus == .denied { return "请允许从其他 App 粘贴" }
         let result = mi_clip_status()
         if let issue = ClipboardNotice.fileFailure(result) { return issue }
         switch Int(result) {
