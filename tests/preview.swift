@@ -3,6 +3,41 @@
 let app = NSApplication.shared
 precondition(mi_hdr_read(0) == -1 && mi_hdr_write(0, 1) == 0)
 
+// Edits and cached ports follow a model even when it moves to another slot.
+do {
+    let suite = "OrbitHub.DisplayTest." + UUID().uuidString
+    let defaults = UserDefaults(suiteName:suite)!
+    defer { defaults.removePersistentDomain(forName:suite) }
+    let keys = ["LHC907D","ORB0001"]
+    precondition(Store.uniqueIndex(for:keys[0],in:keys) == 0)
+    precondition(Store.uniqueIndex(for:keys[0],in:keys.reversed()) == 1)
+    precondition(Store.uniqueIndex(for:keys[0],in:keys+keys) == nil)
+    precondition(Store.uniqueIndex(for:"",in:[""]) == nil)
+    defaults.set(15,forKey:"display.LHC907D.detectedSelf")
+    defaults.set(17,forKey:"display.ORB0001.self")
+    precondition(Store.savedPort(for:keys[0],defaults:defaults) == 15)
+    defaults.set(16,forKey:"display.LHC907D.self")
+    precondition(Store.savedPort(for:keys[0],defaults:defaults) == 16)
+    precondition(Store.savedPort(for:"offline",defaults:defaults) == 0)
+    let original = Store.selectedKey
+    precondition(Store.setInput(15,title:"Mac",short:"C",for:keys[0],defaults:defaults))
+    precondition(Store.setInput(15,title:"副屏",short:"DP",for:keys[1],defaults:defaults))
+    precondition(!Store.setInput(15,title:"坏|名",short:"C",for:keys[0],defaults:defaults))
+    precondition(!Store.setInput(15,title:"",short:"C",for:keys[0],defaults:defaults))
+    precondition(!Store.setInput(15,title:"输入",short:String(repeating:"x",count:24),for:keys[0],defaults:defaults))
+    precondition(Config.inputs(for:keys[0],defaults:defaults).first { $0.code == 15 }?.short == "C")
+    precondition(Config.inputs(for:keys[1],defaults:defaults).first { $0.code == 15 }?.short == "DP")
+    precondition(Store.selectedKey == original)
+    var shown = HubDisplayModel()
+    shown.monitors = ["主屏","副屏"]; shown.monitorIDs = keys
+    var changed = shown
+    precondition(shown.sameDisplay(as:changed))
+    changed.monitorIDs.reverse()
+    precondition(!shown.sameDisplay(as:changed))
+    changed = shown; changed.selectedKey = keys[1]
+    precondition(!shown.sameDisplay(as:changed))
+}
+
 // Use isolated defaults and injected URL handlers. Never change a privacy
 // setting or inspect clipboard contents during the preview.
 do {
@@ -96,7 +131,7 @@ do {
 settings.hub = previewHub
 settings.displayCount = { 1 }
 settings.displayKey = { _ in "LHC907D" }
-settings.inputList = { sample.inputs }
+settings.inputList = { _ in sample.inputs }
 settings.localAddress = { "192.0.2.11" }
 settings.show()
 let window = app.windows.first { $0.title == "OrbitHub 设置" }!

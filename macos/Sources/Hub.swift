@@ -710,7 +710,14 @@ struct HubDisplayModel {
     var currentCode: UInt16?
     var currentLabel: String = "未响应"
     var monitors: [String] = []
+    var monitorIDs: [String] = []
+    var selectedKey: String = ""
     var monIndex: Int = 0
+
+    func sameDisplay(as other:HubDisplayModel) -> Bool {
+        monIndex == other.monIndex && monitorIDs == other.monitorIDs && monitors == other.monitors &&
+            selectedKey == other.selectedKey && inputs.map(\.code) == other.inputs.map(\.code)
+    }
     // Presentation only. A unique match can label the shared display in
     // a picker without relaxing the one-monitor DDC routing guard.
     var sharedMonitorIndex: Int?
@@ -1138,8 +1145,7 @@ final class HubSurface: NSView, NSDraggingSource {
             if old.inputs.count != model.inputs.count || old.inputs.isEmpty {
                 fitInputs(model.inputs.count)
             }
-            let changed = old.monitors != model.monitors || old.monIndex != model.monIndex ||
-                old.inputs.map(\.code) != model.inputs.map(\.code)
+            let changed = !old.sameDisplay(as:model)
             let limit = HubRail.pageSize(model.inputs.count)
             let portsChanged = changed || monitorKey != Store.selectedKey ||
                 old.inputs.map(\.title) != model.inputs.map(\.title) || old.inputs.map(\.short) != model.inputs.map(\.short)
@@ -1549,7 +1555,7 @@ final class HubSurface: NSView, NSDraggingSource {
         let menu = NSMenu()
         menu.appearance = NSAppearance(named:.darkAqua)
         menu.font = NSFont.menuFont(ofSize:12)
-        let monitors = snapshot.model.monitors
+        let originalDisplay = snapshot.model
         for (index,command) in commands.enumerated() {
             if index > 0, index == monitors.count, case .monitor = commands[0].action {
                 menu.addItem(.separator())
@@ -1566,7 +1572,7 @@ final class HubSurface: NSView, NSDraggingSource {
         trackingMenu = false
         if let index = chosenCommand, commands.indices.contains(index), window?.isVisible == true {
             if case .monitor(let indexValue) = commands[index].action {
-                guard monitors == snapshot.model.monitors, indexValue != snapshot.model.monIndex else { return }
+                guard originalDisplay.sameDisplay(as:snapshot.model), indexValue != snapshot.model.monIndex else { return }
             }
             activate(commands[index].action)
         }
@@ -2854,6 +2860,15 @@ final class DesktopHub {
         syncDesk()
     }
     private func invoke(_ action: HubAction) {
+        switch action {
+        case .source,.monitor,.mirror:
+            // Topology can change while a menu is tracking or before the next UI sample.
+            guard let shown = surface?.snapshot.model, shown.sameDisplay(as:display()) else {
+                refresh()
+                return
+            }
+        default: break
+        }
         temporary = false
         switch action {
         case .dismiss: dismiss()

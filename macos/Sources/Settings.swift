@@ -93,6 +93,8 @@ final class CardView: NSView {
 
 final class ClosureField: NSTextField, NSTextFieldDelegate {
     var onCommit: ((String) -> Void)?
+    var onEnd: (() -> Void)?
+    private var original: String?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -110,8 +112,24 @@ final class ClosureField: NSTextField, NSTextFieldDelegate {
         delegate = self
     }
 
+    func controlTextDidBeginEditing(_ obj: Notification) { original = stringValue }
+
+    func control(_ control:NSControl, textView:NSTextView, doCommandBy commandSelector:Selector) -> Bool {
+        guard commandSelector == #selector(NSResponder.cancelOperation(_:)) else { return false }
+        let restore = original
+        original = nil
+        abortEditing()
+        if let restore { stringValue = restore }
+        window?.makeFirstResponder(nil)
+        onEnd?()
+        return true
+    }
+
     func controlTextDidEndEditing(_ obj: Notification) {
-        onCommit?(stringValue)
+        let previous = original
+        original = nil
+        if let previous, previous != stringValue { onCommit?(stringValue) }
+        onEnd?()
     }
 }
 
@@ -722,7 +740,9 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     weak var hub: DesktopHub?
     var displayCount: () -> Int = { 0 }
     var displayKey: (Int) -> String = { _ in "" }
-    var inputList: () -> [InputSource] = { [] }
+    var inputList: (String) -> [InputSource] = { Config.inputs(for:$0) }
+    private var editingPort: [String:UInt16] = [:]
+    private var needsDisplayReload = false
     var onChanged: () -> Void = {}
     var onToggleMirrorNow: (() -> Void)?
     var onAbout: () -> Void = {}
@@ -780,11 +800,31 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 
     func reloadForExternalSync() {
         guard window != nil else { return }
-        if selectedTab == .display {
-            switchTab(.display)
-        } else {
-            refreshDynamicLabels()
+        guard selectedTab == .display else { refreshDynamicLabels(); return }
+        needsDisplayReload = true
+        finishDisplayEdit()
+    }
+
+    // Coalesce topology and remote-name updates. Never remove a live field
+    // editor from under the user's cursor, including during IME composition.
+    private func finishDisplayEdit() {
+        guard needsDisplayReload else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let window = self.window, self.selectedTab == .display,
+                  self.needsDisplayReload else { return }
+            if let editor = window.firstResponder as? NSTextView, editor.isFieldEditor { return }
+            self.switchTab(.display)
         }
+    }
+
+    private func invalidDisplayEdit(_ message:String = "显示器或端口已变化，请重新选择。") {
+        reloadForExternalSync()
+        guard let window, window.attachedSheet == nil else { return }
+        let alert = NSAlert()
+        alert.messageText = "未保存更改"
+        alert.informativeText = message
+        alert.addButton(withTitle:"好")
+        alert.beginSheetModal(for:window,completionHandler:nil)
     }
 
     func show(section:SettingsSection? = nil) {
@@ -933,7 +973,10 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     }
 
     private func switchTab(_ index: SettingsSection) {
+        let previousScroll = contentHolder?.subviews.first as? NSScrollView
+        let offset = selectedTab == index ? previousScroll?.contentView.bounds.origin.y ?? 0 : 0
         selectedTab = index
+        needsDisplayReload = false
         #if HUB_PREVIEW
         tabControl?.select(index.rawValue,animate:false)
         #else
@@ -981,14 +1024,28 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             page.trailingAnchor.constraint(equalTo: doc.trailingAnchor, constant: -22),
             doc.bottomAnchor.constraint(equalTo: page.bottomAnchor, constant: 20)
         ])
+        if offset > 0 {
+            holder.layoutSubtreeIfNeeded()
+            scroll.contentView.scroll(to:NSPoint(x:0,y:min(offset,max(0,doc.frame.height-scroll.contentSize.height))))
+            scroll.reflectScrolledClipView(scroll.contentView)
+        }
     }
 
     // MARK: 显示器与输入源
 
+    private func validDisplay(_ index:Int,_ key:String) -> Bool {
+        let keys = (0..<max(0,displayCount())).map { displayKey($0) }
+        return Store.uniqueIndex(for:key,in:keys) == index
+    }
+
     private func buildDisplayTab() -> NSView {
         let stack = makePageStack()
         let n = max(displayCount(), 0)
-        let inputs = inputList()
+        let keys = (0..<n).map { displayKey($0) }
+        let selected = n == 1 ? keys[0] : Store.selectedKey
+        let editable = Store.uniqueIndex(for:selected,in:keys) != nil
+        let inputs = editable ? inputList(selected) : []
+        let finished: () -> Void = { [weak self] in self?.finishDisplayEdit() }
 
         addSectionHeader(stack, "显示器与本机端口")
         let monCard = CardView()
@@ -996,39 +1053,58 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             monCard.addRow(makeInfoRow("当前未检测到外接显示器（切回 Mac 后会自动识别）。"))
         } else {
             for i in 0..<n {
+                let key = keys[i]
+                guard Store.uniqueIndex(for:key,in:keys) == i else {
+                    monCard.addRow(makeInfoRow("显示器 \(i+1) · 型号未知或重复，暂时无法单独设置。"))
+                    continue
+                }
+                let ports = inputList(key)
                 let nameField = ClosureField(frame: .zero)
                 nameField.stringValue = Store.displayName(i)
                 nameField.placeholderString = "显示器 \(i + 1)"
                 nameField.translatesAutoresizingMaskIntoConstraints = false
                 nameField.widthAnchor.constraint(equalToConstant: 210).isActive = true
-                nameField.onCommit = { [weak self] v in
-                    Store.setDisplayName(v, i)
-                    if let self {
-                        let k = self.displayKey(i)
-                        if !k.isEmpty, !v.trimmingCharacters(in: .whitespaces).isEmpty {
-                            Link.sendSyncMon(key: k, name: v)
-                        }
-                        self.onChanged()
+                let name = nameField.stringValue
+                nameField.onEnd = finished
+                nameField.onCommit = { [weak self,weak nameField] v in
+                    guard let self else { return }
+                    guard self.validDisplay(i,key), name == Store.displayName(i) else {
+                        self.invalidDisplayEdit(); return
                     }
+                    let trimmed = v.trimmingCharacters(in:.whitespacesAndNewlines)
+                    guard trimmed.utf16.count < 64 else {
+                        nameField?.stringValue = name
+                        self.invalidDisplayEdit("名称过长，请缩短后重试。");return
+                    }
+                    Store.setDisplayName(trimmed,i)
+                    nameField?.stringValue = Store.displayName(i)
+                    if !trimmed.isEmpty { Link.sendSyncMon(key:key,name:trimmed) }
+                    self.onChanged()
+                    self.reloadForExternalSync()
                 }
                 monCard.addRow(makeSettingRow(title: n > 1 ? "显示器 \(i + 1) 名称" : "显示器名称", control: nameField))
 
-                var titles = ["自动识别"]
-                for s in inputs {
-                    titles.append("\(s.title)（\(String(format: "0x%02X", Int(s.code)))）")
-                }
+                let titles = ["自动识别"] + ports.map { $0.title }
                 let manual = Store.selfPort(i)
-                var sel = 0
-                if manual != 0, let idx = inputs.firstIndex(where: { $0.code == manual }) { sel = idx + 1 }
-                let pop = ClosurePopUp(items: titles, selected: sel)
+                let sel = ports.firstIndex(where: { $0.code == manual }).map { $0+1 } ?? 0
+                let pop = ClosurePopUp(items:titles,selected:sel)
                 pop.translatesAutoresizingMaskIntoConstraints = false
                 pop.widthAnchor.constraint(equalToConstant: 210).isActive = true
                 pop.onSelect = { [weak self] idx in
-                    Store.setSelfPort(idx == 0 ? 0 : inputs[idx - 1].code, i)
-                    Link.selfPort = Store.effectiveSelfPort(i)
-                    self?.onChanged()
+                    guard let self else { return }
+                    guard self.validDisplay(i,key), (0...ports.count).contains(idx),
+                          Store.selfPort(i) == manual,
+                          self.inputList(key).map(\.code) == ports.map(\.code) else {
+                        self.invalidDisplayEdit(); return
+                    }
+                    Store.setSelfPort(idx == 0 ? 0 : ports[idx-1].code,i)
+                    self.onChanged()
+                    self.reloadForExternalSync()
                 }
-                let detectedHint = manual == 0 ? "当前识别：\(selfPortText())" : "已手动固定本机所接端口"
+                let detected = Store.effectiveSelfPort(i)
+                let detectedHint = manual == 0
+                    ? ports.first(where:{ $0.code == detected }).map { "已识别为 \($0.title)" } ?? "等待识别"
+                    : "已手动指定"
                 monCard.addRow(makeSettingRow(
                     title: n > 1 ? "显示器 \(i + 1) 本机端口" : "本机连接端口",
                     subtitle: detectedHint,
@@ -1042,52 +1118,65 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             addSectionHeader(stack, "输入源名称")
             let inputCard = CardView()
 
-            let pick = ClosurePopUp(items: inputs.map {
-                "\($0.title)（\(String(format: "0x%02X", Int($0.code)))）"
-            }, selected: 0)
+            let first = inputs.firstIndex(where:{ $0.code == editingPort[selected] }) ?? 0
+            let pick = ClosurePopUp(items:inputs.map { $0.title },selected:first)
             pick.translatesAutoresizingMaskIntoConstraints = false
             pick.widthAnchor.constraint(equalToConstant: 210).isActive = true
 
             let nameField = ClosureField(frame: .zero)
-            nameField.placeholderString = "完整名称（如 DisplayPort）"
-            nameField.stringValue = inputs[0].title
+            nameField.placeholderString = "如 DisplayPort"
+            nameField.stringValue = inputs[first].title
             nameField.translatesAutoresizingMaskIntoConstraints = false
             nameField.widthAnchor.constraint(equalToConstant: 210).isActive = true
 
             let shortField = ClosureField(frame: .zero)
-            shortField.placeholderString = "短名（如 DP）"
-            shortField.stringValue = inputs[0].short
+            shortField.placeholderString = "如 DP"
+            shortField.stringValue = inputs[first].short
             shortField.translatesAutoresizingMaskIntoConstraints = false
             shortField.widthAnchor.constraint(equalToConstant: 110).isActive = true
+            nameField.onEnd = finished
+            shortField.onEnd = finished
 
-            var selCode = inputs[0].code
-            pick.onSelect = { idx in
-                guard idx >= 0, idx < inputs.count else { return }
-                selCode = inputs[idx].code
-                let src = Config.inputs.first { $0.code == selCode }
-                nameField.stringValue = src?.title ?? ""
-                shortField.stringValue = src?.short ?? ""
+            var original = inputs[first]
+            pick.onSelect = { [weak self,weak nameField,weak shortField] idx in
+                guard let self, inputs.indices.contains(idx) else { return }
+                original = inputs[idx]
+                self.editingPort[selected] = original.code
+                nameField?.stringValue = original.title
+                shortField?.stringValue = original.short
             }
-            nameField.onCommit = { [weak self, weak shortField] v in
-                guard let s = shortField?.stringValue else { return }
-                Store.setInput(selCode, title: v, short: s)
-                if let self {
-                    Link.sendSyncInput(code: selCode, title: v, short: s, key: Store.selectedKey)
-                    self.onChanged()
+            let commit: (String) -> Void = { [weak self,weak nameField,weak shortField,weak pick] _ in
+                guard let self,let nameField,let shortField else { return }
+                let value = nameField.stringValue.trimmingCharacters(in:.whitespacesAndNewlines)
+                let abbr = shortField.stringValue.trimmingCharacters(in:.whitespacesAndNewlines)
+                let now = self.inputList(selected).first { $0.code == original.code }
+                guard (n == 1 || selected == Store.selectedKey),
+                      let index = Store.uniqueIndex(for:selected,in:keys), self.validDisplay(index,selected),
+                      now?.title == original.title, now?.short == original.short else {
+                    nameField.stringValue = original.title
+                    shortField.stringValue = original.short
+                    self.invalidDisplayEdit();return
                 }
-            }
-            shortField.onCommit = { [weak self, weak nameField] v in
-                guard let t = nameField?.stringValue else { return }
-                Store.setInput(selCode, title: t, short: v)
-                if let self {
-                    Link.sendSyncInput(code: selCode, title: t, short: v, key: Store.selectedKey)
-                    self.onChanged()
+                guard Store.setInput(original.code,title:value,short:abbr,for:selected) else {
+                    nameField.stringValue = original.title
+                    shortField.stringValue = original.short
+                    self.invalidDisplayEdit("请填写名称，避免竖线和换行。全名最多 47 个字符，短名最多 23 个。")
+                    return
                 }
+                original = InputSource(code:original.code,title:value,short:abbr.isEmpty ? nil : abbr)
+                nameField.stringValue = original.title
+                shortField.stringValue = original.short
+                pick?.selectedItem?.title = original.title
+                Link.sendSyncInput(code:original.code,title:original.title,short:original.short,key:selected)
+                self.onChanged()
+                self.reloadForExternalSync()
             }
+            nameField.onCommit = commit
+            shortField.onCommit = commit
 
             inputCard.addRow(makeSettingRow(title: "选择端口", control: pick))
-            inputCard.addRow(makeSettingRow(title: "显示全名", subtitle: "显示在当前输入区域", control: nameField))
-            inputCard.addRow(makeSettingRow(title: "按钮短名", subtitle: "建议 5 字以内", control: shortField))
+            inputCard.addRow(makeSettingRow(title: "完整名称", control: nameField))
+            inputCard.addRow(makeSettingRow(title: "简称", subtitle: "用于端口提示", control: shortField))
             addFullWidth(stack, inputCard)
         }
 
@@ -2185,7 +2274,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             peerLabel?.textColor = .labelColor
             var parts: [String] = []
             if Link.peerPort != 0 {
-                let name = Config.inputs.first { $0.code == Link.peerPort }?.short
+                let name = Config.inputs(for:Store.shared).first { $0.code == Link.peerPort }?.short
                     ?? String(format: "0x%02X", Int(Link.peerPort))
                 parts.append("对端端口 \(name)")
             }

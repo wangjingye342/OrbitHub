@@ -352,11 +352,8 @@ struct InputSource {
 
 // MARK: - 设置存储
 //
-// 存 UserDefaults。显示器按序号（1、2…）索引 —— Mac 的 DDC 通道拿不到 Windows
-// 那种稳定的 MONITOR\XXXX DeviceID，序号是唯一能用又不折腾的办法。
-// 老版本那个 ~/Library/Application Support/MonitorInput/inputs.conf 仍然会读，
-// 只是改东西不再往那儿写了。
-
+// Use the display model as the preferences key. Index-based entries are
+// migrated once when an external display is identified.
 enum Store {
     static let memory = DisplayMemory()
     private static var ud: UserDefaults { UserDefaults.standard }
@@ -444,16 +441,41 @@ enum Store {
 
     /// "0F" -> "USB-C|USB-C"
     static var selectedKey = ""
-    static var inputOverrides: [String: String] {
-        get { (ud.dictionary(forKey: "InputNames."+selectedKey) as? [String:String]) ?? (ud.dictionary(forKey: "InputNames") as? [String:String]) ?? [:] }
-        set { ud.set(newValue, forKey: "InputNames."+selectedKey) }
+    static func inputOverrides(for key:String, defaults:UserDefaults = .standard) -> [String:String] {
+        (defaults.dictionary(forKey:"InputNames."+key) as? [String:String])
+            ?? (defaults.dictionary(forKey:"InputNames") as? [String:String]) ?? [:]
     }
-    static func setInput(_ code: UInt16, title: String, short: String) {
-        var d = inputOverrides
-        let k = String(format: "%02X", Int(code))
-        let s = short.trimmingCharacters(in: .whitespaces)
-        d[k] = s.isEmpty ? title : "\(title)|\(s)"
-        inputOverrides = d
+
+    @discardableResult
+    static func setInput(_ code:UInt16, title:String, short:String, for key:String,
+                         defaults:UserDefaults = .standard) -> Bool {
+        let name = title.trimmingCharacters(in:.whitespacesAndNewlines)
+        let abbreviation = short.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard !key.isEmpty, (1...255).contains(Int(code)), !name.isEmpty,
+              name.utf16.count < 48, abbreviation.utf16.count < 24,
+              (name+abbreviation).rangeOfCharacter(from:CharacterSet(charactersIn:"|\r\n")) == nil
+        else { return false }
+        var d = inputOverrides(for:key,defaults:defaults)
+        let k = String(format:"%02X",Int(code))
+        d[k] = abbreviation.isEmpty ? name : "\(name)|\(abbreviation)"
+        defaults.set(d,forKey:"InputNames."+key)
+        return true
+    }
+
+    /// A cable can disappear from IOKit while the peer owns the screen.
+    /// Only reuse a saved port for this exact model, never another monitor's slot.
+    static func savedPort(for key:String, defaults:UserDefaults = .standard) -> UInt16 {
+        guard !key.isEmpty else { return 0 }
+        for suffix in ["self","detectedSelf"] {
+            let port = defaults.integer(forKey:"display.\(key).\(suffix)")
+            if (1...255).contains(port) { return UInt16(port) }
+        }
+        return 0
+    }
+
+    static func uniqueIndex(for key:String, in keys:[String]) -> Int? {
+        guard !key.isEmpty, let first = keys.firstIndex(of:key), first == keys.lastIndex(of:key) else { return nil }
+        return first
     }
 
     static var linkPort: UInt16 {
@@ -493,7 +515,8 @@ enum Store {
 
 enum Config {
     /// 与 Windows 版一致：10=DP, 11=HDMI1, 12=HDMI2, 0F=USB-C
-    static var inputs: [InputSource] {
+    static var inputs: [InputSource] { inputs(for:Store.selectedKey) }
+    static func inputs(for key:String, defaults:UserDefaults = .standard) -> [InputSource] {
         var base: [InputSource] = [
             InputSource(code: 0x10, title: "DisplayPort", short: "DP"),
             InputSource(code: 0x11, title: "HDMI 1", short: "HDMI1"),
@@ -502,7 +525,7 @@ enum Config {
         ]
 
         // 老的 inputs.conf 仍然生效（只在 UserDefaults 里没有对应项时兜底）
-        if !Store.selectedKey.isEmpty && Store.selectedKey != "LHC907D" {
+        if !key.isEmpty && key != "LHC907D" {
             base = [InputSource(code: 0x0F,title: "DisplayPort",short: "DP"),
                     base[1], base[2], InputSource(code: 0x10,title: "DisplayPort 2",short: "DP2")]
         }
@@ -516,7 +539,9 @@ enum Config {
                 let parts = line.split(separator: "=", maxSplits: 1).map {
                     $0.trimmingCharacters(in: .whitespaces)
                 }
-                guard parts.count == 2, let code = UInt16(parts[0], radix: 16), !parts[1].isEmpty else { continue }
+                guard parts.count == 2, let code = UInt16(parts[0], radix: 16),
+                      code > 0, code <= 255, !parts[1].isEmpty,
+                      !parsed.contains(where: { $0.code == code }) else { continue }
                 let nameParts = parts[1].split(separator: "|", maxSplits: 1).map {
                     $0.trimmingCharacters(in: .whitespaces)
                 }
@@ -529,7 +554,7 @@ enum Config {
         }
 
         // 设置窗口里改过的名字优先
-        let over = Store.inputOverrides
+        let over = Store.inputOverrides(for:key,defaults:defaults)
         if !over.isEmpty {
             for i in base.indices {
                 let k = String(format: "%02X", Int(base[i].code))
@@ -1163,7 +1188,7 @@ enum Link {
             .replacingOccurrences(of: "\n", with: "")
             .replacingOccurrences(of: "|", with: " ")
             .trimmingCharacters(in: .whitespaces)
-        let cleanShort = rawShort.isEmpty ? cleanTitle : rawShort
+        let cleanShort = rawShort.isEmpty ? InputSource.abbreviate(cleanTitle) : rawShort
         guard !key.isEmpty, key == Store.shared else { return }
         let k = key
         send(String(format: "MONITORINPUT/2 SYNC_INPUT %@ %02X %@|%@",
@@ -1590,16 +1615,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var pendingTarget: UInt16?
     private var pendingSince = Date.distantPast
     private var sharedIndex: Int? {
-        let matches = displays.indices.filter { displays[$0].key == Store.shared }
-        guard !Store.shared.isEmpty, displays.count == 1, matches.count == 1 else { return nil }
-        return matches[0]
+        // Do not guess how IOKit services map to multiple external DDC buses.
+        guard displays.count == 1 else { return nil }
+        return Store.uniqueIndex(for:Store.shared,in:displays.map(\.key))
     }
     private var linkedSelection: Bool {
-        Link.online && (current?.key ?? Store.shared) == Store.shared
+        Store.linkEnabled && !Store.shared.isEmpty && Link.online &&
+            (current?.key ?? Store.shared) == Store.shared
     }
     private func updateSharedPort() {
-        Link.sharedPort = sharedIndex.map { Store.effectiveSelfPort($0) } ?? 0
-        if displays.count > 1 { Link.localActive = false }
+        Link.sharedPort = displays.isEmpty ? Store.savedPort(for:Store.shared)
+            : sharedIndex.map { Store.effectiveSelfPort($0) } ?? 0
+        if sharedIndex == nil || !Store.linkEnabled { Link.localActive = false }
+    }
+    private func scanDisplays() {
+        let oldID = current?.displayID
+        let previous = displays.map(\.key)
+        displays = DisplayScanner.scan()
+        let key = current?.key ?? Store.shared
+        let changed = Store.selectedKey != key || oldID != current?.displayID || previous != displays.map(\.key)
+        Store.selectedKey = key
+        Link.selfPort = displays.isEmpty ? Store.savedPort(for:key) : Store.effectiveSelfPort(currentIndex)
+        updateSharedPort()
+        if changed {
+            lastKnownInput = nil
+            darkTicks = 0
+            Link.localActive = false
+            settingsWC?.reloadForExternalSync()
+        }
     }
     private func status(_ text: String) {
         Log.w(text)
@@ -1681,8 +1724,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if mi_valid(Store.code) == 0 { Store.renewCode() }
 
         Autostart.repair()
-        displays = DisplayScanner.scan()
-        Link.selfPort = Store.effectiveSelfPort(currentIndex)
+        scanDisplays()
         Log.w("启动 v\(Link.version)，扫到 \(displays.count) 块外接屏，本机端口 0x\(String(format: "%02X", Int(Link.selfPort)))")
         for (i, d) in displays.enumerated() {
             let k = d.key.isEmpty ? "未知型号" : d.key
@@ -1696,12 +1738,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ) { [weak self] _ in
             guard let self else { return }
             self.hub.screensChanged()
-            let oldDisplay = self.current?.displayID
-            self.displays = DisplayScanner.scan()
-            if self.current?.displayID != oldDisplay { self.lastKnownInput = nil }
-            Store.selectedKey = self.current?.key ?? Store.shared
-            Link.selfPort = Store.effectiveSelfPort(self.currentIndex)
-            self.updateSharedPort()
+            self.scanDisplays()
             self.settingsWC?.refreshDynamicLabels()
             // Notifications also fire for HDR, refresh-rate and wake changes.
             // They are not evidence of a deliberate mirror choice.
@@ -1710,7 +1747,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         Link.onRestored = { [weak self] key, code in
             guard let self, key == Store.shared else { return }
-            self.displays = DisplayScanner.scan()
+            self.scanDisplays()
             if let idx = self.sharedIndex, code == Store.effectiveSelfPort(idx) {
                 Store.memory.reset(key)
                 self.refreshCurrentInput()
@@ -1724,44 +1761,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.settingsWC?.refreshDynamicLabels()
         }
         Link.onSyncInput = { [weak self] key, code, title, short in
-            guard let self else { return }
-            if !key.isEmpty {
-                let knownKeys = self.displays.map(\.key).filter { !$0.isEmpty }
-                if !knownKeys.isEmpty && !knownKeys.contains(where: { $0.caseInsensitiveCompare(key) == .orderedSame }) {
-                    Log.w("忽略非本机显示器 [\(key)] 的输入源改名同步")
-                    return
-                }
-            }
-            guard key == Store.shared, self.sharedIndex != nil else { return }
-            let previous = Store.selectedKey
-            Store.selectedKey = key
-            Store.setInput(code, title: title, short: short)
-            Store.selectedKey = previous
-            Log.w("已同步对端输入源名称：0x\(String(format: "%02X", Int(code))) -> \(title)|\(short)")
+            guard let self, Store.linkEnabled, key == Store.shared, self.sharedIndex != nil,
+                  Config.inputs(for:key).contains(where: { $0.code == code }),
+                  Store.setInput(code,title:title,short:short,for:key) else { return }
             self.settingsWC?.reloadForExternalSync()
         }
         Link.onSyncMon = { [weak self] key, name in
-            guard let self else { return }
-            guard key == Store.shared, self.sharedIndex != nil else { return }
-            let idx: Int?
-            if let hit = self.displays.firstIndex(where: { $0.key.caseInsensitiveCompare(key) == .orderedSame }) {
-                idx = hit
-            } else if self.displays.count == 1 && self.displays[0].key.isEmpty {
-                idx = 0
-            } else {
-                idx = nil
-            }
-            guard let i = idx else {
-                Log.w("忽略非本机显示器 [\(key)] 的显示器改名同步")
-                return
-            }
-            Store.setDisplayName(name, i)
-            self.displays = DisplayScanner.scan()
-            Log.w("已同步对端显示器名称：[\(key)] -> \(name)")
+            guard let self, Store.linkEnabled, key == Store.shared, let i = self.sharedIndex,
+                  !name.isEmpty, name.utf16.count < 64 else { return }
+            Store.setDisplayName(name,i)
+            self.scanDisplays()
             self.settingsWC?.reloadForExternalSync()
         }
-        Store.selectedKey = current?.key ?? Store.shared
-        updateSharedPort()
         Permissions.inputChecked = { [weak self] allowed in
             self?.hub.handoff.refreshInputAccess(allowed)
         }
@@ -1824,12 +1835,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         m.inputs = Array(Config.inputs.prefix(8))
         m.shared = Store.linkEnabled && !Store.shared.isEmpty && Store.selectedKey == Store.shared
         m.monitors = displays.map { $0.name }
+        m.monitorIDs = displays.map { "\($0.key):\($0.displayID ?? 0)" }
+        m.selectedKey = Store.selectedKey
         m.monIndex = currentIndex
         if Store.linkEnabled, !Store.shared.isEmpty {
             let matches = displays.indices.filter { displays[$0].key == Store.shared }
             if matches.count == 1 { m.sharedMonitorIndex = matches[0] }
         }
-        let selfP = Link.selfPort != 0 ? Link.selfPort : Store.effectiveSelfPort(currentIndex)
+        let selfP = Link.selfPort
         m.selfCode = selfP != 0 ? selfP : nil
         m.peerCode = linkedSelection && Link.peerPort != 0 ? Link.peerPort : nil
         m.canMirror = (DisplayMirror.external != nil && DisplayMirror.builtin != nil)
@@ -1855,7 +1868,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.refreshing = false
-                guard !self.switching, idx == self.currentIndex, self.current?.key == d.key else { return }
+                guard !self.switching, idx == self.currentIndex, self.current?.key == d.key,
+                      self.current?.displayID == d.displayID else {
+                    if !self.switching { self.refreshCurrentInput() }
+                    return
+                }
                 self.lastKnownInput = code
                 if let c = code {
                     let shared = idx == self.sharedIndex && Store.linkEnabled
@@ -1909,7 +1926,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         let idx = target.flatMap { t in displays.firstIndex { $0 === t } }
-        let local = idx.map { Store.effectiveSelfPort($0) } ?? 0
+        let local = shared && displays.isEmpty ? Store.savedPort(for:key)
+            : idx.map { Store.effectiveSelfPort($0) } ?? 0
         if remote && (local == code || (Link.online && Link.peerPort != 0 && code != Link.peerPort)) { return }
         if shared && Link.localActive && !applyingMirror, let id = preferenceDisplay {
             let mirrored = DisplayMirror.builtin == nil ? nil : DisplayMirror.isMirrored(target: id)
@@ -1948,7 +1966,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
                     }
                 }
-                self.displays = DisplayScanner.scan()
+                self.scanDisplays()
                 self.refreshCurrentInput()
             }
         }
@@ -1980,8 +1998,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func tick() {
         if displays.isEmpty || autoMirrored {
-            displays = DisplayScanner.scan()
-            Store.selectedKey = current?.key ?? Store.shared
+            scanDisplays()
         }
         if currentIndex != sharedIndex { Link.localActive = false }
         if pendingTarget != nil && Date().timeIntervalSince(pendingSince) > 15 {
@@ -2071,13 +2088,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func applyRemoteSwitch(_ code: UInt16, key: String) {
         guard !key.isEmpty, key == Store.shared, Store.linkEnabled else { return }
-        displays = DisplayScanner.scan()
-        guard let idx = sharedIndex else { return }
-        let old = Store.selectedKey
-        Store.selectedKey = key
-        let valid = Config.inputs.contains { $0.code == code }
-        Store.selectedKey = old
-        if valid { switchDisplay(displays[idx], code: code, remote: true) }
+        scanDisplays()
+        guard let idx = sharedIndex, Config.inputs(for:key).contains(where: { $0.code == code }) else { return }
+        switchDisplay(displays[idx], code:code, remote:true)
     }
 
     private func selectMonitor(_ index: Int) {
@@ -2087,6 +2100,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         UserDefaults.standard.set(Store.selectedKey,forKey: "SelectedKey")
         lastKnownInput = nil
         Link.selfPort = Store.effectiveSelfPort(index)
+        settingsWC?.reloadForExternalSync()
         refreshCurrentInput()
     }
 
@@ -2103,13 +2117,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard let self, self.displays.indices.contains(i) else { return "" }
                 return self.displays[i].key
             }
-            c.inputList = { Config.inputs }
             c.onChanged = { [weak self] in
                 guard let self else { return }
                 self.hub.shelf.update()
-                self.displays = DisplayScanner.scan()
-                self.updateSharedPort()
-                Link.selfPort = Store.effectiveSelfPort(self.currentIndex)
+                self.scanDisplays()
                 self.refreshCurrentInput()
             }
             c.onToggleMirrorNow = { [weak self] in self?.toggleMirrorManual() }
