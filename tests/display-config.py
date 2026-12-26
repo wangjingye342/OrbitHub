@@ -28,6 +28,15 @@ static void put(const char *data) {
 int main(void) {
     assert(GetModuleFileNameW(NULL,g_exePath,MAX_PATH)>0);
     WCHAR path[MAX_PATH];assert(configPath(path));
+    DisplayEdit edit={0}; edit.count=4;
+    WCHAR names[8][64];
+    wcscpy(edit.items[0].label,L"HDMI"); wcscpy(edit.items[1].label,L"DP");
+    wcscpy(edit.items[2].label,L"HDMI"); wcscpy(edit.items[3].label,L"自动识别");
+    portChoiceNames(&edit,TRUE,names);
+    assert(!wcscmp(names[0],L"HDMI · Ⅰ") && !wcscmp(names[2],L"HDMI · Ⅱ"));
+    assert(!wcscmp(names[1],L"DP") && !wcscmp(names[3],L"自动识别 · Ⅰ"));
+    portChoiceNames(&edit,FALSE,names);
+    assert(!wcscmp(names[3],L"自动识别") && !wcscmp(edit.items[2].label,L"HDMI"));
     const WCHAR key[]=L"ORB1234";
     wcscpy(g_mons[0].key,key);wcscpy(g_mons[1].key,L"LHC907D");g_monTotal=2;
     loadConfig();

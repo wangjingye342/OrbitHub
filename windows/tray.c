@@ -1564,6 +1564,22 @@ static BOOL cfgSetItem(const WCHAR *key, const INPUT_ITEM *items, int n, int idx
     return cfgSetItemFull(key, items, n, items[idx].code, name, name);
 }
 
+// Add a visual ordinal only to ambiguous titles. The chosen hardware code,
+// the stored alias and the name shared with other computers stay unchanged.
+static void portChoiceNames(const DisplayEdit *edit,BOOL allowAuto,WCHAR names[8][64]) {
+    static const WCHAR *roman[]={L"Ⅰ",L"Ⅱ",L"Ⅲ",L"Ⅳ",L"Ⅴ",L"Ⅵ",L"Ⅶ",L"Ⅷ"};
+    for(int i=0;i<edit->count && i<8;i++) {
+        const WCHAR *label=edit->items[i].label;
+        int same=0,before=0;
+        for(int j=0;j<edit->count && j<8;j++) {
+            if(!_wcsicmp(edit->items[j].label,label)){same++;if(j<i)before++;}
+        }
+        if(same>1 || (allowAuto && !wcscmp(label,L"自动识别")))
+            swprintf(names[i],64,L"%ls · %ls",label,roman[before]);
+        else wcscpy(names[i],label);
+    }
+}
+
 static void broadcastInputRename(const WCHAR *monKey, DWORD code, const WCHAR *label, const WCHAR *shortName) {
     if (!g_linkOn || !monKey || !*monKey || _wcsicmp(monKey,sharedKey) || !label || !label[0]) return;
     char k[64] = "", lv[192] = "", sv[96] = "";
@@ -2348,10 +2364,12 @@ static void onSettingsClick(int id,int index,const WCHAR *expectedKey) {
             } else MessageBoxW(dialogOwner,L"无法保存显示器名称，请检查配置文件是否可写。",
                                APP_TITLE,MB_ICONWARNING);
         } else {
+            WCHAR titles[8][64];
+            portChoiceNames(&edit,port,titles);
             const WCHAR *items[9]={L"自动识别"};
             int sel=port && edit.manualPort==0 ? 0 : -1;
             for(int k=0;k<edit.count;k++) {
-                items[k+1]=edit.items[k].label;
+                items[k+1]=titles[k];
                 if(port && edit.manualPort==edit.items[k].code)sel=k+1;
             }
             if(port) {

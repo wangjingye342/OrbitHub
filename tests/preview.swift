@@ -3,6 +3,19 @@
 let app = NSApplication.shared
 precondition(mi_hdr_read(0) == -1 && mi_hdr_write(0, 1) == 0)
 
+// A label can repeat. Choices must keep their original hardware indexes.
+do {
+    let inputs = [InputSource(code:17,title:"HDMI"),InputSource(code:15,title:"DP"),
+                  InputSource(code:18,title:"HDMI"),InputSource(code:16,title:"自动识别")]
+    let titles = InputSource.pickerTitles(inputs,allowAuto:true)
+    precondition(titles == ["HDMI · Ⅰ","DP","HDMI · Ⅱ","自动识别 · Ⅰ"])
+    precondition(InputSource.pickerTitles(inputs).last == "自动识别")
+    let choice = ClosurePopUp(items:titles,selected:2)
+    precondition(choice.numberOfItems == 4 && choice.titleOfSelectedItem == "HDMI · Ⅱ")
+    let duplicate = ClosurePopUp(items:["相同","相同","末项"],selected:2)
+    precondition(duplicate.numberOfItems == 3 && duplicate.titleOfSelectedItem == "末项")
+}
+
 // Edits and cached ports follow a model even when it moves to another slot.
 do {
     let suite = "OrbitHub.DisplayTest." + UUID().uuidString
@@ -312,6 +325,9 @@ do {
 settings.show(section:.link)
 content.layoutSubtreeIfNeeded()
 window.displayIfNeeded()
+// A deep link from a scrolled handoff page must land at the top, including
+// on displays short enough for the connection page to scroll too.
+precondition(permissionButton(content)?.enclosingScrollView?.contentView.bounds.origin.y == 0)
 // Verify the visible settings button opens the same window as the guide.
 func permissionButton(_ view: NSView) -> NSButton? {
     if let button = view as? NSButton, button.title == "权限检查" { return button }

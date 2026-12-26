@@ -112,7 +112,14 @@ final class ClosureField: NSTextField, NSTextFieldDelegate {
         delegate = self
     }
 
-    func controlTextDidBeginEditing(_ obj: Notification) { original = stringValue }
+    func control(_ control: NSControl, textShouldBeginEditing fieldEditor: NSText) -> Bool {
+        original = stringValue
+        return true
+    }
+
+    func controlTextDidBeginEditing(_ obj: Notification) {
+        if original == nil { original = stringValue }
+    }
 
     func control(_ control:NSControl, textView:NSTextView, doCommandBy commandSelector:Selector) -> Bool {
         guard commandSelector == #selector(NSResponder.cancelOperation(_:)) else { return false }
@@ -150,6 +157,23 @@ final class ClosureToggle: NSSwitch {
     @objc private func fired() { onToggle?(state == .on) }
 }
 
+extension InputSource {
+    // Disambiguation belongs only in the picker. Never store it in the name
+    // or transmit it to the other machine as part of a user edit.
+    static func pickerTitles(_ inputs:[InputSource], allowAuto:Bool = false) -> [String] {
+        let roman = ["Ⅰ","Ⅱ","Ⅲ","Ⅳ","Ⅴ","Ⅵ","Ⅶ","Ⅷ","Ⅸ"]
+        let keys = inputs.map { $0.title.lowercased() }
+        return inputs.indices.map { i in
+            let matches = keys.indices.filter { keys[$0] == keys[i] }
+            let title = inputs[i].title
+            guard matches.count > 1 || (allowAuto && title == "自动识别") else { return title }
+            let n = matches.prefix { $0 < i }.count
+            let suffix = n < roman.count ? roman[n] : String(n + 1)
+            return "\(title) · \(suffix)"
+        }
+    }
+}
+
 final class ClosurePopUp: NSPopUpButton {
     var onSelect: ((Int) -> Void)?
 
@@ -157,7 +181,12 @@ final class ClosurePopUp: NSPopUpButton {
         super.init(frame: .zero, pullsDown: false)
         font = NSFont.systemFont(ofSize: 12.5)
         controlSize = .regular
-        addItems(withTitles: items)
+        addItems(withTitles:items)
+        // A repeated custom title must never shift the hardware indexes.
+        if numberOfItems != items.count {
+            removeAllItems()
+            for title in items { menu?.addItem(withTitle:title,action:nil,keyEquivalent:"") }
+        }
         if selected >= 0 && selected < numberOfItems { selectItem(at: selected) }
         target = self
         action = #selector(fired)
@@ -824,19 +853,19 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         alert.messageText = "未保存更改"
         alert.informativeText = message
         alert.addButton(withTitle:"好")
-        alert.beginSheetModal(for:window,completionHandler:nil)
+        alert.beginSheetModal(for:window) { [weak self] _ in self?.finishDisplayEdit() }
     }
 
     func show(section:SettingsSection? = nil) {
-        if let section { selectedTab = section }
         if let w = window {
-            if section != nil { switchTab(selectedTab) }
+            if let section { switchTab(section) }
             refreshDynamicLabels()
             NSApp.activate(ignoringOtherApps: true)
             w.makeKeyAndOrderFront(nil)
             return
         }
 
+        if let section { selectedTab = section }
         let available = NSScreen.main?.visibleFrame.size ?? NSSize(width:1024,height:760)
         let height = min(700, max(400, available.height - 60))
         // Keep the available form width unchanged. Compact displays retain
@@ -861,6 +890,17 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         NSApp.activate(ignoringOtherApps: true)
         w.makeKeyAndOrderFront(nil)
     }
+
+    private func finishActiveField() -> Bool {
+        guard selectedTab == .display, let window else { return true }
+        guard window.attachedSheet == nil else { return false }
+        if let editor = window.firstResponder as? NSTextView, editor.isFieldEditor {
+            guard window.makeFirstResponder(nil) else { return false }
+        }
+        return window.attachedSheet == nil
+    }
+
+    func windowShouldClose(_ sender:NSWindow) -> Bool { finishActiveField() }
 
     func windowWillClose(_ notification: Notification) {
         window = nil
@@ -973,6 +1013,10 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     }
 
     private func switchTab(_ index: SettingsSection) {
+        guard finishActiveField() else {
+            tabControl?.select(selectedTab.rawValue,animate:false)
+            return
+        }
         let previousScroll = contentHolder?.subviews.first as? NSScrollView
         let offset = selectedTab == index ? previousScroll?.contentView.bounds.origin.y ?? 0 : 0
         selectedTab = index
@@ -1084,7 +1128,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
                 }
                 monCard.addRow(makeSettingRow(title: n > 1 ? "显示器 \(i + 1) 名称" : "显示器名称", control: nameField))
 
-                let titles = ["自动识别"] + ports.map { $0.title }
+                let titles = ["自动识别"] + InputSource.pickerTitles(ports,allowAuto:true)
                 let manual = Store.selfPort(i)
                 let sel = ports.firstIndex(where: { $0.code == manual }).map { $0+1 } ?? 0
                 let pop = ClosurePopUp(items:titles,selected:sel)
@@ -1119,7 +1163,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             let inputCard = CardView()
 
             let first = inputs.firstIndex(where:{ $0.code == editingPort[selected] }) ?? 0
-            let pick = ClosurePopUp(items:inputs.map { $0.title },selected:first)
+            let pick = ClosurePopUp(items:InputSource.pickerTitles(inputs),selected:first)
             pick.translatesAutoresizingMaskIntoConstraints = false
             pick.widthAnchor.constraint(equalToConstant: 210).isActive = true
 
@@ -1138,9 +1182,21 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             shortField.onEnd = finished
 
             var original = inputs[first]
-            pick.onSelect = { [weak self,weak nameField,weak shortField] idx in
+            pick.onSelect = { [weak self,weak nameField,weak shortField,weak pick] idx in
                 guard let self, inputs.indices.contains(idx) else { return }
-                original = inputs[idx]
+                guard self.finishActiveField() else {
+                    if let previous = inputs.firstIndex(where:{ $0.code == original.code }) {
+                        pick?.selectItem(at:previous)
+                    }
+                    return
+                }
+                let current = self.inputList(selected)
+                guard (n == 1 || selected == Store.selectedKey),
+                      let index = Store.uniqueIndex(for:selected,in:keys),self.validDisplay(index,selected),
+                      current.map(\.code) == inputs.map(\.code) else {
+                    self.invalidDisplayEdit();return
+                }
+                original = current[idx]
                 self.editingPort[selected] = original.code
                 nameField?.stringValue = original.title
                 shortField?.stringValue = original.short
@@ -1166,7 +1222,10 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
                 original = InputSource(code:original.code,title:value,short:abbr.isEmpty ? nil : abbr)
                 nameField.stringValue = original.title
                 shortField.stringValue = original.short
-                pick?.selectedItem?.title = original.title
+                for (idx,title) in InputSource.pickerTitles(self.inputList(selected)).enumerated()
+                    where idx < (pick?.numberOfItems ?? 0) {
+                    pick?.item(at:idx)?.title = title
+                }
                 Link.sendSyncInput(code:original.code,title:original.title,short:original.short,key:selected)
                 self.onChanged()
                 self.reloadForExternalSync()
