@@ -113,6 +113,28 @@ void routing() {
     assert(channel(g.b.get(MouseMap),0)==1 && channel(g.b.get(MXKeysMap),0)==3);
 }
 
+void waitingSlots() {
+    auto a=device('a',2,1),b=device('b',1,2),c=device('c',3,3);
+    a.own.screens=b.own.screens=c.own.screens={{0,0,1280,720}};
+    a.changeRole(MI_DESK_HOST,trust);
+    assert(a.set(Count,{3}) && a.set(Spatial,{1}));
+    assert(a.route(direct,0,0).slot==-1 && a.route(right,1279,350).slot==-1);
+    auto probe=a.route(direct,0,0,true);
+    assert(probe.slot==1 && probe.ml==2 && probe.kl==1);
+    b.changeRole(MI_DESK_FOLLOW,trust);
+    assert(a.receive(b.payload()) && b.receive(a.payload()));
+    assert(b.cfg.ids[2].empty() && b.route(direct,0,0).slot==0);
+    assert(b.adjacent(right,1279,350)==2 && b.route(right,1279,350).slot==-1);
+    b.seen[0]={};
+    assert(!b.online(0) && b.route(direct,0,0).slot==0);
+    c.changeRole(MI_DESK_FOLLOW,trust);
+    assert(a.receive(c.payload()) && c.receive(a.payload()) && b.receive(a.payload()));
+    assert(b.receive(c.payload()) && b.route(direct,0,0).slot==2);
+    assert(b.route(right,1279,350).slot==2);
+    b.changeRole(MI_DESK_LOCAL,trust);
+    assert(b.route(direct,0,0).slot==1 && b.route(right,1279,350).slot==1);
+}
+
 void placement() {
     Group g;
     assert(g.a.set(Spatial,{1}));
@@ -318,6 +340,7 @@ void rejection() {
 
 int main() {
     routing();
+    waitingSlots();
     placement();
     rescale();
     admissions();

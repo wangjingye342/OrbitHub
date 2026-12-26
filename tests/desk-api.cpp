@@ -104,6 +104,7 @@ int main(){
     auto key=shelf::randomId();
     configure(key);
     assert(mi_desk_set_role(MI_DESK_HOST));
+    assert(mi_desk_route(0,0,0).slot==-1 && mi_desk_probe_route().slot==1);
     mi_desk_clip_toggle(2,0);
     assert(mi_desk_clip(7)==5 && mi_desk_clip(2)==0);
     mi_desk_clip_toggle(2,1);

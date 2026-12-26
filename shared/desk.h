@@ -46,6 +46,8 @@ uint64_t mi_desk_revision(void);
 // side 0=direct,1..4=left/right/top/bottom. In map mode resolve by
 // the current mouse point in native desktop coordinates. Otherwise cycles.
 MIDeskRoute mi_desk_route(int side,int x,int y); // slot=-1 if not reachable
+// Read local hardware only. This result must never be used for MI_HANDOFF_SEND.
+MIDeskRoute mi_desk_probe_route(void);
 // Poll from the UI thread. On first join seed from the host, then all
 // members can edit. Local differences are merged before remote ones apply.
 typedef struct { uint32_t order; int units,size,shortcut,dwell; } MIDeskPrefs;

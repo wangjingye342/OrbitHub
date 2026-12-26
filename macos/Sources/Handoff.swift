@@ -607,7 +607,7 @@ final class HubHandoff {
 
     func invalidateGesture() {
         resetGestures()
-        if let probed, probed != HandoffDestination(mi_desk_route(0,0,0)) {
+        if let probed, probed != HandoffDestination(mi_desk_probe_route()) {
             self.probed = nil
             status = Self.unchecked
         }
@@ -784,7 +784,7 @@ final class HubHandoff {
     func probe() { run(test:true) }
     private func run(test:Bool,side:HandoffEdge = .off,point:NSPoint = .zero,expected:HandoffDestination? = nil) {
         guard running, !busy, !recording, test || options.enabled else { return }
-        let route = self.route(side:side,point:point)
+        let route = test ? mi_desk_probe_route() : self.route(side:side,point:point)
         resetGestures()
         probed = nil
         if let expected, expected != HandoffDestination(route) { return }
@@ -792,7 +792,10 @@ final class HubHandoff {
               let mouse = HandoffMouse(rawValue:route.mouse),
               let keyboard = HandoffKeyboard(rawValue:route.keyboard) else {
             if side == .off {
-                status = mi_desk_self() < 0 ? "请先在「设备与同步」载入配置。" : "请检查设置来源和屏幕排列。"
+                if mi_desk_self() < 0 { status = "请先在「设备与同步」载入配置。" }
+                else if mi_desk_role() == Int32(MI_DESK_HOST) && mi_desk_member(1) == 0 {
+                    status = "请先让另一台电脑加入同步。"
+                } else { status = "请检查设置来源和屏幕排列。" }
                 onChange?()
                 if !test { ClipboardHUD.shared.showHandoff(status,warning:true) }
             } else { missingTarget(side) }
@@ -818,7 +821,7 @@ final class HubHandoff {
                 self.nextSwitch = self.now + 0.85
                 if test {
                     let tested = HandoffDestination(route)
-                    guard tested == HandoffDestination(mi_desk_route(0,0,0)) else {
+                    guard tested == HandoffDestination(mi_desk_probe_route()) else {
                         self.status = Self.unchecked
                         self.onChange?()
                         return

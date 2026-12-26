@@ -68,6 +68,8 @@ static int keyboardModel,mouseTo,keyboardTo,mapped,routeSide,slot=0;
 static bool applyTriggers;
 static MIDeskTriggers triggers;
 extern "C" int mi_desk_self(){return slot;}
+extern "C" int mi_desk_member(int){return 1;}
+extern "C" MIDeskRoute mi_desk_probe_route(){return route;}
 extern "C" int mi_desk_model(int kind){return kind==MI_DESK_MOUSE?route.mouse:route.keyboard;}
 extern "C" int mi_desk_channel(int,int kind){return kind==MI_DESK_MOUSE?route.ml:route.kl;}
 extern "C" MIDeskRoute mi_desk_route(int side,int x,int y){

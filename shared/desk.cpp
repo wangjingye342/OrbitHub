@@ -355,6 +355,7 @@ int mi_desk_move(int i,int x,int y){Guard g;return g.e.edit([&]{return g.m.move(
 int mi_desk_reset_layout(){Guard g;return g.e.edit([&]{return g.m.set(Positions,{});});}
 uint64_t mi_desk_revision(){Guard g;return g.m.revision;}
 MIDeskRoute mi_desk_route(int side,int x,int y){Guard g;return g.m.route(side,x,y);}
+MIDeskRoute mi_desk_probe_route(){Guard g;return g.m.route(0,0,0,true);}
 int mi_desk_prefs(MIDeskPrefs* p){
     if(!p)return 0;
     Guard g;

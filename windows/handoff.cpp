@@ -72,7 +72,9 @@ void run(bool probe,MIDeskRoute route) {
     if(!ctl.receiver || ctl.recording || ctl.worker || (!probe && !ctl.options.enabled))return;
     ctl.gate={};ctl.chord={};ctl.releaseBy=0;timer();
     if(route.slot<0) {
-        status(mi_desk_self()<0 ? L"请先在「设备与同步」载入配置" : L"请检查设置来源和屏幕排列");
+        status(mi_desk_self()<0 ? L"请先在「设备与同步」载入配置" :
+               mi_desk_role()==MI_DESK_HOST && !mi_desk_member(1) ? L"请先让另一台电脑加入同步" :
+               L"请检查设置来源和屏幕排列");
         if(!probe)ClipHud_Handoff(ctl.status,TRUE);
         return;
     }
@@ -364,13 +366,13 @@ int HandoffMouse(){
 }
 const WCHAR *HandoffStatus(){
     // A successful check describes this mouse, keyboard and route only.
-    if(ctl.probed && !sameRoute(ctl.tested,mi_desk_route(0,0,0))) {
+    if(ctl.probed && !sameRoute(ctl.tested,mi_desk_probe_route())) {
         ctl.probed=false;
         ctl.status[0]=0;
     }
     return *ctl.status?ctl.status:idle;
 }
-void HandoffProbe(){run(true,mi_desk_route(0,0,0));}
+void HandoffProbe(){run(true,mi_desk_probe_route());}
 void HandoffConfigure(HWND owner,int enabled,int edge) {
     Options next=ctl.options;
     next.enabled=enabled;next.edge=edge;

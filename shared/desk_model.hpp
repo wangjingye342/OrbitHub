@@ -414,16 +414,30 @@ struct Model {
         }
         return boundary && best!=me ? best:-1;
     }
-    MIDeskRoute route(int side,int x,int y)const{
+    MIDeskRoute route(int side,int x,int y,bool probe=false)const{
         int me=self(),n=get(Count);
         MIDeskRoute result{get(Mouse),get(Keyboard),0,0,0,0,-1};
         if(!editable() || !range(me,0,n-1) || !range(side,0,4))return result;
         int target=(me+1)%n;
-        if(side && get(Spatial))target=adjacent(side,x,y);
-        else if(n==3 && !online(target) && online((me+2)%n))target=(me+2)%n;
+        if(!probe && side && get(Spatial)){
+            target=adjacent(side,x,y);
+            // A waiting rectangle is useful for arranging a future computer,
+            // but must never be a destination or redirect to another edge.
+            if(sharing() && range(target,0,n-1) && cfg.ids[target].empty())return result;
+        }else if(!probe && sharing()){
+            // Prefer an online peer in cycling order. When discovery is down,
+            // a known computer can still be reached over its hardware channel.
+            target=-1;
+            for(int step=1;step<n;++step){
+                int i=(me+step)%n;
+                if(cfg.ids[i].empty())continue;
+                if(target<0)target=i;
+                if(online(i)){target=i;break;}
+            }
+        }
         if(!range(target,0,n-1) || target==me)return result;
-        // Local Easy-Switch still works with no network. Do not let an
-        // unpopulated slot displace an available device in a running group.
+        // Probe-only and local-only modes need channel numbers even when
+        // there is no remote member. A probe never sends a switch command.
         result.ml=channel(get(map(MI_DESK_MOUSE)),me);result.kl=channel(get(map(MI_DESK_KEYBOARD)),me);
         result.mt=channel(get(map(MI_DESK_MOUSE)),target);result.kt=channel(get(map(MI_DESK_KEYBOARD)),target);
         result.slot=target;
