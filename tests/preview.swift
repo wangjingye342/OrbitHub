@@ -148,6 +148,8 @@ print("Panel alpha at all four corners, both themes, display sizing and input hi
 
 // Capture every settings page with sample names, addresses and permissions.
 UserDefaults.standard.register(defaults:["SharedDisplay":"LHC907D","LinkEnabled":true])
+if let info = NSDictionary(contentsOfFile:"macos/Info.plist"),
+   let version = info["OrbitHubReleaseVersion"] as? String { Link.version = version }
 let settings = SettingsWindowController()
 let previewHub = DesktopHub() // not started, no network listener or hotkey registration
 settings.hub = previewHub
@@ -231,6 +233,9 @@ do {
     let map = findDesk(content)!
     precondition(map.computers.count == 3 && map.computers[0].screens.count == 2)
     precondition(map.computers.map { $0.letter } == ["A","B","C"])
+    precondition(map.computers[0].monitorLabel(0,width:120) == "A1")
+    precondition(map.computers[0].monitorLabel(1,width:72) == "A2")
+    precondition(map.computers[1].monitorLabel(0,width:50) == "B")
     func box(_ i:Int,_ j:Int) -> NSRect {
         let device = map.computers[i]
         let r = map.frame(for:device,screen:device.screens[j])

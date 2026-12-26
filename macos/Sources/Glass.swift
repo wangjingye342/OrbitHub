@@ -115,7 +115,7 @@ struct Glass {
     func wordmark(at center: NSPoint, suffix: String = "") {
         OrbitMark.draw(in: NSRect(x: center.x - 11.5, y: center.y - 11.5,
                                  width: 23, height: 23), color: ink)
-        let text = ("Orbit Hub" + suffix) as NSString
+        let text = ("OrbitHub" + suffix) as NSString
         let attrs: [NSAttributedString.Key: Any] = [
             .font:NSFont.systemFont(ofSize:14.5,weight:.bold), .foregroundColor:ink]
         let y = (center.y - text.size(withAttributes:attrs).height/2).rounded()

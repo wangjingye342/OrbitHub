@@ -481,6 +481,17 @@ struct DeskComputer {
     var label: String { local ? "本机" : name.isEmpty ? short : name }
     let member: Bool
 
+    func tint(_ g:Glass) -> NSColor {
+        let colors = g.dark ? [0x90ccff,0x76e4c5,0xcab2ff] : [0x126bbb,0x097463,0x734abc]
+        return g.color(colors[Int(slot)])
+    }
+    func monitorLabel(_ index:Int,width:CGFloat) -> String {
+        // Colour and letter always identify the computer. The number
+        // distinguishes its own displays, independent of host channels.
+        if screens.count > 1 { return letter + String(index+1) }
+        return width < 65 || !member ? letter : letter + "  " + label
+    }
+
     static func read() -> [DeskComputer] {
         #if HUB_PREVIEW
         return [
@@ -559,30 +570,28 @@ final class DeskMapView: NSView {
         for computer in computers.sorted(by:{ $0.slot != selection && $1.slot == selection }) {
             let frames = monitors(computer)
             let selected = selection == computer.slot
-            let tint = computer.local ? g.accent : g.sub
-            for frame in frames where frame.width > 4 && frame.height > 4 {
+            let tint = computer.tint(g)
+            for (index,frame) in frames.enumerated() where frame.width > 4 && frame.height > 4 {
                 let box = frame.insetBy(dx:1.8,dy:1.8)
-                let stroke = selected ? g.accent : tint.withAlphaComponent(computer.online ? 0.52 : 0.26)
+                let stroke = selected ? tint : tint.withAlphaComponent(computer.online ? 0.65 : 0.34)
                 if selected && dragging {
                     g.floatingSurface(box,radius:7,fill:g.color(g.dark ? 0x36435a : 0xdeeafc),edge:stroke)
                 } else {
                     g.flat(box,min(7,min(box.width,box.height)/3),
-                           tint.withAlphaComponent(computer.local ? 0.16 : 0.085),stroke)
+                           tint.withAlphaComponent(computer.online ? 0.14 : 0.07),stroke)
                 }
+                guard frame.width > 20, frame.height > 15 else { continue }
+                let style = NSMutableParagraphStyle()
+                style.alignment = .center
+                style.lineBreakMode = .byTruncatingTail
+                let text = computer.monitorLabel(index,width:frame.width) as NSString
+                let attrs:[NSAttributedString.Key:Any] = [
+                    .font:NSFont.systemFont(ofSize:frame.width < 35 ? 10 : 11.5,weight:.semibold),
+                    .foregroundColor:tint, .paragraphStyle:style]
+                let height = text.size(withAttributes:attrs).height
+                text.draw(in:NSRect(x:frame.minX+3,y:frame.midY-height/2,
+                                     width:frame.width-6,height:height+1),withAttributes:attrs)
             }
-            guard let screen = frames.max(by:{ $0.width * $0.height < $1.width * $1.height }),
-                  screen.width > 20, screen.height > 15 else { continue }
-            let style = NSMutableParagraphStyle()
-            style.alignment = .center
-            style.lineBreakMode = .byTruncatingTail
-            let title = computer.letter + "  " + computer.label
-            let text = screen.width < 65 || !computer.member ? computer.letter : title
-            let attrs:[NSAttributedString.Key:Any] = [
-                .font:NSFont.systemFont(ofSize:11.5,weight:.semibold),
-                .foregroundColor:computer.local ? g.accent : g.ink, .paragraphStyle:style]
-            let size = (text as NSString).size(withAttributes:attrs)
-            (text as NSString).draw(in:NSRect(x:screen.minX+6,y:screen.midY-size.height/2,
-                width:screen.width-12,height:size.height+1),withAttributes:attrs)
         }
     }
     override func resetCursorRects() {
@@ -1215,7 +1224,9 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         let row = NSView()
         let key = NSTextField(labelWithString:device.letter)
         key.font = .monospacedSystemFont(ofSize:11,weight:.semibold)
-        key.textColor = .secondaryLabelColor
+        key.textColor = NSColor(name:nil) { appearance in
+            device.tint(Glass(dark:appearance.bestMatch(from:[.aqua,.darkAqua]) == .darkAqua))
+        }
         let name = NSTextField(labelWithString:device.name)
         name.font = .systemFont(ofSize:12)
         name.lineBreakMode = .byTruncatingTail
