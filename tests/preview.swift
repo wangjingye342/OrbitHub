@@ -182,6 +182,7 @@ settings.show(openHub: true)
 content.layoutSubtreeIfNeeded()
 window.displayIfNeeded()
 let hubLabels = visibleLabels(content)
+precondition(permissionButton(content) != nil)
 precondition(["呼出方式","全局快捷键","悬停展开","模块布局","显示与排序","文件暂存区","同步范围","保留时间","暂存容量","快捷入口","经典显示器面板"]
     .allSatisfy(hubLabels.contains))
 content.cacheDisplay(in:content.bounds,to:bitmap)
@@ -238,6 +239,23 @@ for dark in [false, true] {
 }
 guideButtons.first { $0.title == "完成" }!.performClick(nil)
 precondition(!guide.isVisible && !Permissions.reopenIfVisible())
+do {
+    let suite = "OrbitHub.WelcomeTest." + UUID().uuidString
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let history = Permissions.History(defaults: defaults)
+    Permissions.presentWelcome(installed: false, using: history)
+    precondition(!guide.isVisible)
+    Permissions.presentWelcome(installed: true, using: history)
+    precondition(guide.isVisible && guide.contentView === privacy)
+    precondition(history.takeFailure(.files))
+    Permissions.report(.files, using: history)
+    precondition(visibleLabels(privacy).contains("访问受限"))
+    guide.close()
+    Permissions.presentWelcome(installed: true, using: history)
+    Permissions.report(.files, using: history)
+    precondition(!guide.isVisible)
+}
 print("Permission panel in both appearances, refresh, reopen and dismissal passed.")
 
 // Synthetic status events only. Exercise the same non-activating panel used

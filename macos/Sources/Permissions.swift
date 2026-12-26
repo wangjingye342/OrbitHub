@@ -139,6 +139,10 @@ enum Permissions {
         let path = Bundle.main.bundleURL
         let installed = !path.path.hasPrefix("/Volumes/") && !path.pathComponents.contains("AppTranslocation")
             && Bundle.main.object(forInfoDictionaryKey: "OrbitHubLegacyUpdate") == nil
+        presentWelcome(installed: installed, using: history)
+    }
+
+    static func presentWelcome(installed: Bool, using history: History) {
         if history.takeWelcome(installed: installed) { showGuide() }
     }
 
@@ -158,10 +162,11 @@ enum Permissions {
     static func fileAccessDenied() { report(.files) }
     static func inputAccessDenied() { report(.input) }
 
-    private static func report(_ pane: Pane) {
+    static func report(_ pane: Pane, using log: History = history) {
         // A background failure may update the open page but never take focus
         // from a paste target, or stack dialogs on top of System Settings.
-        guard history.takeFailure(pane) else { return }
+        let first = log.takeFailure(pane)
+        guard first || panel.isVisible else { return }
         panel.show(activate: false, blocked: pane)
     }
 
@@ -175,7 +180,7 @@ enum Permissions {
 
         func show(activate: Bool, blocked pane: Pane? = nil) {
             if labels.isEmpty { build() }
-            if let pane { blocked.insert(pane) }
+            if let pane, !blocked.insert(pane).inserted && isVisible { return }
             if !isVisible { center() }
             refresh()
             if activate {
@@ -232,8 +237,9 @@ enum Permissions {
                 _ = CGRequestListenEventAccess()
             }
             #endif
-            blocked.remove(pane)
-            if !pane.open(using: { NSWorkspace.shared.open($0) }) {
+            if pane.open(using: { NSWorkspace.shared.open($0) }) {
+                blocked.remove(pane)
+            } else {
                 hint.stringValue = "请手动打开「\(path) → \(pane.title)」，找到 OrbitHub。"
             }
         }
@@ -355,5 +361,4 @@ enum Permissions {
             return container
         }
     }
-
 }

@@ -1790,7 +1790,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         Link.onSwitchRequest = { [weak self] code, key in self?.applyRemoteSwitch(code, key: key) }
         Link.onPeerUpdated = { [weak self] in
             guard let self else { return }
-            Permissions.networkChanged()
             ClipboardSync.tick()
             self.hub.shelf.update()
             self.settingsWC?.refreshDynamicLabels()
@@ -2124,6 +2123,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         discoveryTimer?.invalidate()
         let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
             ClipboardSync.tick()
+            // Link.online can expire without another packet arriving.
+            Permissions.networkChanged()
             guard let self else { return }
             self.settingsWC?.updateClipboardUI()
             self.settingsWC?.updateShelfUI()
