@@ -6,16 +6,16 @@
 
 ![OrbitHub 工具台，左侧为文件暂存区，右侧为显示器和剪贴板](docs/hub-preview.png)
 
-**[下载 v3.1.0-beta.1](https://github.com/wangjingye342/OrbitHub/releases/tag/v3.1.0-beta.1)**　·　[使用指南](docs/OrbitHub.md)　·　[本版说明](docs/releases/v3.1.0-beta.1.md)　·　[反馈问题](https://github.com/wangjingye342/OrbitHub/issues)
+**[下载 v3.1.0 正式版](https://github.com/wangjingye342/OrbitHub/releases/tag/v3.1.0)**　·　[使用指南](docs/OrbitHub.md)　·　[本版说明](docs/releases/v3.1.0.md)　·　[反馈问题](https://github.com/wangjingye342/OrbitHub/issues)
 
 ## 下载与升级
 
 | 平台 | 安装包 | 呼出工具台 |
 | --- | --- | --- |
-| Windows 10 / 11 x64 | [下载安装程序](https://github.com/wangjingye342/OrbitHub/releases/download/v3.1.0-beta.1/OrbitHub-Setup-3.1.0-beta.1.exe) | `Ctrl + Alt + 空格` |
-| macOS 12 及以上 · Apple Silicon | [下载 DMG](https://github.com/wangjingye342/OrbitHub/releases/download/v3.1.0-beta.1/OrbitHub-3.1.0-beta.1.dmg) | `Control + Option + 空格` |
+| Windows 10 / 11 x64 | [下载安装程序](https://github.com/wangjingye342/OrbitHub/releases/download/v3.1.0/OrbitHub-Setup-3.1.0.exe) | `Ctrl + Alt + 空格` |
+| macOS 12 及以上 · Apple Silicon | [下载 DMG](https://github.com/wangjingye342/OrbitHub/releases/download/v3.1.0/OrbitHub-3.1.0.dmg) | `Control + Option + 空格` |
 
-**测试版请手动下载安装。** 需要回退时，仍可下载[稳定版 v3.0.2](https://github.com/wangjingye342/OrbitHub/releases/tag/v3.0.2)。在[设备与同步](docs/OrbitHub.md#设备与同步)里选择创建或加入配置，之后可在任意成员电脑上修改共享设置。
+**已安装 OrbitHub 3.x**　点左侧星环，进入「通用 → 检查更新」。要让几台电脑共用设置，先把它们都升级到 v3.1.0，再到[设备与同步](docs/OrbitHub.md#设备与同步)中选择创建或加入配置。之后每台电脑都能修改共享设置。
 
 Windows 安装程序未签名，Mac 应用使用临时签名，未经 Apple 公证。请在安装前[核对来源和 SHA-256](docs/OrbitHub.md#安装与升级)。
 
@@ -23,9 +23,9 @@ Windows 安装程序未签名，Mac 应用使用临时签名，未经 Apple 公�
 
 | 想做什么 | 第一次怎么用 |
 | --- | --- |
-| 一套键鼠控制两至三台电脑 | 在「键鼠切换」摆放屏幕，设置每台电脑上鼠标、键盘各自的通道。可同时使用[自动触边、按键触边和直接快捷键](docs/OrbitHub.md#键鼠切换实验)。 |
+| 一套键鼠控制两至三台电脑 | 在「键鼠切换」选好型号，摆放屏幕，分别指定鼠标和键盘的通道。可同时使用[自动触边、按键触边和直接快捷键](docs/OrbitHub.md#键鼠切换实验)。 |
 | 临时放几个文件 | 拖到屏幕顶部，等工具台展开后放进暂存区。默认只存在本机，保留 7 天。 |
-| 在几台电脑间传文件 | 在「左侧星环 → 剪贴板与文件 → 文件暂存区」创建共享组，邀请其他电脑加入。选好共享空间再拖入文件，无需共用显示器。 |
+| 在几台电脑间传文件 | 在「设备与同步 → 管理共享组」创建共享组，邀请其他电脑加入。选好共享空间再拖入文件，无需共用显示器。 |
 | 两台电脑共用显示器 | 打开显示器的 DDC/CI，分别设置本机连接的端口。多屏时右键显示器模块选屏，再点接口切换输入。对端接口待用时亮绿灯，正在显示时亮暖杏色灯。 |
 | 在另一台电脑粘贴 | 确认显示器联动连接的是自己的电脑，在两端点亮需要同步的图标键，再复制新内容。三个按键从左到右分别对应图片、文本和文件。 |
 
