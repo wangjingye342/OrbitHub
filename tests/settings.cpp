@@ -197,7 +197,7 @@ static void runSettingsTests() {
     const SetRow other[] = {
         {STAB_LINK,SR_GROUP,0,0,L"连接诊断"},
         {STAB_LINK,SR_ROW,0,0,L"本机地址",L"192.0.2.10:47823"},
-        {STAB_LINK,SR_ROW,0,0,L"对端版本",L"v3.1.0-beta.1"},
+        {STAB_LINK,SR_ROW,0,0,L"对端版本",L"v3.1.0"},
         {STAB_LINK,SR_ROW,413,0,L"忘记配对",L"同时关闭联动",FALSE,TRUE},
         {STAB_DISPLAY,SR_GROUP,0,0,L"显示器与本机端口"},
         {STAB_DISPLAY,SR_ROW,100,0,L"显示器 1 名称",L"泰坦军团",FALSE,TRUE},
@@ -210,7 +210,7 @@ static void runSettingsTests() {
         {STAB_GENERAL,SR_GROUP,0,0,L"应用与更新"},
         {STAB_GENERAL,SR_SWITCH,400,0,L"开机自动启动",L"",TRUE,TRUE},
         {STAB_GENERAL,SR_ROW,404,0,L"检查更新",L"检查新版",FALSE,TRUE},
-        {STAB_GENERAL,SR_ROW,405,0,L"关于 OrbitHub",L"v3.1.0-beta.1",FALSE,TRUE},
+        {STAB_GENERAL,SR_ROW,405,0,L"关于 OrbitHub",L"v3.1.0",FALSE,TRUE},
         {STAB_GENERAL,SR_GROUP,0,0,L"配置与诊断"},
         {STAB_GENERAL,SR_ROW,403,0,L"编辑配置文件",L"inputs.ini",FALSE,TRUE},
         {STAB_GENERAL,SR_ROW,406,0,L"调试日志",L"点击打开",FALSE,TRUE}

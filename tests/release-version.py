@@ -26,6 +26,15 @@ for path, key in windows_files.items():
     if re.findall(rf'^\s*#define\s+{key}\s+"([^"]+)"', source, re.MULTILINE) != [version]:
         raise SystemExit(f"Expected {key} {version} in {path}")
 rc = (root / "windows/app.rc").read_text(encoding="utf-8-sig")
+numbers = re.findall(r"^\s*(?:FILEVERSION|PRODUCTVERSION)\s+([\d,]+)$", rc, re.MULTILINE)
+if len(numbers) != 2 or numbers[0] != numbers[1] or not re.fullmatch(
+        re.escape(match[1].replace(".", ",")) + r",\d{1,5}", numbers[0]):
+    raise SystemExit("Inconsistent Windows numeric version resources")
+if any(int(part) > 65535 for part in numbers[0].split(",")):
+    raise SystemExit("Windows version component out of range")
+flags = re.findall(r"^\s*FILEFLAGS\s+(0x[\da-fA-F]+)L$", rc, re.MULTILINE)
+if len(flags) != 1 or int(flags[0], 16) != (2 if match[2] else 0):
+    raise SystemExit("Incorrect Windows prerelease flag")
 for field in ("FileVersion", "ProductVersion"):
     if re.findall(rf'VALUE\s+"{field}",\s*"([^"]+)"', rc) != [version]:
         raise SystemExit(f"Expected {field} {version} in windows/app.rc")
