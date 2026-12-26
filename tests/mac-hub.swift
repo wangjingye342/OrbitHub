@@ -75,6 +75,11 @@ do {
     let external = HubAnchor(frame: NSRect(x: -2560,y: -110,width: 2560,height: 1080), camera: nil)
     // No live HID requests, event hooks or hot-key registration in previews.
     do {
+        // The preceding toolbar tests deliberately turned off both entry
+        // points. Editing handoff options must preserve those choices.
+        let priorHover = prefs.hover, priorShortcut = prefs.shortcut
+        let priorScreens = prefs.triggerScreens
+        precondition(priorHover == .off && priorShortcut == .off && priorScreens.isEmpty)
         let options = HandoffOptions(ephemeral)
         precondition(!options.enabled && options.edge == .off && options.mouse == .vertical)
         precondition(options.chordEdge == .off && options.delay == 180 && options.directEnabled)
@@ -167,7 +172,8 @@ do {
         options.directEnabled = true
         precondition(plan(false).direct == HandoffBinding.defaultDirect && plan(false).warnings.isEmpty)
         precondition(reloaded.channels == local && reloaded.mouse == .master3)
-        precondition(prefs.hover == .automatic && prefs.shortcut == .space && prefs.triggerScreens.isEmpty)
+        precondition(prefs.hover == priorHover && prefs.shortcut == priorShortcut &&
+                     prefs.triggerScreens == priorScreens && !prefs.showMenu)
         let screens = [HubTriggerScreen(id:1,key:"L",name:"Same",anchor:external),
                        HubTriggerScreen(id:2,key:"R",name:"Same",anchor:builtIn)]
         var gate = HandoffGate()
