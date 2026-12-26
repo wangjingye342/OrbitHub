@@ -24,7 +24,7 @@ jobs:
           swiftc macos/Sources/Update.swift tests/mac-update.swift -o update-test
           ./update-test --online "$tag"
           ./update-test --live "$tag"
-      - name: Check published upgrade from v3.0.0 in a temporary directory
+      - name: Check published upgrades from v3.0.0 and v3.0.1 in temporary directories
         run: bash tests/mac-legacy-update.sh "$(python3 tests/release-version.py)" --live
 
   windows:

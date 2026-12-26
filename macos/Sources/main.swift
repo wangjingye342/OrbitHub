@@ -657,13 +657,6 @@ enum ClipboardSync {
         }
     }
 
-    private static var clipboardDenied: Bool {
-        #if compiler(>=6.1)
-        if #available(macOS 15.4, *) { return NSPasteboard.general.accessBehavior == .alwaysDeny }
-        #endif
-        return false
-    }
-
     static func stop() {
         guard session != nil else { return }
         watch?.invalidate()
@@ -689,7 +682,7 @@ enum ClipboardSync {
             stop()
             return
         }
-        if clipboardDenied {
+        if Permissions.clipboardStatus == .denied {
             stop()
             Permissions.clipboardAccessDenied()
             return
@@ -699,7 +692,6 @@ enum ClipboardSync {
         if session != active {
             stop()
             session = active
-            Permissions.introduceClipboard(files: mask & ClipboardKind.files.rawValue != 0)
             clipboard = ImageClipboard(.general, enabled: mask, isChatActive: {
                 ImageClipboard.isWeChat(NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
             })
@@ -1798,6 +1790,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         Link.onSwitchRequest = { [weak self] code, key in self?.applyRemoteSwitch(code, key: key) }
         Link.onPeerUpdated = { [weak self] in
             guard let self else { return }
+            Permissions.networkChanged()
             ClipboardSync.tick()
             self.hub.shelf.update()
             self.settingsWC?.refreshDynamicLabels()
@@ -1846,7 +1839,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         Store.selectedKey = current?.key ?? Store.shared
         updateSharedPort()
-        if Store.linkEnabled { Permissions.introduceNetwork() }
+        Permissions.inputChecked = { [weak self] allowed in
+            self?.hub.handoff.refreshInputAccess(allowed)
+        }
+        Permissions.firstLaunch()
         Link.startListening()
         if Store.linkEnabled {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
@@ -1880,8 +1876,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     // Reopening from Finder remains a recovery route even if the status
     // icon was hidden and another app has since claimed the shortcut.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if Permissions.reopenIfVisible() { return true }
         hub.present()
         return true
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        hub.handoff.refreshInputAccess()
     }
 
     // MARK: 面板

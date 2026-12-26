@@ -3,45 +3,57 @@
 let app = NSApplication.shared
 precondition(mi_hdr_read(0) == -1 && mi_hdr_write(0, 1) == 0)
 
-// Exercise the same persistence and settings routes as the first-use guide
-// without showing a guide, querying permissions, or opening System Settings.
+// Use isolated defaults and injected URL handlers. Never change a privacy
+// setting or inspect clipboard contents during the preview.
 do {
-    let suite = "MonitorInput.PermissionsTest." + UUID().uuidString
+    let suite = "OrbitHub.PermissionsTest." + UUID().uuidString
     let defaults = UserDefaults(suiteName: suite)!
     defer { defaults.removePersistentDomain(forName: suite) }
     let history = Permissions.History(defaults: defaults)
-    precondition(history.manual == [.network, .clipboard, .files, .disk])
-    precondition(history.take(.files) == [.clipboard, .files, .disk])
-    precondition(history.take(.clipboard).isEmpty)
-    precondition(history.take(.network) == [.network])
+    defaults.set(true, forKey: "PermissionGuide.Privacy_LocalNetwork")
+    precondition(!history.takeWelcome(installed: false))
+    precondition(history.takeWelcome(installed: true))
     let restored = Permissions.History(defaults: UserDefaults(suiteName: suite)!)
-    precondition(restored.take(.network).isEmpty && restored.take(.files).isEmpty)
-    precondition(restored.manual.contains(.disk))
-    precondition(restored.take(.files, denied: true) == [.files, .disk])
-    precondition(restored.take(.files, denied: true).isEmpty && restored.manual.contains(.disk))
-    for pane in [Permissions.Pane.network, .clipboard] {
-        precondition(restored.take(pane, denied: true) == [pane])
-        precondition(restored.take(pane, denied: true).isEmpty)
+    precondition(!restored.takeWelcome(installed: true))
+    for pane in Permissions.Pane.allCases {
+        precondition(history.takeFailure(pane) && !restored.takeFailure(pane))
     }
     defaults.removePersistentDomain(forName: suite)
-    precondition(history.take(.clipboard) == [.clipboard])
-    precondition(history.take(.files) == [.files, .disk])
+    precondition(history.takeWelcome(installed: true) && !history.takeWelcome(installed: true))
     let routes: [Permissions.Pane: String] = [
-        .network: "Privacy_LocalNetwork", .clipboard: "Privacy_Pasteboard",
+        .network: "Privacy_LocalNetwork", .clipboard: "Privacy_Pasteboard", .input: "Privacy_ListenEvent",
         .files: "Privacy_FilesAndFolders", .disk: "Privacy_AllFiles"
     ]
+    precondition(routes.count == Permissions.Pane.allCases.count)
+    let legacy = "x-apple.systempreferences:com.apple.preference.security"
+    let current = "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension"
     for (pane, query) in routes {
-        var attempts: [URL] = []
-        precondition(pane.open { attempts.append($0); return attempts.count == 2 })
-        // Foundation can treat the settings scheme as an opaque URI.
-        // Compare what is passed to NSWorkspace, including the pane suffix.
-        let root = "x-apple.systempreferences:com.apple.preference.security"
-        precondition(attempts.map { $0.absoluteString } == [root + "?" + query, root])
-        precondition(attempts.allSatisfy { $0.scheme == "x-apple.systempreferences" })
+        var attempts = [String]()
+        precondition(pane.open(modern: true) { attempts.append($0.absoluteString); return attempts.count == 2 })
+        precondition(attempts == [current + "?" + query, legacy + "?" + query])
         attempts.removeAll()
-        precondition(pane.open { attempts.append($0); return true } && attempts.count == 1)
+        precondition(pane.open(modern: false) { attempts.append($0.absoluteString); return true })
+        precondition(attempts == [legacy + "?" + query])
+        attempts.removeAll()
+        precondition(!pane.open(modern: true) { attempts.append($0.absoluteString); return false })
+        precondition(attempts.suffix(3) == [current + "?Privacy", legacy, "x-apple.systempreferences:"])
+    }
+    func status(_ pane: Permissions.Pane, online: Bool = false, allowed: Bool = false,
+                clip: Permissions.Status = .system, failed: Bool = false,
+                supported: Bool = true) -> Permissions.Status {
+        Permissions.status(pane, online: online, listening: allowed, clipboard: clip,
+                           restricted: failed, supported: supported)
+    }
+    precondition(status(.network) == .review && status(.network, online: true) == .connected)
+    precondition(status(.network, failed: true) == .restricted && status(.network, supported: false) == .unavailable)
+    precondition(status(.files) == .perFolder && status(.files, failed: true) == .restricted)
+    precondition(status(.disk, allowed: true) == .optional && status(.input, allowed: true) == .allowed)
+    precondition(status(.input) == .off && status(.clipboard, supported: false) == .unavailable)
+    for policy in [Permissions.Status.ask, .system, .allowed, .denied, .review] {
+        precondition(status(.clipboard, clip: policy) == policy)
     }
 }
+print("First-launch persistence, legacy upgrade, five settings routes and permission states passed.")
 
 var sample = PanelModel()
 sample.inputs = [InputSource(code: 16, title: "DisplayPort", short: "DP"),
@@ -179,7 +191,7 @@ content.layoutSubtreeIfNeeded()
 window.displayIfNeeded()
 // Verify the visible settings button opens the same window as the guide.
 func permissionButton(_ view: NSView) -> NSButton? {
-    if let button = view as? NSButton, button.title == "权限说明" { return button }
+    if let button = view as? NSButton, button.title == "权限检查" { return button }
     for child in view.subviews {
         if let button = permissionButton(child) { return button }
     }
@@ -189,20 +201,44 @@ let linkButton = permissionButton(content)!
 precondition(!linkButton.visibleRect.isEmpty)
 linkButton.performClick(nil)
 window.close()
-let guide = app.windows.first { $0.title == "OrbitHub · 权限说明" }!
+let guide = app.windows.first { $0.title == "OrbitHub · 权限检查" }!
 let privacy = guide.contentView!
-// cacheDisplay omits the standard panel background behind the content view.
-privacy.wantsLayer = true
-privacy.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
-privacy.layoutSubtreeIfNeeded()
-guide.displayIfNeeded()
-let headings = visibleLabels(privacy)
-precondition(Permissions.Pane.allCases.allSatisfy { headings.contains($0.title) })
-precondition(privacy.bounds.width >= 398 && privacy.bounds.height > 180)
-let guidePreview = privacy.bitmapImageRepForCachingDisplay(in: privacy.bounds)!
-privacy.cacheDisplay(in: privacy.bounds, to: guidePreview)
-try guidePreview.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath:"mac-permissions.png"))
-guide.close()
+precondition(Permissions.reopenIfVisible())
+precondition(guide.contentView === privacy)
+func allButtons(_ view: NSView) -> [NSButton] {
+    if let button = view as? NSButton { return [button] }
+    return view.subviews.flatMap(allButtons)
+}
+let guideButtons = allButtons(privacy)
+precondition(guideButtons.filter { $0.title == "打开设置" }.count == Permissions.Pane.allCases.count)
+guideButtons.first { $0.title == "重新检查" }!.performClick(nil)
+for dark in [false, true] {
+    guide.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+    privacy.wantsLayer = true
+    privacy.effectiveAppearance.performAsCurrentDrawingAppearance {
+        privacy.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+    }
+    privacy.layoutSubtreeIfNeeded()
+    guide.displayIfNeeded()
+    let headings = visibleLabels(privacy)
+    precondition(Permissions.Pane.allCases.allSatisfy { headings.contains($0.title) && headings.contains($0.detail) })
+    precondition(privacy.bounds.width >= 510 && privacy.bounds.height > 380 && privacy.bounds.height < 560)
+    for pane in Permissions.Pane.allCases {
+        let action = guideButtons.first { $0.identifier?.rawValue == pane.rawValue }!
+        precondition(action.isHidden != pane.hasSettings)
+        if pane.hasSettings {
+            precondition(action.visibleRect.width > 60 && action.visibleRect.height >= 16)
+            precondition(privacy.bounds.contains(action.convert(action.bounds, to: privacy)))
+        }
+    }
+    let guidePreview = privacy.bitmapImageRepForCachingDisplay(in: privacy.bounds)!
+    privacy.cacheDisplay(in: privacy.bounds, to: guidePreview)
+    let filename = dark ? "mac-permissions-dark.png" : "mac-permissions.png"
+    try guidePreview.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: filename))
+}
+guideButtons.first { $0.title == "完成" }!.performClick(nil)
+precondition(!guide.isVisible && !Permissions.reopenIfVisible())
+print("Permission panel in both appearances, refresh, reopen and dismissal passed.")
 
 // Synthetic status events only. Exercise the same non-activating panel used
 // by the menu bar app without starting clipboard or network monitoring.

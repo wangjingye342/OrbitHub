@@ -336,6 +336,7 @@ final class HubHandoff {
     private var running = false
     private var toolbar: HubShortcut = .off
     private var plan = HandoffPlan()
+    private var inputAccess: Bool?
     private var screenList = [HubTriggerScreen]()
     private var selection = [String:String]()
     private var gate = HandoffGate()
@@ -365,16 +366,25 @@ final class HubHandoff {
         toolbar = value
         configure()
     }
+    // Restore the ordinary-key edge gesture when the user returns from
+    // System Settings. Leave other shortcuts and HID devices untouched.
+    func refreshInputAccess(_ checked: Bool? = nil) {
+        guard running, !recording, let previous = inputAccess else { return }
+        if (checked ?? CGPreflightListenEventAccess()) != previous { configure() }
+    }
     func configure() {
         guard running else { return }
         shortcut.stop()
         if !busy { status = "仅检测本机键鼠和通道，不会切换。" }
         plan = HandoffPlan()
+        inputAccess = nil
         #if !HUB_PREVIEW
         if options.enabled && !recording {
             // A status check never opens the system permission prompt.
-            let allowed = options.chordEdge == .off || options.chord.key == nil || CGPreflightListenEventAccess()
-            plan = HandoffPlan(options,toolbar:toolbar,canCheckKey:allowed)
+            if options.chordEdge != .off && options.chord.key != nil {
+                inputAccess = CGPreflightListenEventAccess()
+            }
+            plan = HandoffPlan(options,toolbar:toolbar,canCheckKey:inputAccess ?? true)
             if let binding = plan.direct, binding.key != nil {
                 shortcut.applyHandoff(binding)
                 if !shortcut.registered { plan.warnings.append("直接快捷键被占用，请换一组按键。") }
@@ -528,7 +538,9 @@ final class HubHandoff {
                 let summary = Self.message(result,local:local,sending:!test,mouse:mouse)
                 switch result.code {
                 case Int32(MI_HANDOFF_WRONG_HOST): self.status = "\(summary)。通道不符，请核对上方设置。"
-                case Int32(MI_HANDOFF_PERMISSION): self.status = "请在「系统设置 → 隐私与安全性 → 输入监控」中检查 OrbitHub 的权限。"
+                case Int32(MI_HANDOFF_PERMISSION):
+                    self.status = "请在「权限检查」中查看输入监控，授权后再检测设备。"
+                    Permissions.inputAccessDenied()
                 default: self.status = summary
                 }
                 self.onChange?()

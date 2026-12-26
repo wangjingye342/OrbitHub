@@ -6,16 +6,16 @@
 
 ![OrbitHub 工具台，左侧为文件暂存区，右侧为显示器和剪贴板](docs/hub-preview.png)
 
-**[下载 v3.0.1](https://github.com/wangjingye342/OrbitHub/releases/tag/v3.0.1)**　·　[使用指南](docs/OrbitHub.md)　·　[本版说明](docs/releases/v3.0.1.md)　·　[反馈问题](https://github.com/wangjingye342/OrbitHub/issues)
+**[下载 v3.0.2](https://github.com/wangjingye342/OrbitHub/releases/tag/v3.0.2)**　·　[使用指南](docs/OrbitHub.md)　·　[本版说明](docs/releases/v3.0.2.md)　·　[反馈问题](https://github.com/wangjingye342/OrbitHub/issues)
 
 ## 下载与升级
 
 | 平台 | 安装包 | 呼出工具台 |
 | --- | --- | --- |
-| Windows 10 / 11 x64 | [下载安装程序](https://github.com/wangjingye342/OrbitHub/releases/download/v3.0.1/OrbitHub-Setup-3.0.1.exe) | `Ctrl + Alt + 空格` |
-| macOS 12 及以上 · Apple Silicon | [下载 DMG](https://github.com/wangjingye342/OrbitHub/releases/download/v3.0.1/OrbitHub-3.0.1.dmg) | `Control + Option + 空格` |
+| Windows 10 / 11 x64 | [下载安装程序](https://github.com/wangjingye342/OrbitHub/releases/download/v3.0.2/OrbitHub-Setup-3.0.2.exe) | `Ctrl + Alt + 空格` |
+| macOS 12 及以上 · Apple Silicon | [下载 DMG](https://github.com/wangjingye342/OrbitHub/releases/download/v3.0.2/OrbitHub-3.0.2.dmg) | `Control + Option + 空格` |
 
-**已安装 OrbitHub v3.0.0** 时，建议打开「左侧星环 → 通用 → 检查更新」。Mac 版会把原来的 `MonitorInput.app` 更新为 `OrbitHub.app`，保留偏好和开机启动选择。首次安装请下载 DMG。手动升级或从早期 MonitorInput 迁移时，请按[安装与升级](docs/OrbitHub.md#安装与升级)操作，避免留下两个副本。
+**已安装 OrbitHub** 时，建议打开「左侧星环 → 通用 → 检查更新」。Mac 首次启动新版会显示[权限检查](docs/OrbitHub.md#mac-权限检查)，以后可从「通用」重新打开。手动安装请下载 DMG，按[安装与升级](docs/OrbitHub.md#安装与升级)操作。
 
 Windows 安装程序未签名，Mac 应用使用临时签名，未经 Apple 公证。请在安装前[核对来源和 SHA-256](docs/OrbitHub.md#安装与升级)。
 

@@ -160,7 +160,7 @@ jobs:
           cmp OrbitHub.app/Contents/Info.plist "$dst/current/OrbitHub.app/Contents/Info.plist"
           cmp "OrbitHub-${VER}-macOS.zip" "$dst/compat/MonitorInput.app/Contents/Resources/OrbitHub.zip"
 
-      - name: Verify v3.0.0 upgrade, collision protection and rollback
+      - name: Verify upgrades from v3.0.0 and v3.0.1, collision protection and rollback
         run: bash tests/mac-legacy-update.sh "$(python3 tests/release-version.py)"
 
       - uses: actions/upload-artifact@v4

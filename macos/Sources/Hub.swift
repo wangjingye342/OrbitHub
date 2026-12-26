@@ -434,7 +434,6 @@ final class HubShelf {
         return text
     }
     private func select(_ mode: HubSharing, secret: String? = nil) {
-        if mode != .local { Permissions.introduceNetwork() }
         defaults.set(mode.rawValue, forKey: "Shelf.Mode")
         defaults.set(mode == .pair ? Self.binding : nil, forKey: "Shelf.PairBinding")
         defaults.set(mode == .group ? secret : nil, forKey: "Shelf.Group")

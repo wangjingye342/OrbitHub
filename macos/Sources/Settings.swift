@@ -862,21 +862,23 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 
     // MARK: 互联与同步
 
-    private func buildLinkTab() -> NSView {
-        let stack = makePageStack()
-
-        let guide = NSButton(title: "权限说明", target: self, action: #selector(showPermissions))
+    private func permissionButton() -> NSButton {
+        let guide = NSButton(title: "权限检查", target: self, action: #selector(showPermissions))
         guide.bezelStyle = .inline
         guide.controlSize = .small
         guide.isBordered = false
         guide.contentTintColor = .linkColor
-        guide.toolTip = "查看本地网络、剪贴板和文件的访问权限"
-        addSectionHeader(stack, "自动连接", action: guide)
+        guide.toolTip = "检查网络、剪贴板、文件和键鼠权限"
+        return guide
+    }
+
+    private func buildLinkTab() -> NSView {
+        let stack = makePageStack()
+        addSectionHeader(stack, "自动连接", action: permissionButton())
         let card = CardView()
 
         let enableToggle = ClosureToggle(on: Store.linkEnabled)
         enableToggle.onToggle = { [weak self] on in
-            if on { Permissions.introduceNetwork() }
             AutoLink.stop()
             Store.linkEnabled = on
             Link.reset()
@@ -961,9 +963,6 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             clipboardToggles[kind] = toggle
             toggle.onToggle = { [weak self] on in
                 ClipboardSync.enable(on, for: kind)
-                if on && ClipboardSync.isEnabled(kind) {
-                    Permissions.introduceClipboard(files: kind == .files)
-                }
                 self?.updateClipboardUI()
             }
             clipboard.addRow(makeSettingRow(title: title, subtitle: subtitle, control: toggle))
@@ -1076,7 +1075,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         let controller = hub.handoff
         let prefs = controller.options
         let card = CardView()
-        addSectionHeader(stack,"键鼠切换（实验）")
+        addSectionHeader(stack,"键鼠切换（实验）", action: permissionButton())
         let enabled = ClosureToggle(on:prefs.enabled)
         card.addRow(makeSettingRow(title:"启用键鼠切换",
             subtitle:"切换本机键鼠的配对通道，无需局域网。",control:enabled))
@@ -1300,7 +1299,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     private func buildGeneralTab() -> NSView {
         let stack = makePageStack()
 
-        addSectionHeader(stack, "应用与更新")
+        addSectionHeader(stack, "应用与更新", action: permissionButton())
         let genCard = CardView()
 
         let autoToggle = ClosureToggle(on: Autostart.isEnabled)
