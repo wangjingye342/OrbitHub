@@ -25,6 +25,27 @@ int main(){
     MIDeskPrefs p{MI_HUB_DEFAULT_ORDER,2,1,0,1};
     assert(!mi_desk_prefs(&p));
     assert(mi_desk_set_role(MI_DESK_LOCAL) && mi_desk_set_count(3));
+    {
+        // Simulate a destination the app cannot replace, without changing
+        // platform permissions. No failed edit may alter the live route.
+        const auto settings=folder/"OrbitDesk.v1",backup=folder/"old";
+        fs::rename(settings,backup);
+        fs::create_directory(settings);
+        auto expected=mi_desk_route(0,0,0);
+        assert(!mi_desk_set_channel(0,MI_DESK_MOUSE,3));
+        assert(!mi_desk_set_role(MI_DESK_FOLLOW) && mi_desk_role()==MI_DESK_LOCAL);
+        assert(!mi_desk_set_count(2) && mi_desk_count()==3);
+        assert(!mi_desk_set_model(MI_DESK_MOUSE,MI_MASTER3));
+        assert(!mi_desk_set_layout(1) && !mi_desk_layout());
+        auto now=mi_desk_route(0,0,0);
+        assert(now.slot==expected.slot && now.ml==expected.ml && now.mt==expected.mt && now.mouse==expected.mouse);
+        assert(std::string(mi_desk_status()).find("无法保存")!=std::string::npos);
+        fs::remove(settings);
+        fs::rename(backup,settings);
+        // An explicit retry shouldn't wait for the background backoff.
+        assert(mi_desk_set_count(3));
+        assert(std::string(mi_desk_status()).find("无法保存")==std::string::npos);
+    }
     assert(mi_desk_set_channel(2,MI_DESK_MOUSE,2));
     assert(mi_desk_channel(1,MI_DESK_MOUSE)==3 && mi_desk_channel(1,MI_DESK_KEYBOARD)==1);
     assert(mi_desk_set_channel(1,MI_DESK_MOUSE,2));

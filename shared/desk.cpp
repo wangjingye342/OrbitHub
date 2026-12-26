@@ -51,11 +51,12 @@ struct Engine {
     Model m;
     std::array<Mirror,Fields> mirrors{};
     int onlineMask=0;
+    Clock::time_point retrySave{};
     ~Engine(){stop();}
     void stop(){
         {Lock l(lock);stopping=true;++generation;cv.notify_all();}
         if(worker.joinable())worker.join();
-        Lock l(lock);flush();key.clear();hint.clear();m=Model{};mirrors={};
+        Lock l(lock);flush(true);key.clear();hint.clear();m=Model{};mirrors={};retrySave={};
         stopping=false;bound=false;prompted=false;onlineMask=0;saveError=false;
     }
     // Only validated preferences and display geometry go to this file.
@@ -97,10 +98,33 @@ struct Engine {
         fs::remove(tmp,error);
         return false;
     }
-    void flush(){
+    void flush(bool force=false){
         if(!m.dirty || !m.initialized)return;
+        // A read-only directory must not cause every pointer sample and
+        // every status query to attempt a new filesystem write.
+        if(!force && Clock::now()<retrySave)return;
+        bool failed=saveError;
         try{saveError=!save();}catch(...){saveError=true;}
         m.dirty=saveError;
+        retrySave=saveError?Clock::now()+3s:Clock::time_point{};
+        if(failed!=saveError)++m.revision;
+    }
+
+    // Explicit edits must either be durable or leave the previous desktop
+    // intact. Hold the engine lock until persistence succeeds, so a failed
+    // channel change can never drive HID or be announced to a peer.
+    template<class Fn> bool edit(Fn change){
+        auto before=m;
+        if(!change()){
+            m=std::move(before);
+            return false;
+        }
+        if(!m.dirty && saveError)m.dirty=true;
+        flush(true);
+        if(!saveError)return true;
+        m=std::move(before);
+        ++m.revision;
+        return false;
     }
     bool load(){
         std::error_code error;
@@ -250,8 +274,9 @@ int mi_desk_set_role(int role){
     // Reconfirming a role while the link is offline must not discard the
     // previous group binding or transfer that decision to a future new key.
     string id=g.e.key.empty()?g.m.trust:shelf::derive(g.e.key,"OrbitHub/desk/trust/v1");
-    g.m.changeRole(role,id);g.e.mirrors={};g.e.session();g.e.flush();
-    return !g.e.saveError;
+    if(!g.e.edit([&]{g.m.changeRole(role,id);return true;}))return 0;
+    g.e.mirrors={};g.e.session();
+    return 1;
 }
 int mi_desk_prompt(){
     Guard g;
@@ -263,8 +288,10 @@ int mi_desk_count(){Guard g;return g.m.get(Count);}
 int mi_desk_set_count(int n){
     Guard g;
     if(!g.m.editable() || !range(n,2,3) || (n==2 && !g.m.cfg.ids[2].empty()))return 0;
-    if(n!=g.m.get(Count))g.m.set(Positions,{});
-    return g.m.set(Count,{n});
+    return g.e.edit([&]{
+        if(n!=g.m.get(Count) && !g.m.set(Positions,{}))return false;
+        return g.m.set(Count,{n});
+    });
 }
 const char* mi_desk_name(int i){
     Guard g;
@@ -294,17 +321,20 @@ int mi_desk_model(int k){
     Guard g;
     return g.m.initialized&&range(k,1,2)?g.m.get(k==1?Mouse:Keyboard):0;
 }
-int mi_desk_set_model(int k,int v){Guard g;return range(k,1,2)&&g.m.set(k==1?Mouse:Keyboard,{v});}
+int mi_desk_set_model(int k,int v){
+    Guard g;
+    return range(k,1,2) && g.e.edit([&]{return g.m.set(k==1?Mouse:Keyboard,{v});});
+}
 int mi_desk_channel(int i,int k){
     Guard g;return g.m.initialized&&range(i,0,2)&&range(k,1,2)?channel(g.m.get(g.m.map(k)),i):0;
 }
 int mi_desk_set_channel(int i,int k,int n){
     Guard g;
     if(!range(i,0,g.m.get(Count)-1)||!range(k,1,2)||!range(n,1,3))return 0;
-    return g.m.set(g.m.map(k),{assign(g.m.get(g.m.map(k)),i,n)});
+    return g.e.edit([&]{return g.m.set(g.m.map(k),{assign(g.m.get(g.m.map(k)),i,n)});});
 }
 int mi_desk_layout(){Guard g;return g.m.get(Spatial);}
-int mi_desk_set_layout(int on){Guard g;return g.m.set(Spatial,{on});}
+int mi_desk_set_layout(int on){Guard g;return g.e.edit([&]{return g.m.set(Spatial,{on});});}
 int mi_desk_screen_count(int i){Guard g;return range(i,0,2)?int(g.m.node(i).screens.size()):0;}
 MIDeskRect mi_desk_screen(int i,int j){
     Guard g;
@@ -321,8 +351,8 @@ int mi_desk_preview_layout(int i,int x,int y,MIDeskRect* out,int capacity){
     std::copy_n(b.begin(),n,out);
     return n;
 }
-int mi_desk_move(int i,int x,int y){Guard g;return g.m.move(i,x,y);}
-int mi_desk_reset_layout(){Guard g;return g.m.set(Positions,{});}
+int mi_desk_move(int i,int x,int y){Guard g;return g.e.edit([&]{return g.m.move(i,x,y);});}
+int mi_desk_reset_layout(){Guard g;return g.e.edit([&]{return g.m.set(Positions,{});});}
 uint64_t mi_desk_revision(){Guard g;return g.m.revision;}
 MIDeskRoute mi_desk_route(int side,int x,int y){Guard g;return g.m.route(side,x,y);}
 int mi_desk_prefs(MIDeskPrefs* p){

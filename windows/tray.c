@@ -2410,8 +2410,13 @@ static void onSettingsClick(int id,int index,const WCHAR *expectedKey) {
             ? PickBox(owner,L"联动键盘",handoffKeyboards,2,mi_desk_model(MI_DESK_KEYBOARD)==MI_MX_KEYS)
             : PickBox(owner,L"联动鼠标",handoffMice,2,HandoffMouse()==MI_MASTER3);
         if(selected>=0) {
-            if(keyboard)mi_desk_set_model(MI_DESK_KEYBOARD,selected ? MI_MX_KEYS : MI_K380);
-            else mi_desk_set_model(MI_DESK_MOUSE,selected ? MI_MASTER3 : MI_VERTICAL);
+            int saved=keyboard ? mi_desk_set_model(MI_DESK_KEYBOARD,selected ? MI_MX_KEYS : MI_K380)
+                               : mi_desk_set_model(MI_DESK_MOUSE,selected ? MI_MASTER3 : MI_VERTICAL);
+            if(!saved) {
+                WCHAR reason[160]={};
+                MultiByteToWideChar(CP_UTF8,0,mi_desk_status(),-1,reason,_countof(reason));
+                MessageBoxW(dialogOwner,reason,L"暂时无法更改键鼠",MB_ICONINFORMATION);
+            }
             HandoffDeskRefresh();
             refreshSettings();
         }
