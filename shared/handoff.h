@@ -30,6 +30,8 @@ typedef struct {
     MIHandoffRoute devices[2];
 } MIHandoff;
 int mi_handoff_matches(const unsigned char *out,const unsigned char *in,int length);
+// Permit a receiver (unknown until queried), the keyboard or the chosen mouse.
+int mi_handoff_accepts(MIHandoff *scan,int hint);
 int mi_handoff_offer(MIHandoff *scan,void *ctx,MIHandoffIO io,int slot,int length,int hint);
 void mi_handoff_finish(MIHandoff *scan);
 // Implemented by the native transport. All offered routes stay valid until finish.

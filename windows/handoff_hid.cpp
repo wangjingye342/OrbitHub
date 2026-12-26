@@ -129,7 +129,7 @@ void enumeratePorts(MIHandoff *s,std::map<DEVINST,Device> &devices) {
             case 0xc52b: case 0xc532: break;
             default:continue;
         }
-        if(hint && hint!=MI_K380 && hint!=s->mouse)continue;
+        if(!mi_handoff_accepts(s,hint))continue;
         DEVINST parent;
         if(CM_Get_Parent(&parent,item.DevInst,0)!=CR_SUCCESS)continue;
         auto &d=devices[parent];

@@ -71,6 +71,20 @@ static void check(int m,int k,int model,int send,int code,int writes) {
     if(writes==2)assert(attempts[1]==1);
 }
 int main(void) {
+    // A direct Bluetooth product ID should give the same useful mismatch
+    // as a receiver name, without opening or sending I/O to the wrong mouse.
+    for(int m=MI_VERTICAL;m<=MI_MASTER3;m+=2){
+        MIHandoff scan={0};
+        scan.mouse=m;
+        assert(mi_handoff_accepts(&scan,0) && mi_handoff_accepts(&scan,m));
+        assert(mi_handoff_accepts(&scan,MI_K380));
+        assert(!mi_handoff_accepts(&scan,55) && !scan.other_mouse);
+        int other=m==MI_VERTICAL?MI_MASTER3:MI_VERTICAL;
+        assert(!mi_handoff_accepts(&scan,other) && scan.other_mouse==other);
+        scan.found=2;
+        mi_handoff_finish(&scan);
+        assert(scan.result==MI_HANDOFF_OTHER_MOUSE);
+    }
     unsigned char q[]={17,255,0,12,24,20,0},r[]={16,0,0,12,7,0,1};
     assert(mi_handoff_matches(q,r,7));
     assert(!mi_handoff_matches(q,r,6));

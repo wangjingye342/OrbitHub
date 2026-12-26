@@ -67,16 +67,20 @@ static int receiver_model(MIHandoff *s,MIHandoffRoute r) {
     return 0;
 }
 
+int mi_handoff_accepts(MIHandoff *s,int hint) {
+    if(!hint || hint==MI_K380 || hint==s->mouse)return 1;
+    if(hint==MI_MASTER3 || hint==MI_VERTICAL)s->other_mouse=hint;
+    return 0;
+}
+
 int mi_handoff_offer(MIHandoff *s,void *ctx,MIHandoffIO io,int slot,int length,int hint) {
     if(!io || (!direct(slot) && (slot<1 || slot>6)) || (length!=7 && length!=20))return 0;
-    if(hint && hint!=s->mouse && hint!=MI_K380)return 0;
+    if(!mi_handoff_accepts(s,hint))return 0;
     MIHandoffRoute r={ctx,io,slot,length,0,0};
     r.feature=lookup(s,r,0x1814);
     if(!r.feature)return 0;
     int model=hint ? hint : receiver_model(s,r);
-    if((model==MI_MASTER3 || model==MI_VERTICAL) && model!=s->mouse)
-        s->other_mouse=model;
-    if(model!=s->mouse && model!=MI_K380)return 0;
+    if(!model || !mi_handoff_accepts(s,model))return 0;
     int i=model==MI_K380,bit=1<<i;
     if(s->found&bit) {s->error=MI_HANDOFF_DUPLICATE;return 1;}
     unsigned char reply[20];

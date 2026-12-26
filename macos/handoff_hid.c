@@ -165,7 +165,7 @@ static void probe(Channel *ch) {
         default: return;
     }
     MIHandoff *scan = ch->scan;
-    if (hint && hint != MI_K380 && hint != scan->mouse) return;
+    if (!mi_handoff_accepts(scan, hint)) return;
     int length = open_channel(ch);
     if (!length) return;
     if (hint) {
