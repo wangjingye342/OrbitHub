@@ -137,7 +137,7 @@ static int      g_monSel   = 0;        // 当前操作的显示器
 
 static INPUT_ITEM g_defItems[8];       // [*] 段的默认输入源
 static int        g_defCount = 0;
-static MON_CFG    g_cfgs[8];           // 每台显示器各自的段
+static MON_CFG    g_cfgs[64];          // 也保留曾接入、当前不在线的显示器
 static int        g_cfgCount = 0;
 
 static WCHAR  g_monDesc[128] = L"";
@@ -649,6 +649,9 @@ static void configureLink(void) {
     char key[64]="";
     if(g_linkOn) WideCharToMultiByte(CP_UTF8,0,sharedKey,-1,key,64,NULL,NULL);
     Link_Configure(pairingCode,key);
+    EnterCriticalSection(&g_cs);
+    g_syncCount=0;
+    LeaveCriticalSection(&g_cs);
     updateHubPeer();
     InterlockedExchange(&peerActive,0);
     InterlockedExchange(&g_idleReports,0);
@@ -1085,18 +1088,16 @@ static BOOL parseItemLine(const char *k, const char *v, INPUT_ITEM *dst) {
     if (!endp || *endp || endp == k || !code || code > 0xFF) return FALSE;
     ZeroMemory(dst,sizeof *dst);
 
-    char buf[128];
-    strncpy(buf, v, 127);
-    buf[127] = 0;
+    char buf[320];
+    if(strlen(v)>=sizeof buf)return FALSE;
+    strcpy(buf,v);
     char *bar = strchr(buf, '|');
     const char *sh = NULL;
     if (bar) { *bar = 0; sh = bar + 1; }
 
-    MultiByteToWideChar(CP_UTF8, 0, buf, -1, dst->label, 48);
-    dst->label[47] = 0;
+    if(!buf[0] || !MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,buf,-1,dst->label,48))return FALSE;
     if (sh && sh[0]) {
-        MultiByteToWideChar(CP_UTF8, 0, sh, -1, dst->shortName, 24);
-        dst->shortName[23] = 0;
+        if(!MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,sh,-1,dst->shortName,24))return FALSE;
     } else {
         wcsncpy(dst->shortName, dst->label, 23);
         dst->shortName[23] = 0;
@@ -1130,8 +1131,75 @@ static void setDefaultItems(void) {
     g_defCount = parseBody(STD_BODY, g_defItems, 8);
 }
 
+enum { CONFIG_LIMIT=512*1024 };
+typedef struct { char *data; int len,cap; } INIBUF;
+
+static BOOL configPath(WCHAR path[MAX_PATH]) {
+    const WCHAR *slash=wcsrchr(g_exePath,L'\\');
+    size_t n=slash ? (size_t)(slash-g_exePath)+1 : 0;
+    if(n+_countof(L"inputs.ini")>MAX_PATH)return FALSE;
+    wmemcpy(path,g_exePath,n);
+    wcscpy(path+n,L"inputs.ini");
+    return TRUE;
+}
+
+static BOOL iniReserve(INIBUF *b,int need) {
+    if(need<0 || need>CONFIG_LIMIT+1)return FALSE;
+    if(need<=b->cap)return TRUE;
+    int cap=b->cap?b->cap:512;
+    while(cap<need)cap*=2;
+    char *p=realloc(b->data,cap);
+    if(!p)return FALSE;
+    b->data=p;b->cap=cap;
+    return TRUE;
+}
+
+static void iniFree(INIBUF *b) {
+    free(b->data);
+    ZeroMemory(b,sizeof *b);
+}
+
+static BOOL iniLoad(INIBUF *b) {
+    ZeroMemory(b,sizeof *b);
+    WCHAR path[MAX_PATH];
+    if(!configPath(path))return FALSE;
+    HANDLE h=CreateFileW(path,GENERIC_READ,FILE_SHARE_READ,NULL,OPEN_EXISTING,0,NULL);
+    if(h==INVALID_HANDLE_VALUE)return FALSE;
+    LARGE_INTEGER sz;
+    DWORD rd=0;
+    BOOL ok=GetFileSizeEx(h,&sz) && sz.QuadPart<=CONFIG_LIMIT &&
+            iniReserve(b,(int)sz.QuadPart+1) &&
+            ReadFile(h,b->data,sz.LowPart,&rd,NULL) && rd==sz.LowPart &&
+            !memchr(b->data,0,rd);
+    CloseHandle(h);
+    if(!ok) {iniFree(b);return FALSE;}
+    b->len=(int)rd;
+    b->data[b->len]=0;
+    return TRUE;
+}
+
+// Write and flush a sibling first. A failed write or a sharing violation
+// leaves inputs.ini intact. First launch must never replace an existing file.
+static BOOL writeConfigBytes(const WCHAR *path,const char *data,DWORD len,BOOL replace) {
+    WCHAR temp[MAX_PATH+32];
+    swprintf(temp,_countof(temp),L"%ls.%08lX.%08lX.tmp",path,GetCurrentProcessId(),GetTickCount());
+    HANDLE h=CreateFileW(temp,GENERIC_WRITE,0,NULL,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,NULL);
+    if(h==INVALID_HANDLE_VALUE)return FALSE;
+    DWORD wr=0;
+    BOOL ok=WriteFile(h,data,len,&wr,NULL) && wr==len && FlushFileBuffers(h);
+    if(!CloseHandle(h))ok=FALSE;
+    if(ok)ok=MoveFileExW(temp,path,MOVEFILE_WRITE_THROUGH|(replace?MOVEFILE_REPLACE_EXISTING:0));
+    if(!ok)DeleteFileW(temp);
+    return ok;
+}
+
+static BOOL iniSave(INIBUF *b) {
+    WCHAR path[MAX_PATH];
+    return configPath(path) && writeConfigBytes(path,b->data,(DWORD)b->len,TRUE);
+}
+
 static void writeDefaultConfig(const WCHAR *path) {
-    char out[4096];
+    char out[8192];
     out[0] = 0;
     strcat(out,
         "; OrbitHub —— 显示器输入源配置\r\n"
@@ -1180,36 +1248,22 @@ static void writeDefaultConfig(const WCHAR *path) {
         strcat(out, bodyFor(key));
     }
 
-    HANDLE h = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
-    if (h == INVALID_HANDLE_VALUE) return;
-    DWORD wr = 0;
-    WriteFile(h, out, (DWORD)strlen(out), &wr, NULL);
-    CloseHandle(h);
+    writeConfigBytes(path,out,(DWORD)strlen(out),FALSE);
 }
 
 static void loadConfig(void) {
-    setDefaultItems();
-
-    WCHAR path[MAX_PATH];
-    wcsncpy(path, g_exePath, MAX_PATH - 1);
-    WCHAR *slash = wcsrchr(path, L'\\');
-    if (slash) slash[1] = 0; else wcscat(path, L"\\");
-    wcscat(path, L"inputs.ini");
-
-    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
-    if (h == INVALID_HANDLE_VALUE) {
-        // 没有配置文件就先写一份，然后照样读进来 —— 否则首次运行会退化成内置默认值
+    if(!g_defCount)setDefaultItems();
+    INIBUF input;
+    if(!iniLoad(&input)) {
+        WCHAR path[MAX_PATH];
+        if(!configPath(path) || GetFileAttributesW(path)!=INVALID_FILE_ATTRIBUTES ||
+           GetLastError()!=ERROR_FILE_NOT_FOUND)return;
         writeDefaultConfig(path);
-        h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
-        if (h == INVALID_HANDLE_VALUE) return;
+        if(!iniLoad(&input))return;
     }
-
-    char buf[8192];
-    DWORD rd = 0;
-    ReadFile(h, buf, sizeof(buf) - 1, &rd, NULL);
-    CloseHandle(h);
-    buf[rd] = 0;
-
+    char *buf=input.data;
+    if(input.len>=3 && !memcmp(buf,"\xEF\xBB\xBF",3))buf+=3;
+    BOOL skipSection=FALSE;
     g_cfgCount = 0;
     g_defCount=0;
     g_hasDefSelf=FALSE;
@@ -1227,6 +1281,7 @@ static void loadConfig(void) {
 
         if (*s && *s != ';' && *s != '#') {
             if (*s == '[') {
+                skipSection=FALSE;
                 char *rb = strchr(s, ']');
                 if (rb) *rb = 0;
                 char *nm = s + 1;
@@ -1238,18 +1293,19 @@ static void loadConfig(void) {
                     cur = NULL;
                 } else {
                     WCHAR wkey[40] = L"";
-                    MultiByteToWideChar(CP_UTF8, 0, nm, -1, wkey, 40);
+                    skipSection=!MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,nm,-1,wkey,32);
                     cur = NULL;
                     for (int i = 0; i < g_cfgCount; i++)
                         if (!_wcsicmp(g_cfgs[i].key, wkey)) { cur = &g_cfgs[i]; break; }
-                    if (!cur && g_cfgCount < 8) {
+                    if (!skipSection && !cur && g_cfgCount < (int)_countof(g_cfgs)) {
                         cur = &g_cfgs[g_cfgCount++];
                         ZeroMemory(cur, sizeof(*cur));
                         wcsncpy(cur->key, wkey, 31);
                         cur->key[31] = 0;
                     }
+                    if(!cur)skipSection=TRUE;
                 }
-            } else {
+            } else if(!skipSection) {
                 char *eq = strchr(s, '=');
                 if (eq) {
                     *eq = 0;
@@ -1270,7 +1326,7 @@ static void loadConfig(void) {
                         // 本机接在哪一路输入。切走时据此判断"是不是离开本机了"
                         char *endp = NULL;
                         unsigned long c = strtoul(v, &endp, 16);
-                        if (endp && endp != v && c <= 0xFF) {
+                        if (endp && endp != v && !*endp && c && c <= 0xFF) {
                             if (cur) { cur->selfPort = (DWORD)c; cur->hasSelf = TRUE; }
                             else     { g_defSelf = (DWORD)c; g_hasDefSelf = TRUE; }
                         }
@@ -1298,15 +1354,20 @@ static void loadConfig(void) {
         if (!nl) break;
         line = nl + 1;
     }
+    iniFree(&input);
     if(!g_defCount)setDefaultItems();
-    for(int i=0;i<g_monTotal && g_cfgCount<8;i++) {
-        if(!g_mons[i].key[0] || findCfg(g_mons[i].key))continue;
+    for(int i=0;i<g_monTotal && g_cfgCount<(int)_countof(g_cfgs);i++) {
+        if(!g_mons[i].key[0])continue;
+        MON_CFG *cfg=findCfg(g_mons[i].key);
+        if(cfg && cfg->itemCount)continue;
         char key[64]="";
         WideCharToMultiByte(CP_UTF8,0,g_mons[i].key,-1,key,64,NULL,NULL);
         if(bodyFor(key)==STD_BODY)continue;
-        MON_CFG *cfg=&g_cfgs[g_cfgCount++];
-        ZeroMemory(cfg,sizeof *cfg);
-        wcscpy(cfg->key,g_mons[i].key);
+        if(!cfg) {
+            cfg=&g_cfgs[g_cfgCount++];
+            ZeroMemory(cfg,sizeof *cfg);
+            wcscpy(cfg->key,g_mons[i].key);
+        }
         cfg->itemCount=parseBody(bodyFor(key),cfg->items,8);
     }
 }
@@ -1327,58 +1388,6 @@ static void doSet(DWORD code) {
 }
 
 // ---------------- 就地改配置（改名用，注释与其它行原样保留） ----------------
-typedef struct { char *data; int len; int cap; } INIBUF;
-
-static BOOL iniReserve(INIBUF *b, int need) {
-    if (need <= b->cap) return TRUE;
-    int cap = b->cap ? b->cap : 512;
-    while (cap < need) cap *= 2;
-    char *p = (char *)realloc(b->data, cap);
-    if (!p) return FALSE;
-    b->data = p; b->cap = cap;
-    return TRUE;
-}
-
-static BOOL iniLoad(INIBUF *b) {
-    ZeroMemory(b, sizeof(*b));
-    WCHAR path[MAX_PATH];
-    wcsncpy(path, g_exePath, MAX_PATH - 1);
-    path[MAX_PATH - 1] = 0;
-    WCHAR *slash = wcsrchr(path, L'\\');
-    if (slash) slash[1] = 0; else wcscat(path, L"\\");
-    wcscat(path, L"inputs.ini");
-
-    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
-    if (h == INVALID_HANDLE_VALUE) return FALSE;
-    DWORD sz = GetFileSize(h, NULL);
-    if (sz == INVALID_FILE_SIZE || sz > 512 * 1024) { CloseHandle(h); return FALSE; }
-    if (!iniReserve(b, (int)sz + 1)) { CloseHandle(h); return FALSE; }
-    DWORD rd = 0;
-    ReadFile(h, b->data, sz, &rd, NULL);
-    CloseHandle(h);
-    b->len = (int)rd;
-    b->data[b->len] = 0;
-    return TRUE;
-}
-
-static BOOL iniSave(INIBUF *b) {
-    WCHAR path[MAX_PATH];
-    wcsncpy(path, g_exePath, MAX_PATH - 1);
-    path[MAX_PATH - 1] = 0;
-    WCHAR *slash = wcsrchr(path, L'\\');
-    if (slash) slash[1] = 0; else wcscat(path, L"\\");
-    wcscat(path, L"inputs.ini");
-
-    HANDLE h = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
-    if (h == INVALID_HANDLE_VALUE) return FALSE;
-    DWORD wr = 0;
-    BOOL ok = WriteFile(h, b->data, (DWORD)b->len, &wr, NULL) && (int)wr == b->len;
-    CloseHandle(h);
-    return ok;
-}
-
-static void iniFree(INIBUF *b) { if (b->data) free(b->data); b->data = NULL; b->len = b->cap = 0; }
-
 static int iniLineEnd(const char *d, int len, int pos) {
     while (pos < len && d[pos] != '\r' && d[pos] != '\n') pos++;
     return pos;
@@ -1393,7 +1402,7 @@ static int iniNextLine(const char *d, int len, int pos) {
 // 找 [key] 段：*bodyStart 是段头下一行的起点，*bodyEnd 是下一个段头（或文件尾）
 static BOOL iniFindSection(const INIBUF *b, const char *key, int *bodyStart, int *bodyEnd) {
     int klen = (int)strlen(key);
-    int pos = 0, found = 0;
+    int pos=b->len>=3 && !memcmp(b->data,"\xEF\xBB\xBF",3)?3:0,found=0;
     *bodyStart = *bodyEnd = -1;
     while (pos < b->len) {
         int le = iniLineEnd(b->data, b->len, pos);
@@ -1402,6 +1411,7 @@ static BOOL iniFindSection(const INIBUF *b, const char *key, int *bodyStart, int
         if (p < le && b->data[p] == '[') {
             if (found) { *bodyEnd = pos; return TRUE; }
             int ns = p + 1, ne = le;
+            while(ns<ne && (b->data[ns]==' ' || b->data[ns]=='\t'))ns++;
             while (ne > ns && (b->data[ne - 1] == ' ' || b->data[ne - 1] == '\t' ||
                                b->data[ne - 1] == ']')) ne--;
             if (ne - ns == klen && !_strnicmp(b->data + ns, key, klen)) {
@@ -1417,6 +1427,7 @@ static BOOL iniFindSection(const INIBUF *b, const char *key, int *bodyStart, int
 
 // 用 text 替换 [from, to)
 static BOOL iniReplace(INIBUF *b, int from, int to, const char *text) {
+    if(from<0 || to<from || to>b->len)return FALSE;
     int tl = (int)strlen(text);
     int newLen = b->len - (to - from) + tl;
     if (!iniReserve(b, newLen + 1)) return FALSE;
@@ -1427,27 +1438,46 @@ static BOOL iniReplace(INIBUF *b, int from, int to, const char *text) {
     return TRUE;
 }
 
-// 把段里以 prefix 开头的行整行换成 newLine；段里没有就插在段头后面
-static BOOL iniSetInSection(INIBUF *b, const char *key, const char *prefix, const char *newLine) {
-    int s, e;
-    if (!iniFindSection(b, key, &s, &e)) {
+// The parser permits whitespace around '='. Match the same spelling when
+// writing, otherwise an older key lower in the section overrides the edit.
+static BOOL iniKey(const INIBUF *b,int from,int end,char key[32]) {
+    int p=from;
+    while(p<end && (b->data[p]==' ' || b->data[p]=='\t'))p++;
+    int start=p;
+    while(p<end && b->data[p]!='=')p++;
+    if(p==end)return FALSE;
+    while(p>start && (b->data[p-1]==' ' || b->data[p-1]=='\t'))p--;
+    if(p==start || p-start>=32)return FALSE;
+    memcpy(key,b->data+start,p-start);key[p-start]=0;
+    return TRUE;
+}
+
+static BOOL iniInsertLines(INIBUF *b,int pos,const char *lines) {
+    if(pos && b->data[pos-1]!='\n' && b->data[pos-1]!='\r') {
+        if(!iniReplace(b,pos,pos,"\r\n"))return FALSE;
+        pos+=2;
+    }
+    return iniReplace(b,pos,pos,lines);
+}
+
+static BOOL iniSetInSection(INIBUF *b,const char *key,const char *field,const char *newLine) {
+    int s,e;
+    if(!iniFindSection(b,key,&s,&e)) {
+        // A name or cable-only override inherits the same input list.
         char section[512];
-        snprintf(section,sizeof section,"\r\n[%s]\r\n%s\r\n%s",key,newLine,bodyFor(key));
+        snprintf(section,sizeof section,"\r\n[%s]\r\n%s\r\n",key,newLine);
         return iniReplace(b,b->len,b->len,section);
     }
-    int plen = (int)strlen(prefix);
-    int pos = s;
-    while (pos < e) {
-        int le = iniLineEnd(b->data, b->len, pos);
-        int p = pos;
-        while (p < le && (b->data[p] == ' ' || b->data[p] == '\t')) p++;
-        if (le - p >= plen && !_strnicmp(b->data + p, prefix, plen))
-            return iniReplace(b, pos, le, newLine);
-        pos = iniNextLine(b->data, b->len, pos);
+    int last=-1,le=-1;
+    for(int pos=s;pos<e;pos=iniNextLine(b->data,b->len,pos)) {
+        char name[32];
+        int end=iniLineEnd(b->data,b->len,pos);
+        if(iniKey(b,pos,end,name) && !_stricmp(name,field)) {last=pos;le=end;}
     }
+    if(last>=0)return iniReplace(b,last,le,newLine);
     char ins[512];
-    snprintf(ins, sizeof(ins), "%s\r\n", newLine);
-    return iniReplace(b, s, s, ins);
+    snprintf(ins,sizeof ins,"%s\r\n",newLine);
+    return iniInsertLines(b,s,ins);
 }
 
 // 给显示器写 name=
@@ -1460,7 +1490,7 @@ static BOOL cfgSetName(const WCHAR *key, const WCHAR *name) {
 
     INIBUF b;
     if (!iniLoad(&b)) return FALSE;
-    BOOL ok = iniSetInSection(&b, k, "name=", line) && iniSave(&b);
+    BOOL ok = iniSetInSection(&b, k, "name", line) && iniSave(&b);
     iniFree(&b);
     return ok;
 }
@@ -1477,69 +1507,54 @@ static BOOL cfgSetItemFull(const WCHAR *key, const INPUT_ITEM *items, int n,
     WideCharToMultiByte(CP_UTF8, 0, label, -1, lv, 192, NULL, NULL);
     WideCharToMultiByte(CP_UTF8, 0, sh, -1, sv, 96, NULL, NULL);
 
-    char prefix[8], line[320];
-    snprintf(prefix, sizeof(prefix), "%02lX=", (unsigned long)code);
-    snprintf(line, sizeof(line), "%s%s|%s", prefix, lv, sv);
-
     INIBUF b;
-    if (!iniLoad(&b)) return FALSE;
-    BOOL ok = FALSE;
-
-    int s, e;
-    if(!iniFindSection(&b,k,&s,&e)){
-        char section[512];
-        snprintf(section,sizeof section,"\r\n[%s]\r\n%s",k,bodyFor(k));
-        if(!iniReplace(&b,b.len,b.len,section)){iniFree(&b);return FALSE;}
+    if(!iniLoad(&b))return FALSE;
+    int start,end;
+    BOOL ok=TRUE;
+    if(!iniFindSection(&b,k,&start,&end)) {
+        char section[96];
+        snprintf(section,sizeof section,"\r\n[%s]\r\n",k);
+        ok=iniReplace(&b,b.len,b.len,section);
+        start=end=b.len;
     }
-    if (iniFindSection(&b, k, &s, &e)) {
-        BOOL hit = FALSE;
-        int pos = s;
-        while (pos < e) {
-            int le = iniLineEnd(b.data, b.len, pos);
-            int p = pos;
-            while (p < le && (b.data[p] == ' ' || b.data[p] == '\t')) p++;
-            if (le - p >= (int)strlen(prefix) && !_strnicmp(b.data + p, prefix, (int)strlen(prefix))) {
-                hit = iniReplace(&b, pos, le, line);
-                break;
-            }
-            pos = iniNextLine(b.data, b.len, pos);
-        }
-        if (!hit) {
-            if (items && n > 0 && e == s) {
-                char block[1536];
-                block[0] = 0;
-                int cnt = 0;
-                BOOL wroteTarget = FALSE;
-                for (int i = 0; i < n && i < 8; i++) {
-                    char one[256];
-                    char ilv[128] = "", isv[64] = "";
-                    if (items[i].code == code) {
-                        strncpy(ilv, lv, sizeof(ilv) - 1);
-                        strncpy(isv, sv, sizeof(isv) - 1);
-                        wroteTarget = TRUE;
-                    } else {
-                        WideCharToMultiByte(CP_UTF8, 0, items[i].label, -1, ilv, sizeof(ilv) - 1, NULL, NULL);
-                        WideCharToMultiByte(CP_UTF8, 0, items[i].shortName, -1, isv, sizeof(isv) - 1, NULL, NULL);
-                    }
-                    snprintf(one, sizeof(one), "%02lX=%s|%s\r\n", (unsigned long)items[i].code, ilv, isv);
-                    if (cnt + (int)strlen(one) < (int)sizeof(block) - 1) { strcat(block, one); cnt += (int)strlen(one); }
-                }
-                if (!wroteTarget) {
-                    char one[256];
-                    snprintf(one, sizeof(one), "%s\r\n", line);
-                    if (cnt + (int)strlen(one) < (int)sizeof(block) - 1) strcat(block, one);
-                }
-                ok = iniReplace(&b, s, s, block);
+    int match=-1,matchEnd=-1,ports=0;
+    for(int pos=start;pos<end;pos=iniNextLine(b.data,b.len,pos)) {
+        int le=iniLineEnd(b.data,b.len,pos);
+        char field[32], *tail;
+        if(!iniKey(&b,pos,le,field))continue;
+        unsigned long value=strtoul(field,&tail,16);
+        if(tail==field || *tail || !value || value>255)continue;
+        ++ports;
+        if(value==code) {match=pos;matchEnd=le;}
+    }
+    char line[320];
+    snprintf(line,sizeof line,"%02lX=%s|%s",(unsigned long)code,lv,sv);
+    if(ok && match>=0)ok=iniReplace(&b,match,matchEnd,line);
+    else if(ok) {
+        char block[320*9]={0};
+        BOOL wrote=FALSE;
+        // A section with only name/self still inherits every input. Copy
+        // the entire effective list before overriding the first port.
+        if(!ports && items)for(int i=0;i<n && i<8;++i) {
+            if(items[i].code==code) {
+                strcat(block,line);strcat(block,"\r\n");wrote=TRUE;
             } else {
-                char ins[352];
-                snprintf(ins, sizeof(ins), "%s\r\n", line);
-                ok = iniReplace(&b, s, s, ins);
+                char full[192],shortLabel[96],one[320];
+                if(!WideCharToMultiByte(CP_UTF8,0,items[i].label,-1,full,sizeof full,NULL,NULL) ||
+                   !WideCharToMultiByte(CP_UTF8,0,items[i].shortName,-1,shortLabel,sizeof shortLabel,NULL,NULL)) {
+                    ok=FALSE;break;
+                }
+                snprintf(one,sizeof one,"%02lX=%s|%s\r\n",(unsigned long)items[i].code,full,shortLabel);
+                strcat(block,one);
             }
-        } else {
-            ok = TRUE;
         }
-        if (ok) ok = iniSave(&b);
+        if(!wrote) {
+            if(ports>=8 || (!ports && n>=8))ok=FALSE;
+            else {strcat(block,line);strcat(block,"\r\n");}
+        }
+        if(ok)ok=iniInsertLines(&b,start,block);
     }
+    if(ok)ok=iniSave(&b);
     iniFree(&b);
     return ok;
 }
@@ -1550,7 +1565,7 @@ static BOOL cfgSetItem(const WCHAR *key, const INPUT_ITEM *items, int n, int idx
 }
 
 static void broadcastInputRename(const WCHAR *monKey, DWORD code, const WCHAR *label, const WCHAR *shortName) {
-    if (!g_linkOn || !label || !label[0]) return;
+    if (!g_linkOn || !monKey || !*monKey || _wcsicmp(monKey,sharedKey) || !label || !label[0]) return;
     char k[64] = "", lv[192] = "", sv[96] = "";
     if (monKey && monKey[0]) WideCharToMultiByte(CP_UTF8, 0, monKey, -1, k, 64, NULL, NULL);
     WideCharToMultiByte(CP_UTF8, 0, label, -1, lv, 192, NULL, NULL);
@@ -1559,7 +1574,7 @@ static void broadcastInputRename(const WCHAR *monKey, DWORD code, const WCHAR *l
 }
 
 static void broadcastMonRename(const WCHAR *monKey, const WCHAR *name) {
-    if (!g_linkOn || !monKey || !monKey[0] || !name || !name[0]) return;
+    if (!g_linkOn || !monKey || !monKey[0] || _wcsicmp(monKey,sharedKey) || !name || !name[0]) return;
     char k[64] = "", nv[192] = "";
     WideCharToMultiByte(CP_UTF8, 0, monKey, -1, k, 64, NULL, NULL);
     WideCharToMultiByte(CP_UTF8, 0, name, -1, nv, 192, NULL, NULL);
@@ -1574,7 +1589,12 @@ static void displayEditChanged(HWND owner) {
 
 static void reloadDisplayConfig(void) {
     EnterCriticalSection(&g_cs);
+    BOOL autoHide=g_autoHide;
+    int linkPort=g_linkPort;
     loadConfig();
+    // A rename must not overwrite the active options with legacy INI defaults.
+    g_autoHide=autoHide;
+    g_linkPort=linkPort;
     nameMonitors();
     LeaveCriticalSection(&g_cs);
     refreshIcon();
@@ -1606,12 +1626,7 @@ static void doRenameInput(int idx) {
 // 用记事本打开 inputs.ini（改名、改端口、设 self 都在这里）
 static void openConfigFile(void) {
     WCHAR path[MAX_PATH];
-    wcsncpy(path, g_exePath, MAX_PATH - 1);
-    path[MAX_PATH - 1] = 0;
-    WCHAR *slash = wcsrchr(path, L'\\');
-    if (slash) slash[1] = 0; else wcscat(path, L"\\");
-    wcscat(path, L"inputs.ini");
-
+    if(!configPath(path))return;
     ShellExecuteW(NULL, L"open", L"notepad.exe", path, NULL, SW_SHOWNORMAL);
 }
 
@@ -2050,7 +2065,7 @@ static BOOL cfgSetSelf(const WCHAR *key, DWORD port) {
 
     INIBUF b;
     if (!iniLoad(&b)) return FALSE;
-    BOOL ok = iniSetInSection(&b, k, "self=", line) && iniSave(&b);
+    BOOL ok = iniSetInSection(&b, k, "self", line) && iniSave(&b);
     iniFree(&b);
     if (!ok) return FALSE;
 
@@ -3033,49 +3048,23 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_syncCount = 0;
         LeaveCriticalSection(&g_cs);
 
-        BOOL changed = FALSE;
-        for (int i = 0; i < cnt; i++) {
-            SYNC_OP *op = &ops[i];
-            if (op->isMon) {
-                if (!op->monKey[0] || !op->title[0]) continue;
-                if (findMonitorByKey(op->monKey) < 0 && !findCfg(op->monKey)) continue;
-                if (cfgSetName(op->monKey, op->title)) {
-                    dbglog("已同步对端显示器名称：%ls -> %ls", op->monKey, op->title);
-                    changed = TRUE;
-                }
-            } else {
-                if (!op->port || !op->title[0]) continue;
-                const WCHAR *targetKey = NULL;
-                INPUT_ITEM *its = NULL;
-                int n = 0;
-                if (op->monKey[0]) {
-                    int idx = findMonitorByKey(op->monKey);
-                    if (idx >= 0) {
-                        targetKey = g_mons[idx].key;
-                        n = itemsFor(idx, &its);
-                    } else {
-                        MON_CFG *c = findCfg(op->monKey);
-                        if (c) {
-                            targetKey = c->key;
-                            its = (c->itemCount > 0) ? c->items : g_defItems;
-                            n = (c->itemCount > 0) ? c->itemCount : g_defCount;
-                        }
-                    }
-                } else if (g_monSel >= 0 && g_monSel < g_monTotal && g_mons[g_monSel].key[0]) {
-                    targetKey = g_mons[g_monSel].key;
-                    n = itemsFor(g_monSel, &its);
-                }
-                if (targetKey && cfgSetItemFull(targetKey, its, n, op->port, op->title, op->shortName)) {
-                    dbglog("已同步对端输入源名称：%ls 0x%02lX -> %ls|%ls",
-                           targetKey, op->port, op->title, op->shortName);
-                    changed = TRUE;
-                }
-            }
+        BOOL changed=FALSE;
+        for(int i=0;i<cnt;i++) {
+            const SYNC_OP *op=&ops[i];
+            DisplayEdit edit;
+            EnterCriticalSection(&g_cs);
+            int idx=uniqueMonitor(op->monKey);
+            BOOL valid=op->title[0] && sharedAt(idx) &&
+                (op->isMon || knownInput(idx,op->port)) &&
+                captureDisplayEdit(idx,op->monKey,&edit);
+            LeaveCriticalSection(&g_cs);
+            if(!valid)continue;
+            if(op->isMon ? cfgSetName(edit.key,op->title)
+                         : cfgSetItemFull(edit.key,edit.items,edit.count,op->port,op->title,op->shortName))
+                changed=TRUE;
         }
-        if (changed) {
-            loadConfig();
-            nameMonitors();
-            refreshIcon();
+        if(changed) {
+            reloadDisplayConfig();
             updateTooltip();
             refreshSettings();
         }
