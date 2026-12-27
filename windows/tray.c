@@ -27,7 +27,7 @@
 #include "../shared/handoff.h"
 
 #define APP_TITLE       L"OrbitHub"
-#define APP_VERSION     "3.1.2"  // 联动报文里互报，方便确认对面装的是哪版
+#define APP_VERSION     "3.2.0"  // 联动报文里互报，方便确认对面装的是哪版
 #define APP_REG_NAME    L"MonitorInputSwitcher"
 #define WM_TRAY         (WM_APP + 1)
 #define WM_DONE         (WM_APP + 2)
@@ -1587,20 +1587,24 @@ static void portChoiceNames(const DisplayEdit *edit,BOOL allowAuto,WCHAR names[8
 }
 
 static void broadcastInputRename(const WCHAR *monKey, DWORD code, const WCHAR *label, const WCHAR *shortName) {
-    if (!g_linkOn || !monKey || !*monKey || _wcsicmp(monKey,sharedKey) || !label || !label[0]) return;
+    if (!monKey || !*monKey || _wcsicmp(monKey,sharedKey) || !label || !label[0]) return;
     char k[64] = "", lv[192] = "", sv[96] = "";
     if (monKey && monKey[0]) WideCharToMultiByte(CP_UTF8, 0, monKey, -1, k, 64, NULL, NULL);
     WideCharToMultiByte(CP_UTF8, 0, label, -1, lv, 192, NULL, NULL);
     WideCharToMultiByte(CP_UTF8, 0, (shortName && shortName[0]) ? shortName : label, -1, sv, 96, NULL, NULL);
-    Link_SendSyncInput(k, (unsigned int)code, lv, sv);
+    mi_desk_label_screen(k);
+    mi_desk_label_set(k,(int)code,lv,sv);
+    if(g_linkOn)Link_SendSyncInput(k, (unsigned int)code, lv, sv);
 }
 
 static void broadcastMonRename(const WCHAR *monKey, const WCHAR *name) {
-    if (!g_linkOn || !monKey || !monKey[0] || _wcsicmp(monKey,sharedKey) || !name || !name[0]) return;
+    if (!monKey || !monKey[0] || _wcsicmp(monKey,sharedKey) || !name || !name[0]) return;
     char k[64] = "", nv[192] = "";
     WideCharToMultiByte(CP_UTF8, 0, monKey, -1, k, 64, NULL, NULL);
     WideCharToMultiByte(CP_UTF8, 0, name, -1, nv, 192, NULL, NULL);
-    Link_SendSyncMon(k, nv);
+    mi_desk_label_screen(k);
+    mi_desk_label_set(k,0,nv,"");
+    if(g_linkOn)Link_SendSyncMon(k, nv);
 }
 
 static void displayEditChanged(HWND owner) {
@@ -2155,6 +2159,104 @@ static BOOL cfgSetSelf(const WCHAR *key, DWORD port) {
     return TRUE;
 }
 
+// Resolve the unique paired model independently of the monitor selected on
+// the toolbar. Device edits change a preference only, never send a DDC write.
+static BOOL captureSharedEdit(DisplayEdit *edit,char model[64]){
+    EnterCriticalSection(&g_cs);
+    int idx=uniqueMonitor(sharedKey);
+    BOOL valid=*sharedKey && idx>=0 && captureDisplayEdit(idx,sharedKey,edit) &&
+        WideCharToMultiByte(CP_UTF8,0,edit->key,-1,model,64,NULL,NULL)==8;
+    LeaveCriticalSection(&g_cs);
+    return valid;
+}
+static int portPreference(const DisplayEdit *edit,const char *model){
+    HubSnapshot source={0};
+    source.count=edit->count;
+    wcscpy(source.key,edit->key);
+    memcpy(source.ports,edit->items,sizeof(*source.ports)*edit->count);
+    int codes[8]={0};
+    BOOL found=!edit->manualPort;
+    for(int i=0;i<edit->count;++i){
+        DWORD code=source.ports[i].code;
+        if(!code || code>255)return mi_device_port_sync(-1,"",NULL,0);
+        for(int j=0;j<i;++j)if(code==source.ports[j].code)return mi_device_port_sync(-1,"",NULL,0);
+        if(code==edit->manualPort)found=TRUE;
+        codes[i]=Hub_PackedPort(&source,i);
+    }
+    if(!found || !edit->count)return mi_device_port_sync(-1,"",NULL,0);
+    return mi_device_port_sync((int)edit->manualPort,model,codes,edit->count);
+}
+static BOOL sharedTitle(const char *model,int code,int abbreviated,WCHAR *title,int size){
+    const char *value=mi_desk_label_get(model,code,abbreviated);
+    return value && *value && MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,value,-1,title,size)>1;
+}
+static BOOL syncDisplayPreferences(void){
+    static ULONGLONG retryAt;
+    DisplayEdit edit;
+    char model[64]={0};
+    if(!captureSharedEdit(&edit,model)){
+        mi_device_port_sync(-1,"",NULL,0);
+        return FALSE;
+    }
+    mi_desk_label_screen(model);
+    int port=portPreference(&edit,model);
+    ULONGLONG now=GetTickCount64();
+    if(now<retryAt)return FALSE;
+    BOOL changed=FALSE,failed=FALSE;
+    WCHAR title[64];
+    if(sharedTitle(model,0,0,title,_countof(title)) && wcscmp(title,edit.name)){
+        if(matchesDisplayEdit(&edit,FALSE) && cfgSetName(edit.key,title))changed=TRUE;
+        else failed=TRUE;
+    }
+    for(int i=0;i<edit.count;i++){
+        const INPUT_ITEM *item=&edit.items[i];
+        int code=(int)item->code;
+        WCHAR label[48],abbrev[24];
+        if(!sharedTitle(model,code,0,label,_countof(label)))continue;
+        if(!sharedTitle(model,code,1,abbrev,_countof(abbrev)))lstrcpynW(abbrev,label,_countof(abbrev));
+        if(!wcscmp(label,item->label) && !wcscmp(abbrev,item->shortName))continue;
+        if(matchesDisplayEdit(&edit,FALSE) && cfgSetItemFull(edit.key,edit.items,edit.count,item->code,label,abbrev))
+            changed=TRUE;
+        else failed=TRUE;
+    }
+    if(port>=0 && port!=(int)edit.manualPort){
+        BOOL listed=port==0;
+        for(int i=0;i<edit.count;i++)if(edit.items[i].code==(DWORD)port)listed=TRUE;
+        if(listed && matchesDisplayEdit(&edit,FALSE) && cfgSetSelf(edit.key,(DWORD)port))changed=TRUE;
+        else failed=TRUE;
+    }
+    if(changed){
+        reloadDisplayConfig();
+        updateTooltip();
+        if(captureSharedEdit(&edit,model))portPreference(&edit,model);
+    }
+    if(failed){
+        if(!retryAt)ClipHud_Handoff(L"显示器设置未保存，请检查配置文件",TRUE);
+        retryAt=now+3000;
+    }else retryAt=0;
+    return changed;
+}
+static BOOL syncNativePreferences(void){
+    mi_device_sync(MI_DEVICE_STARTUP,!!autostartEnabled(),"");
+    mi_device_sync(MI_DEVICE_LINK,!!g_linkOn,"");
+    BOOL changed=syncDisplayPreferences();
+    BOOL collapse=mi_desk_collapse(!!g_autoHide);
+    if((collapse==0 || collapse==1) && collapse!=g_autoHide){
+        g_autoHide=collapse;
+        RegSetKeyValueW(HKEY_CURRENT_USER,optionsPath,L"AutoHide",REG_DWORD,&g_autoHide,sizeof g_autoHide);
+        SetEvent(g_evtWork);
+        changed=TRUE;
+    }
+    int limit=mi_desk_limit((int)clipLimitMB);
+    if((limit==10 || limit==30 || limit==50) && limit!=(int)clipLimitMB){
+        pauseClipboard();
+        clipLimitMB=(DWORD)limit;
+        RegSetKeyValueW(HKEY_CURRENT_USER,optionsPath,L"ImageLimitMB",REG_DWORD,&clipLimitMB,sizeof clipLimitMB);
+        changed=TRUE;
+    }
+    return changed;
+}
+
 // ---------------- 设置窗口 ----------------
 static MIPair *pairSession;
 static BOOL listening;
@@ -2261,7 +2363,7 @@ static void buildSettingsRows(SetRow *rows, int *pn) {
     } else if(mi_pair_conflict(pairSession)) wcscpy(pairVal,L"匹配到多个设备或屏幕，已暂停");
     else if(!*sharedKey && !g_monTotal) wcscpy(pairVal,L"等待显示器接入");
     else wcscpy(pairVal,*peerPin?L"等待对方重新上线":L"正在自动发现");
-    setRow(&rows[n++], STAB_LINK, SR_GROUP, 0, 0, L"局域网联动", NULL);
+    setRow(&rows[n++], STAB_LINK, SR_GROUP, 0, 0, L"局域网联动", L"仅本机");
     setRow(&rows[n], STAB_LINK, SR_SWITCH, SID_LINK, 0, L"连接另一台电脑", pairVal);
     rows[n++].on=g_linkOn;
     EnterCriticalSection(&g_cs);
@@ -2314,7 +2416,7 @@ static void buildSettingsRows(SetRow *rows, int *pn) {
 
     // 显示器
     EnterCriticalSection(&g_cs);
-    setRow(&rows[n++], STAB_DISPLAY, SR_GROUP, 0, 0, L"显示器与本机端口", NULL);
+    setRow(&rows[n++], STAB_DISPLAY, SR_GROUP, 0, 0, L"显示器与本机端口", L"共享屏名称同步 · 端口按设备设置");
 
     for (int i = 0; i < g_monTotal && i < HUB_MAX_MONITORS; i++) {
         WCHAR lbl[64];
@@ -2341,7 +2443,7 @@ static void buildSettingsRows(SetRow *rows, int *pn) {
         setRow(&rows[n++], STAB_DISPLAY, SR_ROW, 0, 0, L"尚未检测到显示器", NULL);
         rows[n-1].enabled=FALSE;
     }
-    setRow(&rows[n++], STAB_DISPLAY, SR_GROUP, 0, 0, L"输入源与桌面", NULL);
+    setRow(&rows[n++], STAB_DISPLAY, SR_GROUP, 0, 0, L"输入源与桌面", mi_desk_role()==MI_DESK_HOST || mi_desk_role()==MI_DESK_FOLLOW ? L"共享设置":L"仅本机");
     if (g_monSel>=0 && g_monSel<g_monTotal) {
         setRow(&rows[n++], STAB_DISPLAY, SR_ROW, SID_RENAME_ITEM, 0, L"输入源名称", g_mons[g_monSel].name);
         wcscpy(rows[n-1].monitorKey,g_mons[g_monSel].key);
@@ -2351,7 +2453,7 @@ static void buildSettingsRows(SetRow *rows, int *pn) {
     rows[n++].on=g_autoHide;
 
     // 通用
-    setRow(&rows[n++], STAB_GENERAL, SR_GROUP, 0, 0, L"应用与更新", NULL);
+    setRow(&rows[n++], STAB_GENERAL, SR_GROUP, 0, 0, L"应用与更新", L"仅本机");
 
     setRow(&rows[n], STAB_GENERAL, SR_SWITCH, SID_AUTOSTART, 0, L"开机自动启动", NULL);
     rows[n].on = autostartEnabled();
@@ -2390,6 +2492,8 @@ static void refreshSettings(void) {
 
 static void openSettings(int initialTab) {
     Hub_Dismiss();
+    Hub_SyncPreferences();
+    syncNativePreferences();
     SetRow rows[SETTINGS_MAX_ROWS];
     int n = 0;
     buildSettingsRows(rows, &n);
@@ -2401,7 +2505,17 @@ static void onSettingsAction(int id, int index) {
     onSettingsClick(id,index,NULL);
 }
 
+static void applySettingsClick(int id,int index,const WCHAR *expectedKey);
 static void onSettingsClick(int id,int index,const WCHAR *expectedKey) {
+    applySettingsClick(id,index,expectedKey);
+    // Publish during this gesture, including the last change before quitting.
+    if(IsWindow(g_hwnd) && id!=SID_UPDATE){
+        Hub_SyncPreferences();
+        syncNativePreferences();
+        refreshSettings();
+    }
+}
+static void applySettingsClick(int id,int index,const WCHAR *expectedKey) {
     HWND dialogOwner=SettingsHandle();
     if(!dialogOwner)dialogOwner=g_hwnd;
     BOOL rename=id>=SID_RENAME_MON && id<SID_RENAME_MON+8;
@@ -2982,6 +3096,7 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_HANDOFF_STATUS:
         // Includes desk revision notifications, even with the hub hidden.
+        syncNativePreferences();
         clipTick();
         refreshSettings();
         return 0;
@@ -3001,25 +3116,12 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             clipCleanupDue(GetTickCount64());
             pairingTick();
             updateHubPeer();
-            BOOL collapse=mi_desk_collapse(!!g_autoHide);
-            if((collapse==0 || collapse==1) && collapse!=g_autoHide){
-                g_autoHide=collapse;
-                RegSetKeyValueW(HKEY_CURRENT_USER,optionsPath,L"AutoHide",REG_DWORD,&g_autoHide,sizeof g_autoHide);
-                SetEvent(g_evtWork);
-                refreshSettings();
-            }
-            int limit=mi_desk_limit((int)clipLimitMB);
-            if((limit==10 || limit==30 || limit==50) && limit!=(int)clipLimitMB){
-                pauseClipboard();
-                clipLimitMB=(DWORD)limit;
-                RegSetKeyValueW(HKEY_CURRENT_USER,optionsPath,L"ImageLimitMB",REG_DWORD,&clipLimitMB,sizeof clipLimitMB);
-                refreshSettings();
-            }
+            BOOL preferencesChanged=syncNativePreferences();
             BOOL clipChangedTypes=clipTick();
             int status=mi_clip_status();
             static uint64_t lastRevision;
             uint64_t revision = SettingsIsOpen() ? mi_shelf_revision() : 0;
-            if (clipChangedTypes || status != lastClipStatus || revision != lastRevision) {
+            if (preferencesChanged || clipChangedTypes || status != lastClipStatus || revision != lastRevision) {
                 lastClipStatus = status;
                 lastRevision = revision;
                 refreshSettings();
@@ -3138,6 +3240,11 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 captureDisplayEdit(idx,op->monKey,&edit);
             LeaveCriticalSection(&g_cs);
             if(!valid)continue;
+            // A delayed legacy datagram must not replace a newer shared edit.
+            char model[64]={0};
+            WCHAR current[64];
+            if(WideCharToMultiByte(CP_UTF8,0,edit.key,-1,model,64,NULL,NULL)>0 &&
+               sharedTitle(model,op->isMon?0:(int)op->port,0,current,_countof(current)))continue;
             if(op->isMon ? cfgSetName(edit.key,op->title)
                          : cfgSetItemFull(edit.key,edit.items,edit.count,op->port,op->title,op->shortName))
                 changed=TRUE;

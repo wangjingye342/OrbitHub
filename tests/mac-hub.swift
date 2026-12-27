@@ -70,6 +70,8 @@ do {
         precondition(chosen == 1)
     }
     precondition(prefs.hover == .automatic && prefs.shortcut == .space && prefs.showMenu)
+    precondition(HubShortcut(rawValue:4) == .shiftSpace && HubShortcut.menu.last == .off)
+    precondition(HubShortcut.shiftSpace.binding == HandoffBinding(key:49,modifiers:[.control,.shift]))
     precondition(prefs.modules == HubModules() && prefs.modules.visible == [.shelf,.display,.clipboard])
     let custom = HubModules(order:0x54321,shelfUnits:3)
     prefs.modules = custom
@@ -237,6 +239,9 @@ do {
         precondition(plan().direct == side && plan().warnings.isEmpty)
         options.direct = HandoffBinding(key:49,modifiers:[.control,.option])
         precondition(plan().direct == nil && !plan().warnings.isEmpty)
+        options.direct = HandoffBinding(key:49,modifiers:[.control,.shift])
+        precondition(plan().direct == options.direct)
+        precondition(HandoffPlan(options,toolbar:.shiftSpace,canCheckKey:true).direct == nil)
         options.direct = .defaultDirect
         options.chordEdge = .top
         options.chord = .defaultChord
@@ -253,6 +258,16 @@ do {
                      prefs.triggerScreens == priorScreens && !prefs.showMenu)
         let screens = [HubTriggerScreen(id:1,key:"L",name:"Same",anchor:external),
                        HubTriggerScreen(id:2,key:"R",name:"Same",anchor:builtIn)]
+        let ordered = DeviceScreens(Array(screens.reversed()))
+        precondition(ordered.mask(["L":"Same"]) == 1 && ordered.mask(["R":"Same"]) == 2)
+        precondition(ordered.mask(["unplugged":"Offline"]) == -1)
+        precondition(ordered.selection(0)?.isEmpty == true && ordered.selection(2) == ["R":"Same"])
+        precondition(ordered.selection(4) == nil && ordered.selection(-1) == nil)
+        precondition(ordered.context == DeviceScreens(screens).context)
+        precondition(DeviceScreens([screens[0],screens[0]]).mask([:]) == -1)
+        let coded = HubPort.deviceCodes([InputSource(code:0x0F,title:"My Mac"),
+                                          InputSource(code:0x10,title:"DisplayPort")],monitorKey:"LHC907D")
+        precondition(coded == [0x30F,0x110])
         var gate = HandoffGate()
         func sample(_ x:CGFloat, _ t:TimeInterval, _ y:CGFloat = 500, edge:HandoffEdge = .left,
                     selected:[String:String] = [:], excluded:CGDirectDisplayID? = nil,

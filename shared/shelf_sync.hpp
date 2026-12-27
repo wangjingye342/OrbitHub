@@ -21,6 +21,9 @@ struct Events {
 struct Profile {
     std::function<std::string()> provide;
     std::function<void(const std::string&)> receive;
+    // Opt in to the 16 KiB desktop extension. The first line is a complete
+    // 3.1 snapshot and is all that is sent to a peer without this capability.
+    bool extended=false;
 };
 struct Network {
     uint16_t port = 47824;

@@ -13,6 +13,7 @@
 #include "glass.h"
 #include "motion_clock.h"
 #include "orbit_mark.h"
+#include "device_settings.h"
 #include "ui_theme.h"     // UiTheme / UiGetTheme
 
 using namespace Gdiplus;
@@ -60,6 +61,8 @@ typedef struct {
     float offset, targetOffset, maxOffset, viewportHeight, thumbGrab;
     bool draggingThumb;
     int slidingSwitch;
+    int device; // one-based roster slot while viewing a device detail page
+    float parentOffset;
     int maxWidth, maxHeight;
     SetActionFn cb;
     UiTheme th;
@@ -147,6 +150,8 @@ static RectF tabItemDip(float t) {
     return RectF(12, TITLE_H + 3.f + t * 42.f + gap, RAIL_W - 24, 38);
 }
 
+static bool detailPage(){return g_set.device>0 && g_set.tab==STAB_LINK;}
+static RectF backButton(){return RectF(CARD_X-4,TITLE_H/2-15,30,30);}
 static RectF closeBtnDip(void) {
     return RectF(SET_W - PAD_X - 28, TITLE_H / 2 - 15, 30, 30);
 }
@@ -355,7 +360,26 @@ static void drawSettings(Graphics &g,int W,int H,float sc) {
 
     // ---- 标题栏 ----
     Text2(g,L"OrbitHub",&fBrand,RectF(48,-1,RAIL_W-50,TITLE_H),main,StringAlignmentNear);
-    Text2(g,TAB_NAMES[g_set.tab],&fTitle,RectF(CARD_X-1,0,CARD_W-42,TITLE_H),main,StringAlignmentNear);
+    if(detailPage()){
+        auto b=backButton();
+        Glass::flat(g,b,8,hover);
+        float cx=b.X+14,cy=b.Y+15;
+        Pen arrow(selected,1.7f);
+        arrow.SetLineCap(LineCapRound,LineCapRound,DashCapRound);
+        g.DrawLine(&arrow,cx+2,cy-5,cx-3,cy);
+        g.DrawLine(&arrow,cx-3,cy,cx+2,cy+5);
+        Text2(g,L"设备专属设置",&fTitle,RectF(CARD_X+37,0,170,TITLE_H),main,StringAlignmentNear);
+        // Keep the target visible even after the selector has scrolled away.
+        if(g_set.offset>36){
+            for(int i=0;i<g_set.n;++i)if(g_set.rows[i].id==SID_DEVICE_SWITCH){
+                auto &r=g_set.rows[i];
+                std::wstring title=std::wstring(1,WCHAR(L'A'+r.index))+L"   "+r.label;
+                Color tint(BYTE(255*std::min(1.f,(g_set.offset-36)/22)),sub.GetRed(),sub.GetGreen(),sub.GetBlue());
+                Text2(g,title.c_str(),&fTabSel,RectF(CARD_X+210,0,CARD_W-262,TITLE_H),tint,StringAlignmentFar);
+                break;
+            }
+        }
+    }else Text2(g,TAB_NAMES[g_set.tab],&fTitle,RectF(CARD_X-1,0,CARD_W-42,TITLE_H),main,StringAlignmentNear);
 
     // 关闭按钮
     {
@@ -476,8 +500,13 @@ static void drawSettings(Graphics &g,int W,int H,float sc) {
             const float mid=y+rh*.5f;
             Glass::flat(g,RectF(textL+2,mid-11,22,22),6,Glass::rgb(hue,dark?36:26));
             Text2(g,tag,&fGroup,RectF(textL+2,mid-11.5f,22,22),Glass::rgb(hue),StringAlignmentCenter);
-            Text2(g,r->label,&fRow,RectF(textL+32,y,textR-textL-125,rh),main,StringAlignmentNear);
-            Text2(g,r->value,&fVal,RectF(textR-86,y,86,rh),r->on?sub:hint,StringAlignmentFar);
+            Text2(g,r->label,&fRow,RectF(textL+32,y,textR-textL-180,rh),main,StringAlignmentNear);
+            Text2(g,r->value,&fVal,RectF(textR-144,y,r->enabled?126:144,rh),r->on?sub:hint,StringAlignmentFar);
+            if(r->enabled){
+                Pen p(hint,1.3f);p.SetLineCap(LineCapRound,LineCapRound,DashCapRound);
+                g.DrawLine(&p,textR-7,mid-4,textR-3,mid);
+                g.DrawLine(&p,textR-3,mid,textR-7,mid+4);
+            }
         } else if (r->kind == SR_SWITCH) {
             float width = textR - textL - 52;
             if (r->value[0]) {
@@ -572,6 +601,10 @@ static BOOL hitClose(HWND h, int x, int y) {
     return dx >= r.X && dx < r.X + r.Width && dy >= r.Y && dy < r.Y + r.Height;
 }
 
+static bool hitBack(HWND h,int x,int y){
+    float sc=scOf(h);
+    return detailPage() && sc>0 && backButton().Contains(x/sc,y/sc);
+}
 static int hitRow(HWND h, int x, int y) {
     float sc = scOf(h);
     if (sc <= 0) sc = 1.0f;
@@ -642,7 +675,17 @@ static void revealFocus(HWND h) {
     else if(r.bottom-g_set.offset>TITLE_H+g_set.viewportHeight-PAD_BOT)
         movePage(h,r.bottom-TITLE_H-g_set.viewportHeight+PAD_BOT);
 }
+static void selectDevice(int target){
+    if(!g_set.cb || target<0 || target>3 || target==g_set.device)return;
+    if(!g_set.device)g_set.parentOffset=g_set.offset;
+    g_set.offset=g_set.targetOffset=target?0:g_set.parentOffset;
+    g_set.focusRow=g_set.hover=g_set.pressedAction=-1;
+    g_set.slidingSwitch=0;g_set.draggingThumb=false;
+    g_set.device=target;
+    g_set.cb(SID_DEVICE_REFRESH,0,nullptr);
+}
 static void switchTab(HWND h, int tab) {
+    if(detailPage())selectDevice(0);
     if (tab < 0 || tab >= TAB_COUNT || tab == g_set.tab) return;
     g_set.savedOffset[g_set.tab]=g_set.offset;
     g_set.tab = tab;
@@ -669,7 +712,18 @@ static void activateRow(HWND h,int i) {
         g_set.switchProgress=g_set.slidingSwitch==row.id ? 1-g_set.switchProgress : 0;
         g_set.slidingSwitch=row.id;
     }
-    g_set.cb(row.id,row.index,row.monitorKey);
+    if(row.id==SID_DEVICE_OPEN){
+        if(mi_desk_member(row.index))selectDevice(row.index+1);
+    }else if(row.id==SID_DEVICE_SWITCH){
+        selectDevice(OrbitDevice::pickDevice(h,row.index)+1);
+    }else if(row.id>=SID_DEVICE_FIELD && row.id<SID_DEVICE_FIELD+MI_DEVICE_FIELDS){
+        const int value=OrbitDevice::pick(h,row);
+        if(!OrbitDevice::apply(row,value)){
+            g_set.slidingSwitch=0;
+            MessageBoxW(h,L"设置或设备已更改，未保存。请确认后重试。",L"设备专属设置",MB_ICONINFORMATION);
+        }
+        if(g_set.used && g_set.cb)g_set.cb(SID_DEVICE_REFRESH,0,nullptr);
+    }else g_set.cb(row.id,row.index,row.monitorKey);
 }
 
 static int nextFocus(int current,int step) {
@@ -755,10 +809,10 @@ static LRESULT CALLBACK setProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             if(g_set.offset!=g_set.targetOffset)movePage(h,g_set.offset);
         }
         int row=hitRow(h,x,y), t=hitTab(h,x,y);
-        g_set.pressedAction=hitClose(h,x,y) ? -2 : t>=0 ? -3-t : row;
+        g_set.pressedAction=hitBack(h,x,y) ? -20 : hitClose(h,x,y) ? -2 : t>=0 ? -3-t : row;
         if (g_set.pressedAction!=-1) SetCapture(h);
         float sc = scOf(h);
-        if (sc > 0 && y < (int)(TITLE_H * sc) && !hitClose(h, x, y)) {
+        if (sc > 0 && y < (int)(TITLE_H * sc) && !hitClose(h, x, y) && !hitBack(h,x,y)) {
             ReleaseCapture();
             SendMessageW(h, WM_NCLBUTTONDOWN, HTCAPTION, 0);
             return 0;
@@ -779,6 +833,7 @@ static LRESULT CALLBACK setProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         const int pressed=g_set.pressedAction;
         g_set.pressedAction=-1;
         if (GetCapture()==h) ReleaseCapture();
+        if(pressed==-20 && hitBack(h,x,y)){selectDevice(0);return 0;}
         if (pressed==-2 && hitClose(h, x, y)) { SettingsDismiss(); return 0; }
         int t = hitTab(h, x, y);
         if (t >= 0 && pressed==-3-t) { switchTab(h, t); return 0; }
@@ -820,6 +875,7 @@ static LRESULT CALLBACK setProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             InvalidateRect(h,NULL,FALSE);
         }
         if ((wp==VK_RETURN || wp==VK_SPACE) && !(lp & (1L<<30))) activateRow(h,g_set.focusRow);
+        if ((wp==VK_ESCAPE || wp==VK_BACK) && detailPage()){selectDevice(0);return 0;}
         if (wp == VK_ESCAPE) { SettingsDismiss(); return 0; }
         return 0;
     case WM_DPICHANGED:
@@ -919,13 +975,26 @@ static bool sameAction(const SetRow *rows,int n,int pos) {
            !wcscmp(before.label,after.label) && !_wcsicmp(before.monitorKey,after.monitorKey);
 }
 
+static int projectDeviceRows(const SetRow *rows,int n,SetRow *out,int slot){
+    int count=0;
+    for(int i=0;i<n && count<MAX_ROWS;++i)if(rows[i].tab!=STAB_LINK)out[count++]=rows[i];
+    int added=OrbitDevice::build(out+count,MAX_ROWS-count,slot);
+    return added?count+added:0;
+}
 void SettingsUpdate(const SetRow *rows, int n) {
     HWND h = SettingsHandle();
     if (!h) return;
 
+    SetRow projected[MAX_ROWS];
+    if(g_set.device){
+        int count=projectDeviceRows(rows,n,projected,g_set.device-1);
+        if(count){n=count;rows=projected;}
+        else{g_set.device=0;g_set.offset=g_set.targetOffset=g_set.parentOffset;}
+    }
     if (!sameAction(rows,n,g_set.focusRow)) g_set.focusRow=-1;
-    if (g_set.pressedAction>=0 && !sameAction(rows,n,g_set.pressedAction))
-        g_set.pressedAction=-1;
+    int pressed=g_set.pressedAction;
+    if(pressed>=0 && (!sameAction(rows,n,pressed) || g_set.rows[pressed].token!=rows[pressed].token ||
+        (rows[pressed].kind==SR_SWITCH && g_set.rows[pressed].on!=rows[pressed].on)))g_set.pressedAction=-1;
     g_set.n = (n > MAX_ROWS) ? MAX_ROWS : n;
     for (int i = 0; i < g_set.n; i++) g_set.rows[i] = rows[i];
     if (g_set.hover >= g_set.n) g_set.hover = -1;

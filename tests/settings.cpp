@@ -27,6 +27,29 @@ int mi_desk_set_channel(int slot,int kind,int value){
 int mi_desk_layout(){return spatial;}
 int mi_desk_set_layout(int value){spatial=value;return 1;}
 MIDeskRect mi_desk_bounds(int slot){return desktop[slot];}
+static int deviceEdits=0;
+static uint64_t activeToken=35;
+int mi_device_os(int slot){return slot==0?1:2;}
+int mi_device_pending(int slot){return slot==2;}
+int mi_device_screen_count(int){return 2;}
+int mi_device_port_code(int,int index){
+    int values[]={0x10|256,0x11|512|(1<<16),0x12|512|(2<<16),0x0f|768};
+    return index>=0 && index<4 ? values[index] : 0;
+}
+int mi_device_get(int slot,int field){
+    static int data[]={1,3,0,2,0,1,1,1,1,0,15,1,1,2};
+    static_assert(_countof(data)==MI_DEVICE_FIELDS);
+    if(slot==0 && field==MI_DEVICE_HOVER)return 3;
+    if(slot==0 && field==MI_DEVICE_PORT)return 16;
+    return data[field];
+}
+uint64_t mi_device_token(int slot,int field){
+    return field>=MI_DEVICE_STARTUP?0:activeToken*100+slot*20+field;
+}
+int mi_device_set(int slot,int field,int value,uint64_t token){
+    if(!token || token!=mi_device_token(slot,field))return 0;
+    ++deviceEdits;return 1;
+}
 static bool stacked=false;
 int mi_desk_screen_count(int slot){if(stacked)return slot+1;return slot==0 ? 2 : slot==1 ? 1 : 0;}
 MIDeskRect mi_desk_screen(int slot,int index){
@@ -158,7 +181,7 @@ static void runSettingsTests() {
     assert(afterHub-hub+20+13+8<=SETTINGS_MAX_ROWS);
     for(int i=0;i<3;i++){
         const SetRow &member=g_set.rows[afterHub-3+i];
-        assert(member.member==i+1 && member.tab==STAB_LINK && !member.id && !member.enabled);
+        assert(member.member==i+1 && member.tab==STAB_LINK && member.id==SID_DEVICE_OPEN && member.enabled && member.index==i);
         assert(member.on==(i<2));
     }
     // Each command has just one destination. Assertions stay independent
@@ -250,7 +273,8 @@ static void runSettingsTests() {
             g_set.th.dark=dark;
             computeSize();
             assert(g_set.w==S(SET_W) && g_set.h<=S(PAGE_H)+1);
-            assert((g_set.maxOffset>0)==(tab==STAB_HANDOFF));
+            if(tab==STAB_HANDOFF)assert(g_set.maxOffset>0);
+            else if(tab!=STAB_LINK)assert(!g_set.maxOffset);
             assert(hitRow(NULL,S(500),S(TITLE_H-1))==-1);
             int last=-1;
             for(int next=nextFocus(-1,1);next>=0;next=nextFocus(last,1)){
@@ -307,6 +331,44 @@ static void runSettingsTests() {
     assert(hubRows(modes)==afterHub-hub);
     assert(wcsstr(row(SID_HANDOFF_EDGE).value,L"下边缘") && wcsstr(row(SID_HANDOFF_CHORD_EDGE).value,L"右边缘"));
     assert(!wcscmp(row(SID_HANDOFF_CHORD_KEY).value,L"Ctrl") && !wcscmp(row(SID_HANDOFF_DIRECT_KEY).value,L"鼠标中键"));
+    // Reuse the real detail-page model and hit testing, without native I/O.
+    SET original=g_set;
+    for(int slot:{0,1,2}){
+        g_set=original;g_set.tab=STAB_LINK;g_set.tabPosition=STAB_LINK;
+        g_set.scale=1;g_set.offset=g_set.targetOffset=0;g_set.device=slot+1;
+        g_set.n=projectDeviceRows(original.rows,original.n,g_set.rows,slot);
+        assert(g_set.n>0 && g_set.n<=SETTINGS_MAX_ROWS);
+        computeSize();
+        assert(hitBack(NULL,S(CARD_X+10),S(32)) && !hitBack(NULL,S(CARD_X+48),S(32)));
+        assert(OrbitDevice::valueText(1,MI_DEVICE_PORT,15)==L"USB-C");
+        assert(OrbitDevice::valueText(0,MI_DEVICE_PORT,17)==L"HDMI 1");
+        assert(OrbitDevice::screenText(1,3)==L"B1、B2");
+        for(int i=0;i<g_set.n;i++)if(g_set.rowVis[i]){
+            const auto &entry=g_set.rows[i];
+            assert(entry.index==slot && entry.id!=SID_DEVICE_OPEN);
+            if(entry.id<SID_DEVICE_FIELD)continue;
+            int field=entry.id-SID_DEVICE_FIELD;
+            assert(!!entry.enabled==(field<MI_DEVICE_STARTUP));
+            if(!slot)assert(field<MI_DEVICE_MENU || field>MI_DEVICE_MIRROR);
+            if(field==MI_DEVICE_HANDOFF){
+                assert(OrbitDevice::apply(entry,0) && OrbitDevice::apply(entry,1));
+                ++activeToken;
+                assert(!OrbitDevice::apply(entry,0));
+            }
+            if(!entry.enabled)assert(!OrbitDevice::apply(entry,0));
+        }
+        for(int page:{0,1})for(bool dark:{true,false}){
+            g_set.th.dark=dark;
+            g_set.offset=page?g_set.maxOffset:0;
+            Bitmap bitmap(g_set.w,g_set.h,PixelFormat32bppPARGB);
+            {Graphics g(&bitmap);drawSettings(g,g_set.w,g_set.h,1);}
+            WCHAR out[96];
+            swprintf(out,96,L"device-%d-%ls-%d.png",slot,dark?L"dark":L"light",page);
+            assert(bitmap.Save(out,&png,NULL)==Ok);
+        }
+    }
+    assert(deviceEdits==3);
+    g_set=original;
     // Short work areas retain readable text and use the actual fitted scale.
     for(int area:{400,600,720}){
         g_set.maxHeight=area;

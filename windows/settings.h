@@ -1,5 +1,6 @@
 #pragma once
 #include <windows.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -18,7 +19,8 @@ enum {
     STAB_LINK, STAB_HANDOFF, STAB_DISPLAY, STAB_CLIP, STAB_HUB, STAB_GENERAL, STAB_COUNT
 };
 
-#define SETTINGS_MAX_ROWS 80
+#define SETTINGS_MAX_ROWS 104
+enum { SID_DEVICE_OPEN=600, SID_DEVICE_SWITCH, SID_DEVICE_REFRESH, SID_DEVICE_FIELD=610 };
 
 typedef struct {
     int   tab;           // 所属标签页：STAB_*
@@ -32,6 +34,8 @@ typedef struct {
     BOOL  primary;
     int   member;        // 设置组内的计算机编号 1..3，其他行 0
     WCHAR detail[96];    // 普通行的补充说明
+    uint64_t token;       // rendered target + revision for device-specific writes
+    int deviceValue;      // value shown before the action (including mask or port)
     WCHAR monitorKey[32]; // 显示器操作只对打开这一行时的设备生效
 } SetRow;
 

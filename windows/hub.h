@@ -40,6 +40,8 @@ typedef void (*HubAction)(int action, DWORD value, const HubSnapshot *target);
 BOOL Hub_Init(HWND owner, HubRead read, HubAction action, HMONITOR (*visibleMonitor)(void));
 void Hub_UpdatePeer(BOOL linkOn, const char *pin, const char *code, const char *onlineIP);
 void Hub_ClipboardChanged(void);
+void Hub_SyncPreferences(void);
+int Hub_PackedPort(const HubSnapshot *snapshot,int index);
 void Hub_Shutdown(void);
 void Hub_Toggle(void);
 enum { HUB_TRAY_OPEN=1, HUB_TRAY_SETTINGS, HUB_TRAY_RESCAN, HUB_TRAY_EXIT };

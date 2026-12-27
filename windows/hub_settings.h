@@ -42,32 +42,36 @@ static inline int buildHubRows(SetRow *rows, const WCHAR *hotkey, const WCHAR *e
                         const WCHAR *triggerSize, const WCHAR *triggerScreens,
                         const WCHAR *scope, const WCHAR *capacity, const WCHAR *layout,
                         const HubHandoffView *h) {
+    const BOOL sharing=h->role==MI_DESK_HOST || h->role==MI_DESK_FOLLOW;
+    const WCHAR *scopeHint=sharing?L"共享设置":L"仅本机";
     const struct {
         int tab, id;
         const WCHAR *label, *value, *detail;
     } entries[] = {
-        {STAB_HUB, 0, L"布局与呼出", NULL, NULL},
+        {STAB_HUB, 0, L"布局与呼出", NULL, scopeHint},
         {STAB_HUB, SID_LAYOUT, L"模块布局", layout, NULL},
         {STAB_HUB, SID_HOTKEY, L"全局快捷键", hotkey, NULL},
-        {STAB_HUB, SID_EDGE, L"边缘悬停", edge, NULL},
         {STAB_HUB, SID_TRIGGER_SIZE, L"触发区域", triggerSize, NULL},
+        {STAB_HUB, 0, L"本机触发", NULL, L"可在「设备与同步」按设备调整"},
+        {STAB_HUB, SID_EDGE, L"边缘悬停", edge, NULL},
         {STAB_HUB, SID_TRIGGER_SCREENS, L"触发屏幕", triggerScreens, NULL},
 
-        {STAB_HANDOFF, 0, L"键鼠设备", NULL, L"先将键鼠分别与各台电脑配对"},
-        {STAB_HANDOFF, SID_HANDOFF, L"启用键鼠切换", L"仅在本机开启，可用设备通道键切回", NULL},
+        {STAB_HANDOFF, 0, L"本机键鼠", NULL, L"可在「设备与同步」按设备调整"},
+        {STAB_HANDOFF, SID_HANDOFF, L"启用键鼠切换", L"仅作用于本机，可用设备通道键切回", NULL},
+        {STAB_HANDOFF, SID_HANDOFF_SCREENS, L"键鼠触边屏幕", h->screens ? h->screens : L"全部屏幕", NULL},
+        {STAB_HANDOFF, SID_HANDOFF_PROBE, L"检测设备", h->status && *h->status ? h->status : L"尚未检测", NULL},
+        {STAB_HANDOFF, 0, L"型号与通道", NULL, scopeHint},
         {STAB_HANDOFF, SID_HANDOFF_MOUSE, L"联动鼠标", handoffMice[h->mouse==3], h->mouseRoute},
         {STAB_HANDOFF, SID_HANDOFF_KEYBOARD, L"联动键盘", handoffKeyboards[h->keyboard==4], h->keyboardRoute},
         {STAB_HANDOFF, SID_HANDOFF_DESK, L"屏幕排列与通道", h->devices==3
           ? (h->mapped ? L"3 台电脑 · 按屏幕摆放" : L"3 台电脑 · 自定方向")
           : (h->mapped ? L"2 台电脑 · 按屏幕摆放" : L"2 台电脑 · 自定方向"),
           h->mapped && !h->edge && !h->chordEdge ? L"需开启「自动触边」或「按键触边」" : NULL},
-        {STAB_HANDOFF, SID_HANDOFF_PROBE, L"检测设备", h->status && *h->status ? h->status : L"尚未检测", NULL},
-        {STAB_HANDOFF, 0, L"快捷键", NULL, NULL},
+        {STAB_HANDOFF, 0, L"快捷键", NULL, scopeHint},
         {STAB_HANDOFF, SID_HANDOFF_DIRECT, L"启用直接切换",
          h->devices==3 ? L"松开后按 A → B → C 循环切换，优先在线电脑" : L"支持键盘组合键、鼠标中键或侧键，松开后切换", NULL},
         {STAB_HANDOFF, SID_HANDOFF_DIRECT_KEY, L"切换快捷键", h->directKey && *h->directKey ? h->directKey : L"点击录制", NULL},
-        {STAB_HANDOFF, 0, L"触边", NULL, L"可同时启用，仅在桌面外沿切换"},
-        {STAB_HANDOFF, SID_HANDOFF_SCREENS, L"键鼠触边屏幕", h->screens ? h->screens : L"全部屏幕", NULL},
+        {STAB_HANDOFF, 0, L"触边", NULL, h->mapped ? scopeHint : (sharing?L"方向按设备设置 · 时间与按键共享":L"仅本机")},
         {STAB_HANDOFF, SID_HANDOFF_EDGE, L"自动触边", h->mapped && h->edge ? handoffMapping[1] : handoffEdges[handoffEdgeIndex(h->edge)], NULL},
         {STAB_HANDOFF, SID_HANDOFF_DWELL, L"停留时间", handoffDwells[handoffDwellIndex(h->dwell)], L"仅用于自动触边"},
         {STAB_HANDOFF, SID_HANDOFF_CHORD_EDGE, L"按键触边", h->mapped && h->chordEdge ? handoffMapping[1] : handoffEdges[handoffEdgeIndex(h->chordEdge)],
@@ -105,12 +109,18 @@ static inline int buildHubRows(SetRow *rows, const WCHAR *hotkey, const WCHAR *e
             else wcsncpy(r->detail, entries[n].detail, 95);
         }
     }
-    if(h->role==MI_DESK_HOST || h->role==MI_DESK_FOLLOW){
-        int self=mi_desk_self();
+    int self=mi_desk_self();
+    if(self>=0 && mi_desk_member(self)){
+        SetRow *group=rows+n++;
+        ZeroMemory(group,sizeof *group);
+        group->tab=STAB_LINK;group->kind=SR_GROUP;
+        wcscpy(group->label,L"设备专属设置");
+        wcscpy(group->value,sharing ? L"选择要调整的电脑" : L"本机");
         for(int i=0;i<3;++i)if(mi_desk_member(i)){
             SetRow *r=rows+n++;
             ZeroMemory(r,sizeof *r);
             r->tab=STAB_LINK;r->kind=SR_ROW;r->member=i+1;
+            r->id=SID_DEVICE_OPEN;r->index=i;r->enabled=TRUE;
             r->on=mi_desk_online(i);
             WCHAR name[108]={0};
             MultiByteToWideChar(CP_UTF8,0,mi_desk_name(i),-1,name,_countof(name));

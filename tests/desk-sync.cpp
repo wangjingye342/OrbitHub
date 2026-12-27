@@ -53,21 +53,22 @@ struct Node {
         for(auto& item:deliveries)count+=item.second;
         return count;
     }
-    void start(const string& key,Network net,const string& value,bool shelfControl=false) {
+    void start(const string& key,Network net,const string& value,bool shelfControl=false,bool extended=false) {
         publish(value);
         running=true;
-        worker=std::thread([this,key,net,shelfControl] {
+        worker=std::thread([this,key,net,shelfControl,extended] {
             Events events{[this]{return running.load();},[]{assert(false);},[this](const string& msg) {
                 if(msg.find("8192")!=string::npos)++oversizeWarnings;
             }};
             Profile profile{
                 [this]{std::lock_guard<std::mutex> guard(mutex);return local;},
-                [this](const string& bytes){
-                    assert(!bytes.empty() && bytes.size()<=8192);
+                [this,extended](const string& bytes){
+                    assert(!bytes.empty() && bytes.size()<=(extended?16384:8192));
                     std::lock_guard<std::mutex> guard(mutex);
                     ++deliveries[bytes];
                 }
             };
+            profile.extended=extended;
             auto run=[&](Sync& sync) {
                 while(running) {
                     sync.tick("");
@@ -174,5 +175,24 @@ int main() {
     waitFor([&]{return b.received("resumed") && c.received("resumed");},2200ms);
     assert(wrong.peers==0 && shelfOnly.peers==0 && wrong.total()==0);
     assert(!a.received("wrong group") && !b.received("wrong group") && !c.received("wrong group"));
+    // Two new clients exchange complete data. The third simulates the
+    // old reader, which accepts only the original line and can still edit.
+    Node firstNew,secondNew,legacy;
+    auto compatKey=randomId();
+    auto compat=[&](int id) {
+        Network n;n.port=uint16_t(base+id);
+        for(int k=5;k<8;++k)if(k!=id)n.loopback.push_back(uint16_t(base+k));
+        return n;
+    };
+    string expanded="D1 legacy-prefix\nP2 "+string(9000,'T');
+    string prefix="D1 legacy-prefix";
+    firstNew.start(compatKey,compat(5),expanded,false,true);
+    secondNew.start(compatKey,compat(6),"D1 second\nP2 settings",false,true);
+    legacy.start(compatKey,compat(7),"D1 previous");
+    waitFor([&]{return secondNew.received(expanded) && firstNew.received("D1 second\nP2 settings")
+        && legacy.received(prefix) && legacy.received("D1 second") && firstNew.received("D1 previous");});
+    legacy.publish("D1 revised");
+    waitFor([&]{return secondNew.received("D1 revised") && firstNew.received("D1 revised");});
+    assert(!legacy.received(expanded));
     std::cout<<"Desktop profiles: three-way live snapshots, heartbeat, size bounds, group and shelf isolation passed.\n";
 }

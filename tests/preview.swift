@@ -214,6 +214,68 @@ for dark in [false,true] {
         try bitmap.representation(using:.png,properties:[:])!.write(to:URL(fileURLWithPath:"mac-\(filename)\(suffix).png"))
     }
 }
+// Route native controls through a preview-only edit sink. No HID access,
+// personal preferences, system clipboard or installed devices are needed.
+do {
+    func findControls<T:NSView>(_ view:NSView,_ type:T.Type) -> [T] {
+        if let found = view as? T { return [found] }
+        return view.subviews.flatMap { findControls($0,type) }
+    }
+    func renderDevice(_ name:String,_ dark:Bool) throws {
+        content.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+        content.cacheDisplay(in:content.bounds,to:bitmap)
+        let suffix = dark ? "-dark" : ""
+        try bitmap.representation(using:.png,properties:[:])!.write(
+            to:URL(fileURLWithPath:"mac-device-\(name)\(suffix).png"))
+    }
+    for dark in [false,true] {
+        window.appearance = NSAppearance(named:dark ? .darkAqua : .aqua)
+        settings.show(section:.link)
+        content.layoutSubtreeIfNeeded()
+        let rows = allButtons(content).filter { $0.title == "设置" }.sorted { $0.tag < $1.tag }
+        precondition(rows.map(\.tag) == [0,1,2])
+        rows[0].performClick(nil)
+        let labels = visibleLabels(content)
+        for name in ["设备专属设置","Windows","已同步","触发屏幕","键鼠触边屏幕","自动触边方向",
+                     "共享屏连接端口","需在设备上操作","开机自动启动","暂存区同步范围"] {
+            precondition(labels.contains(name),name)
+        }
+        precondition(!labels.contains("兼容互换键位") && !labels.contains("显示菜单栏图标"))
+        let controls = findControls(content,ClosureToggle.self)
+        precondition(controls.count == 1)
+        controls[0].onToggle?(false)
+        precondition(settings.previewDeviceEdit?.0 == 0 && settings.previewDeviceEdit?.1 == Int32(MI_DEVICE_HANDOFF))
+        precondition(settings.previewDeviceEdit?.2 == 0 && settings.previewDeviceEdit?.3 == 0x100)
+        let pickers = findControls(content,ClosurePopUp.self)
+        let ports = pickers.first { $0.itemTitles.contains("USB-C") }!
+        precondition(ports.titleOfSelectedItem == "DisplayPort")
+        ports.onSelect?(4)
+        precondition(settings.previewDeviceEdit?.1 == Int32(MI_DEVICE_PORT) && settings.previewDeviceEdit?.2 == 15)
+        let menu = allButtons(content).first { $0.title == "全部屏幕" }!.menu!
+        precondition(menu.items.last?.title.hasPrefix("A2") == true)
+        menu.performActionForItem(at:menu.numberOfItems-1)
+        precondition(settings.previewDeviceEdit?.1 == Int32(MI_DEVICE_HUB_SCREENS) && settings.previewDeviceEdit?.2 == 2)
+        try renderDevice("windows",dark)
+        let computer = pickers.first { $0.itemTitles.contains(where:{ $0.contains("工作室") }) }!
+        computer.onSelect?(1)
+        let mac = visibleLabels(content)
+        precondition(["macOS","兼容互换键位","显示菜单栏图标","切回时开启 HDR","切回时的桌面"].allSatisfy(mac.contains))
+        // A previously displayed computer's callback must no longer target it.
+        controls[0].onToggle?(true)
+        precondition(settings.previewDeviceEdit?.1 == Int32(MI_DEVICE_HUB_SCREENS))
+        try renderDevice("mac",dark)
+        let changed = findControls(content,ClosurePopUp.self).first { $0.itemTitles.contains(where:{ $0.contains("书房") }) }!
+        changed.onSelect?(2)
+        precondition(visibleLabels(content).contains("离线 · 重连后生效"))
+        let offline = findControls(content,ClosureToggle.self).first!
+        precondition(offline.isEnabled)
+        offline.onToggle?(true)
+        precondition(settings.previewDeviceEdit?.0 == 2 && settings.previewDeviceEdit?.3 == 0x102)
+        allButtons(content).first { $0.title == "返回设备与同步" }!.performClick(nil)
+        precondition(visibleLabels(content).contains("当前连接"))
+    }
+}
 settings.show(section:.handoff)
 content.layoutSubtreeIfNeeded()
 window.displayIfNeeded()

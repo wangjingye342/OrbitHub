@@ -20,6 +20,40 @@ code = (src[:src.index("static void notice(")]
         + src[src.index("static int iniLineEnd("):src.index("static void broadcastInputRename(")])
 code += r'''
 #include <assert.h>
+// The only output is the temporary inputs.ini. No registry/HID actions.
+static int requestedPort=0x11,reportedPort=-2,storedPorts=0,tooltips=0;
+static void saveSelfPort(const WCHAR *key,DWORD code){
+    assert(!wcscmp(key,L"ORB1234") && code==0x11);++storedPorts;
+}
+#define RegOpenKeyExW(...) ERROR_FILE_NOT_FOUND
+#define RegDeleteValueW(...) ERROR_FILE_NOT_FOUND
+#define RegCloseKey(...) ERROR_FILE_NOT_FOUND
+static void refreshIcon(void){}
+static void updateTooltip(void){++tooltips;}
+int Hub_PackedPort(const HubSnapshot *s,int i){return s->ports[i].code;}
+void ClipHud_Handoff(const WCHAR *text,BOOL warning){assert(0);}
+void mi_desk_label_screen(const char *model){assert(!strcmp(model,"ORB1234"));}
+const char *mi_desk_label_get(const char *model,int code,int brief){
+    assert(!strcmp(model,"ORB1234"));
+    if(!code)return "共享外接屏";
+    if(code==0x10)return brief?"DP":"办公显示器";
+    if(code==0x11)return brief?"H1":"HDMI 一号";
+    return "";
+}
+int mi_device_port_sync(int local,const char *model,const int *codes,int count){
+    reportedPort=local;
+    if(local==-1){assert(!*model && !codes && !count);return -1;}
+    assert(!strcmp(model,"ORB1234") && count==2 && codes[0]==16 && codes[1]==17);
+    return requestedPort;
+}
+'''
+for sig in ["static int findMonitorByKey(const WCHAR *key) {", "static int uniqueMonitor(",
+            "static BOOL captureDisplayEdit(", "static BOOL matchesDisplayEdit(",
+            "static void nameMonitors(void) {", "static void reloadDisplayConfig(",
+            "static BOOL cfgSetSelf(", "static BOOL captureSharedEdit(", "static int portPreference(",
+            "static BOOL sharedTitle(", "static BOOL syncDisplayPreferences("]:
+    code += function(sig)
+code += r'''
 static void put(const char *data) {
     FILE *f=fopen("inputs.ini","wb");
     assert(f && fwrite(data,1,strlen(data),f)==strlen(data));
@@ -90,6 +124,19 @@ int main(void) {
     loadConfig();
     assert(itemsFor(0,&items)==2 && !wcscmp(items[0].label,label) && !wcscmp(items[0].shortName,label));
     assert(!wcscmp(items[1].label,L"HDMI"));
+    InitializeCriticalSection(&g_cs);
+    wcscpy(sharedKey,key);g_monSel=1;
+    nameMonitors();
+    assert(syncDisplayPreferences() && storedPorts==1 && tooltips==1 && reportedPort==0x11);
+    assert(itemsFor(0,&items)==2 && !wcscmp(items[0].label,L"办公显示器"));
+    assert(!wcscmp(items[1].shortName,L"H1") && !wcscmp(g_mons[0].name,L"共享外接屏"));
+    assert(g_monSel==1 && !g_pendingKey[0] && !syncDisplayPreferences());
+    assert(storedPorts==1 && tooltips==1);
+    wcscpy(g_mons[1].key,key);requestedPort=0;
+    assert(!syncDisplayPreferences() && reportedPort==-1 && findCfg(key)->hasSelf);
+    wcscpy(g_mons[1].key,L"LHC907D");
+    assert(syncDisplayPreferences() && reportedPort==0 && !findCfg(key)->hasSelf);
+    DeleteCriticalSection(&g_cs);
     puts("Display config: inheritance, UTF-8, long files, locked file, atomic save and malformed edits passed.");
 }
 '''

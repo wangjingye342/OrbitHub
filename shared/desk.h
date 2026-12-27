@@ -56,6 +56,14 @@ int mi_desk_prefs(MIDeskPrefs *prefs); // in/out, 1 if local values need updatin
 // (middle = 2). Modifiers: Ctrl 1, Alt/Option 2, Shift 4, Win/Command 8.
 typedef struct { int edge,chordEdge,direct,chordKey,chordMods,directKey,directMods; } MIDeskTriggers;
 int mi_desk_triggers(MIDeskTriggers *state);
+// Confirm only values actually accepted by the platform, without consuming
+// another edit which might have arrived during application.
+void mi_desk_ack_prefs(const MIDeskPrefs *actual);
+void mi_desk_ack_triggers(const MIDeskTriggers *actual);
+// Shared monitor labels, 0 for monitor name or a known VCP input ID.
+void mi_desk_label_screen(const char *model);
+int mi_desk_label_set(const char *model,int code,const char *title,const char *shortName);
+const char *mi_desk_label_get(const char *model,int code,int shortName);
 // Bits 1/2/4 = images/text/files. binding is the local mi_clip_binding for
 // the current peer, never carried by a profile message. Read-only queries
 // do not seed defaults. Sync returns the mask to persist for this peer only.
@@ -65,7 +73,28 @@ int mi_desk_clip_sync(int local,const char *binding);
 int mi_desk_clip_toggle(int kind,int on,const char *binding);
 int mi_desk_collapse(int on);
 int mi_desk_limit(int megabytes); // 10, 30 or 50. Returns the merged value.
-int mi_desk_hover(int mode); // 0 default/top,1 off,2 notch,3..7 Windows edges
+// Device preferences. A slot is an index into the current authenticated
+// roster, never a durable identity. Capture the token when presenting a row.
+enum {
+    MI_DEVICE_HANDOFF, MI_DEVICE_EDGE, MI_DEVICE_CHORD_EDGE, MI_DEVICE_HOVER,
+    MI_DEVICE_HUB_SCREENS, MI_DEVICE_HANDOFF_SCREENS, MI_DEVICE_MENU,
+    MI_DEVICE_SWAP, MI_DEVICE_HDR, MI_DEVICE_MIRROR, MI_DEVICE_PORT,
+    MI_DEVICE_STARTUP, MI_DEVICE_LINK, MI_DEVICE_SHELF, MI_DEVICE_FIELDS
+};
+int mi_device_os(int slot); // 0 unavailable, 1 Windows, 2 macOS
+// Report the actual local preference. On receiving a change, persist the
+// returned value then report the actual value again. -1 = unavailable.
+// Context identifies a specific screen or ordered set; it stays on this host.
+int mi_device_sync(int field,int local,const char *context);
+void mi_device_screen_count_sync(int count);
+int mi_device_screen_count(int slot);
+int mi_device_port_sync(int local,const char *context,const int *codes,int count);
+int mi_device_port_code(int slot,int index); // 0 = end
+int mi_device_get(int slot,int field); // -1 = unsupported or not reported
+uint64_t mi_device_token(int slot,int field); // 0 = read-only
+int mi_device_set(int slot,int field,int value,uint64_t token);
+int mi_device_pending(int slot); // an edit is waiting for native confirmation
+int mi_desk_hover(int mode); // legacy local adapter
 #ifdef __cplusplus
 }
 #endif

@@ -387,6 +387,12 @@ enum Store {
         return key.isEmpty ? "mon\(index+1)" : "display.\(key)"
     }
 
+    // The C API borrows a per-thread string until its next call. Copy now.
+    static func sharedLabel(_ model:String, code:UInt16 = 0, short:Bool = false) -> String? {
+        guard let raw = mi_desk_label_get(model,Int32(code),short ? 1 : 0),
+              let value = String(validatingUTF8:raw), !value.isEmpty else { return nil }
+        return value
+    }
     static func displayName(_ index: Int) -> String {
         ud.string(forKey: monKey(index) + ".name") ?? "显示器 \(index + 1)"
     }
@@ -1626,6 +1632,61 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             : sharedIndex.map { Store.effectiveSelfPort($0) } ?? 0
         if sharedIndex == nil || !Store.linkEnabled { Link.localActive = false }
     }
+    // Device settings only refer to the selected shared monitor. Reading or
+    // changing the saved input never emits a DDC input switch.
+    private func syncDeviceDisplay() {
+        let key = Store.shared
+        guard let i = Store.uniqueIndex(for:key,in:displays.map(\.key)), Store.lastDisplayKey(i) == key else {
+            mi_device_port_sync(-1,"",nil,0)
+            mi_device_sync(Int32(MI_DEVICE_HDR),-1,"")
+            mi_device_sync(Int32(MI_DEVICE_MIRROR),-1,"")
+            return
+        }
+        mi_desk_label_screen(key)
+        var inputs = Config.inputs(for:key)
+        var renamed = false
+        var refresh = false
+        if let title = Store.sharedLabel(key), Store.displayName(i) != title {
+            Store.setDisplayName(title,i)
+            renamed = true
+        }
+        for (index,item) in inputs.enumerated() {
+            guard let title = Store.sharedLabel(key,code:item.code) else { continue }
+            let short = Store.sharedLabel(key,code:item.code,short:true) ?? InputSource.abbreviate(title)
+            if (item.title != title || item.short != short),
+               Store.setInput(item.code,title:title,short:short,for:key) {
+                inputs[index] = InputSource(code:item.code,title:title,short:short)
+                refresh = true
+            }
+        }
+        let ports = HubPort.deviceCodes(inputs,monitorKey:key)
+        let manual = Store.selfPort(i)
+        if ports.isEmpty || (manual != 0 && !inputs.contains(where:{ $0.code == manual })) {
+            mi_device_port_sync(-1,"",nil,0)
+        } else {
+            func submit(_ code:UInt16) -> Int32 {
+                ports.withUnsafeBufferPointer { mi_device_port_sync(Int32(code),key,$0.baseAddress,Int32($0.count)) }
+            }
+            let requested = submit(manual)
+            if let port = UInt16(exactly:requested), manual != port,
+               port == 0 || inputs.contains(where:{ $0.code == port }) {
+                Store.setSelfPort(port,i)
+                if Store.selfPort(i) == port { _ = submit(port) }
+                if i == currentIndex { Link.selfPort = Store.effectiveSelfPort(i) }
+                updateSharedPort()
+                refresh = true
+            }
+        }
+        if syncDeviceField(Int32(MI_DEVICE_HDR),context:key,
+                           read:{ Store.memory.hdr(key) ? 1 : 0 },
+                           write:{ Store.memory.prefer(.hdr($0 == 1),for:key) }) { refresh = true }
+        if syncDeviceField(Int32(MI_DEVICE_MIRROR),context:key,
+                           read:{ Store.memory.mirror(key) ? 1 : 0 },
+                           write:{ Store.memory.prefer(.mirror($0 == 1),for:key) }) { refresh = true }
+        if renamed { scanDisplays() }
+        if refresh || renamed { settingsWC?.reloadForExternalSync() }
+    }
+
     private func scanDisplays() {
         let oldID = current?.displayID
         let previous = displays.map(\.key)
@@ -1760,13 +1821,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         Link.onSyncInput = { [weak self] key, code, title, short in
             guard let self, Store.linkEnabled, key == Store.shared, self.sharedIndex != nil,
+                  Store.sharedLabel(key,code:code) == nil,
                   Config.inputs(for:key).contains(where: { $0.code == code }),
                   Store.setInput(code,title:title,short:short,for:key) else { return }
             self.settingsWC?.reloadForExternalSync()
         }
         Link.onSyncMon = { [weak self] key, name in
             guard let self, Store.linkEnabled, key == Store.shared, let i = self.sharedIndex,
-                  !name.isEmpty, name.utf16.count < 64 else { return }
+                  Store.sharedLabel(key) == nil, !name.isEmpty, name.utf16.count < 64 else { return }
             Store.setDisplayName(name,i)
             self.scanDisplays()
             self.settingsWC?.reloadForExternalSync()
@@ -1799,6 +1861,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             default: break
             }
         }
+        hub.syncDisplayPreferences = { [weak self] in self?.syncDeviceDisplay() }
         hub.profileChanged = { [weak self] in self?.settingsWC?.refreshDesk() }
         hub.start()
         hub.syncDesk()
@@ -2118,6 +2181,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             c.onChanged = { [weak self] in
                 guard let self else { return }
                 self.hub.shelf.update()
+                self.hub.requestDeskSync()
                 self.scanDisplays()
                 self.refreshCurrentInput()
             }

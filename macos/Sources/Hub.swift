@@ -7,10 +7,16 @@ import UniformTypeIdentifiers
 // MARK: - How the tools are reached
 
 enum HubShortcut: Int, CaseIterable {
-    case space, d, h, off
+    // Shared values are stable even when the Mac menu order changes.
+    case space, d, h, off, shiftSpace
+    static let menu: [Self] = [.space, .shiftSpace, .h, .d, .off]
+    var binding: HandoffBinding? {
+        key.map { HandoffBinding(key:UInt16($0),modifiers:self == .shiftSpace ? [.control,.shift] : [.control,.option]) }
+    }
     var label: String {
         switch self {
         case .space: return "⌃⌥ 空格"
+        case .shiftSpace: return "⌃⇧ 空格"
         case .d: return "⌃⌥ D"
         case .h: return "⌃⌥ H"
         case .off: return "关闭"
@@ -18,7 +24,7 @@ enum HubShortcut: Int, CaseIterable {
     }
     var key: UInt32? {
         switch self {
-        case .space: return UInt32(kVK_Space)
+        case .space,.shiftSpace: return UInt32(kVK_Space)
         case .d: return UInt32(kVK_ANSI_D)
         case .h: return UInt32(kVK_ANSI_H)
         case .off: return nil
@@ -160,21 +166,21 @@ final class HubHotKey {
 
     func apply(_ shortcut: HubShortcut) {
         stop()
-        guard let key = shortcut.key else { return }
-        register(key:key, identity:1, kind:UInt32(kEventHotKeyPressed))
+        guard let binding = shortcut.binding else { return }
+        register(binding, identity:1, kind:UInt32(kEventHotKeyPressed))
     }
     func applyHandoff(_ binding:HandoffBinding, identity:UInt32 = 2) {
         stop()
+        register(binding,identity:identity,kind:UInt32(kEventHotKeyReleased))
+    }
+    private func register(_ binding:HandoffBinding,identity:UInt32,kind:UInt32) {
         guard binding.validDirect, let key = binding.key else { return }
         var flags: UInt32 = 0
         if binding.modifiers.contains(.control) { flags |= UInt32(controlKey) }
         if binding.modifiers.contains(.option) { flags |= UInt32(optionKey) }
         if binding.modifiers.contains(.command) { flags |= UInt32(cmdKey) }
         if binding.modifiers.contains(.shift) { flags |= UInt32(shiftKey) }
-        register(key:UInt32(key), identity:identity, kind:UInt32(kEventHotKeyReleased), flags:flags)
-    }
-    private func register(key:UInt32, identity:UInt32, kind:UInt32,
-                          flags:UInt32 = UInt32(controlKey | optionKey)) {
+
         self.identity = identity
         let id = EventHotKeyID(signature: 0x4d494855, id: identity)
         var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard),
@@ -192,7 +198,7 @@ final class HubHotKey {
             return noErr
         }, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), &handler)
         guard installed == noErr,
-              RegisterEventHotKey(key, flags, id, GetApplicationEventTarget(), 0, &slot) == noErr
+              RegisterEventHotKey(UInt32(key), flags, id, GetApplicationEventTarget(), 0, &slot) == noErr
         else { stop(); return }
     }
 }
@@ -312,6 +318,59 @@ struct HubTriggerScreen {
     }
 }
 
+// Masks use the same top-left order as the desktop map. The native
+// preferences remain keyed by display UUID, including offline selections.
+struct DeviceScreens {
+    let screens: [HubTriggerScreen]
+    let context: String
+    init(_ available: [HubTriggerScreen]) {
+        func position(_ screen:HubTriggerScreen) -> (Int,Int,Int,Int) {
+            let r = screen.anchor.frame
+            return (Int(r.minX),Int(-r.maxY),Int(r.width),Int(r.height))
+        }
+        let ordered = available.sorted { position($0) < position($1) }
+        let keys = ordered.compactMap { $0.key }
+        guard (1...16).contains(ordered.count), keys.count == ordered.count,
+              Set(keys).count == keys.count, !keys.contains(""),
+              !zip(ordered,ordered.dropFirst()).contains(where:{ position($0.0) == position($0.1) })
+        else { screens = []; context = ""; return }
+        screens = ordered
+        context = keys.map { String($0.utf8.count) + ":" + $0 }.joined(separator:"|")
+    }
+    func mask(_ selection:[String:String]) -> Int32 {
+        guard !screens.isEmpty else { return -1 }
+        if selection.isEmpty { return 0 }
+        var mask:Int32 = 0
+        for (i,screen) in screens.enumerated() {
+            if let key = screen.key, selection[key] != nil { mask |= 1 << i }
+        }
+        // Preserving the user's unplugged screens is more important than
+        // manufacturing a misleading "all displays" setting for another app.
+        return mask.nonzeroBitCount == selection.count ? mask : -1
+    }
+    func selection(_ mask:Int32) -> [String:String]? {
+        guard !screens.isEmpty, mask >= 0, mask < 1 << screens.count else { return nil }
+        var selected = [String:String]()
+        for (i,screen) in screens.enumerated() where mask & (1 << i) != 0 {
+            if let key = screen.key { selected[key] = screen.name }
+        }
+        return selected
+    }
+}
+
+// Persist an incoming value and acknowledge only what the platform
+// actually read back. Never echo an unavailable display as an empty mask.
+@discardableResult
+func syncDeviceField(_ field:Int32, context:String = "", read:() -> Int32, write:(Int32) -> Void) -> Bool {
+    let local = read()
+    let value = mi_device_sync(field,local,context)
+    guard local >= 0, value >= 0, local != value else { return false }
+    write(value)
+    let saved = read()
+    if saved == value { mi_device_sync(field,saved,context) }
+    return saved != local
+}
+
 // MARK: - Shelf and group consent
 
 struct HubFile: Equatable {
@@ -417,7 +476,7 @@ final class HubShelf {
         root = Self.directory.path
     }
 
-    private var storedMode: HubSharing {
+    fileprivate var storedMode: HubSharing {
         HubSharing(rawValue: defaults.string(forKey: "Shelf.Mode") ?? "") ?? .local
     }
     private static func copy(_ p: UnsafePointer<CChar>?) -> String {
@@ -867,6 +926,25 @@ struct HubPort: Equatable {
         case 17,18: return (.hdmi,nil)
         case 0x100: return (.usbC,nil)
         default: return (.other,nil)
+        }
+    }
+    // Share the rendered socket family so a USB-C monitor reporting a DP
+    // code is labelled correctly on a second computer. Keep the code intact.
+    static func deviceCodes(_ inputs:[InputSource],monitorKey:String) -> [Int32] {
+        guard (1...16).contains(inputs.count) else { return [] }
+        var model = HubDisplayModel()
+        model.inputs = inputs
+        let ports = resolve(model,monitorKey:monitorKey)
+        return zip(inputs,ports).map { item,port in
+            let family:Int32
+            switch port.family {
+            case .dp: family = 1
+            case .hdmi: family = 2
+            case .usbC: family = 3
+            default: family = 0
+            }
+            let ordinal = family == 0 ? 0 : Int32(port.number ?? 0)
+            return Int32(item.code) | (family << 8) | (ordinal << 16)
         }
     }
     static func resolve(_ model: HubDisplayModel, monitorKey: String = "") -> [HubPort] {
@@ -2462,6 +2540,77 @@ final class DesktopHub {
     private var profileMapped: Bool?
     private(set) var profileWarning = ""
     var profileChanged: (() -> Void)?
+    var syncDisplayPreferences: (() -> Void)?
+    private var syncQueued = false
+
+    // Run after the current menu or switch action returns. Rebuilding a
+    // page in the middle of the action would detach its active control.
+    func requestDeskSync() {
+        guard !syncQueued else { return }
+        syncQueued = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.syncQueued = false
+            self.syncDesk()
+        }
+    }
+
+    private func syncDevicePreferences() {
+        let options = handoff.options
+        let manual = HandoffOptions(options.defaults,mapped:{ false })
+        let screens = DeviceScreens(triggerScreens)
+        mi_device_screen_count_sync(Int32(screens.screens.count))
+        var reconfigure = false
+        var refreshScreens = false
+
+        if syncDeviceField(Int32(MI_DEVICE_HANDOFF),read:{ options.enabled ? 1 : 0 },
+                           write:{ options.enabled = $0 == 1 }) { reconfigure = true }
+        if syncDeviceField(Int32(MI_DEVICE_SWAP),read:{ options.allowExchanged ? 1 : 0 },
+                           write:{ options.allowExchanged = $0 == 1 }) { reconfigure = true }
+        let mapped = mi_desk_layout() != 0
+        for held in [false,true] {
+            let field = held ? Int32(MI_DEVICE_CHORD_EDGE) : Int32(MI_DEVICE_EDGE)
+            let changed = syncDeviceField(field,read:{
+                Int32((held ? manual.chordEdge : manual.edge).rawValue)
+            },write:{ value in
+                guard let side = HandoffEdge(rawValue:Int(value)) else { return }
+                // Materialize a legacy mapped flag before changing its fallback.
+                if held {
+                    if mapped { let saved = options.chordEdge; options.chordEdge = saved }
+                    manual.chordEdge = side
+                } else {
+                    if mapped { let saved = options.edge; options.edge = saved }
+                    manual.edge = side
+                }
+            })
+            if changed && !mapped { reconfigure = true }
+        }
+        let prefs = preferences
+        if syncDeviceField(Int32(MI_DEVICE_HOVER),read:{
+            prefs.hover == .notch ? 2 : prefs.hover == .off ? 1 : 0
+        },write:{ mode in
+            if (0...2).contains(mode) { prefs.hover = mode == 1 ? .off : mode == 2 ? .notch : .automatic }
+        }) { refreshScreens = true }
+        for keyboard in [false,true] {
+            let field = keyboard ? Int32(MI_DEVICE_HANDOFF_SCREENS) : Int32(MI_DEVICE_HUB_SCREENS)
+            if syncDeviceField(field,context:screens.context,read:{
+                screens.mask(keyboard ? options.triggerScreens : prefs.triggerScreens)
+            },write:{ value in
+                guard let selection = screens.selection(value) else { return }
+                if keyboard { options.triggerScreens = selection }
+                else { prefs.triggerScreens = selection }
+            }) { refreshScreens = true }
+        }
+        let iconChanged = syncDeviceField(Int32(MI_DEVICE_MENU),read:{ prefs.showMenu ? 1 : 0 },
+                                          write:{ prefs.showMenu = $0 == 1 })
+        if refreshScreens { configureTriggers() }
+        else if iconChanged { updateIcon() }
+        if reconfigure { handoff.configure() }
+        mi_device_sync(Int32(MI_DEVICE_STARTUP),Autostart.isEnabled ? 1 : 0,"")
+        mi_device_sync(Int32(MI_DEVICE_LINK),Store.linkEnabled ? 1 : 0,"")
+        mi_device_sync(Int32(MI_DEVICE_SHELF),shelf.storedMode == .group ? 2 : shelf.storedMode == .pair ? 1 : 0,"")
+        syncDisplayPreferences?()
+    }
     private func watchSharedProfile() {
         let role = mi_desk_role()
         guard role == Int32(MI_DESK_HOST) || role == Int32(MI_DESK_FOLLOW) else {
@@ -2487,7 +2636,7 @@ final class DesktopHub {
             modal = true
             let prompt = NSAlert()
             prompt.messageText = "选择设置来源"
-            prompt.informativeText = "首台电脑选择「创建配置」，其他电脑选择「加入并同步」。任一端都能修改共享设置，包括图片、文本和文件同步开关。剪贴板内容仅在已配对的两台电脑之间传送，系统权限和键鼠总开关由本机控制。"
+            prompt.informativeText = "首台电脑创建配置，其他电脑加入后均可修改通用设置，也能按设备调整键鼠、工具台和显示器。剪贴板开关会同步，内容只在配对电脑之间传送。请仅与可信电脑共享。"
             prompt.addButton(withTitle:"创建配置")
             prompt.addButton(withTitle:"加入并同步")
             prompt.addButton(withTitle:"仅本机").keyEquivalent = "\u{1b}"
@@ -2503,10 +2652,14 @@ final class DesktopHub {
         let options = handoff.options
         let modules = preferences.modules
         let delays = HandoffOptions.delays
-        var shared = MIDeskPrefs(order:modules.order,units:modules.shelfUnits,
-                                 size:Int32(preferences.triggerSize.rawValue),
-                                 shortcut:Int32(preferences.shortcut.rawValue),
-                                 dwell:Int32(delays.firstIndex(of:options.delay) ?? 1))
+        func currentPrefs() -> MIDeskPrefs {
+            let current = preferences.modules
+            return MIDeskPrefs(order:current.order,units:current.shelfUnits,
+                               size:Int32(preferences.triggerSize.rawValue),
+                               shortcut:Int32(preferences.shortcut.rawValue),
+                               dwell:Int32(delays.firstIndex(of:options.delay) ?? 1))
+        }
+        var shared = currentPrefs()
         var redraw = false, triggersChanged = false, reload = false
         if mi_desk_prefs(&shared) != 0 {
             let updated = HubModules(order:shared.order,shelfUnits:shared.units)
@@ -2528,14 +2681,10 @@ final class DesktopHub {
                 options.delay = delays[index]
                 triggersChanged = true
             }
+            var actual = currentPrefs()
+            mi_desk_ack_prefs(&actual)
         }
-        let code: Int32 = preferences.hover == .notch ? 2 : preferences.hover == .off ? 1 : 0
-        let hover = mi_desk_hover(code)
-        let mode: HubHover = hover == 1 ? .off : hover == 2 ? .notch : .automatic
-        if mode != preferences.hover {
-            preferences.hover = mode
-            redraw = true
-        }
+        syncDevicePreferences()
         let collapse = mi_desk_collapse(Store.collapseDesktop ? 1 : 0) != 0
         if collapse != Store.collapseDesktop {
             Store.collapseDesktop = collapse
@@ -2555,6 +2704,8 @@ final class DesktopHub {
         if mi_desk_triggers(&keys) != 0 {
             let prior = profileWarning
             profileWarning = options.merge(keys,toolbar:preferences.shortcut)
+            var actual = options.portable
+            mi_desk_ack_triggers(&actual)
             triggersChanged = true
             if prior != profileWarning { reload = true }
         }

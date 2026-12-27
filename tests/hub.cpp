@@ -60,7 +60,11 @@ void mi_desk_screens(const MIDeskRect*,int){}
 void mi_desk_stop(){}
 int mi_desk_prompt(){return 0;}
 int mi_desk_prefs(MIDeskPrefs*){return 0;}
-int mi_desk_hover(int v){return v;}
+void mi_desk_ack_prefs(const MIDeskPrefs*){}
+void mi_device_screen_count_sync(int){}
+int mi_device_sync(int,int local,const char*){return local;}
+void HandoffResetGesture(){}
+void ClipHud_Handoff(const WCHAR*,BOOL){assert(false);}
 void UiGetTheme(UiTheme *t){t->dark=TRUE;}
 int PickBox(HWND,const WCHAR *title,const WCHAR *const *items,int n,int selected){
     assert(title && *title && n>0);

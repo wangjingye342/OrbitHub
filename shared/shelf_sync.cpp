@@ -38,7 +38,7 @@ using Key = std::array<uint8_t,32>;
 using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
 constexpr size_t MAX_BLOCK=65536;
-constexpr size_t MAX_PROFILE=8192;
+constexpr size_t MAX_PROFILE=8192, MAX_EXTENDED_PROFILE=16384;
 constexpr uint64_t TTL=7*86400;
 constexpr size_t MAX_CATALOG=maxActive*(16+1+8+8+2+240)+256*25+2;
 struct Failure {};
@@ -315,11 +315,13 @@ struct Channel {
         b.resize(n);
         return b;
     }
-    void exchangeProfile(bool client,const std::string& local,const Profile& profile) {
-        check(local.size()<=MAX_PROFILE);
-        auto give=[&]{send(Snapshot,(const uint8_t*)local.data(),local.size());};
+    void exchangeProfile(bool client,const std::string& local,const Profile& profile,bool extended) {
+        size_t n=local.size();
+        if(profile.extended && !extended)n=std::min(n,local.find('\n'));
+        check(n<=(extended?MAX_EXTENDED_PROFILE:MAX_PROFILE));
+        auto give=[&]{send(Snapshot,(const uint8_t*)local.data(),n);};
         if(client)give();
-        auto remote=get(Snapshot,MAX_PROFILE);
+        auto remote=get(Snapshot,profile.extended?MAX_EXTENDED_PROFILE:MAX_PROFILE);
         if(!client)give();
         check(events.current());
         if(!remote.empty())profile.receive(std::string(remote.begin(),remote.end()));
@@ -453,6 +455,7 @@ struct Sync::Impl {
         Clock::time_point seen{},retry{},answered{};
         Clock::time_point earliest{};
         unsigned failures=0;
+        bool extended=false;
     };
     std::map<std::string,Peer> peers;
     std::string lastPeer;
@@ -487,8 +490,8 @@ struct Sync::Impl {
     }
     void refreshProfile() {
         auto next=profile.provide();
-        if(next.size()>MAX_PROFILE) {
-            if(!oversized)events.status("设置快照超过 8192 字节，已暂停发送");
+        if(next.size()>(profile.extended?MAX_EXTENDED_PROFILE:MAX_PROFILE)) {
+            if(!oversized)events.status(profile.extended?"设置快照过大，已暂停发送":"设置快照超过 8192 字节，已暂停发送");
             oversized=true;
             next.clear(); // Never truncate or keep advertising a stale snapshot.
         } else oversized=false;
@@ -501,9 +504,9 @@ struct Sync::Impl {
         for(auto& e:peers)if(!e.second.failures)e.second.retry={};
     }
     const char* magic() const {return store?"MSH\1":"ODP\1";}
-    Bytes hello() {
+    Bytes hello(bool extension=false) {
         Bytes b;
-        append(b,magic(),4);
+        append(b,extension?"ODP\2":magic(),4);
         appendID(b,node);
         append(b,revision.data(),revision.size());
         integer(b,uint64_t(time(nullptr)),8);
@@ -513,6 +516,12 @@ struct Sync::Impl {
     }
     void advertise(const Bytes& packet,const sockaddr_in& a) {
         if(!events.current())return;
+        // A second authenticated hello advertises support without changing
+        // either the legacy announcement or the file-sharing protocol.
+        if(!store && profile.extended){
+            auto ext=hello(true);
+            sendto(udp.h,(const char*)ext.data(),int(ext.size()),0,(const sockaddr*)&a,sizeof a);
+        }
         sendto(udp.h,(const char*)packet.data(),int(packet.size()),0,(const sockaddr*)&a,sizeof a);
     }
     void broadcast(const std::string& hint) {
@@ -536,7 +545,9 @@ struct Sync::Impl {
             uint8_t b[80];
             int n=recvfrom(udp.h,(char*)b,sizeof b,0,(sockaddr*)&from,&len);
             if(n<0)break;
-            if(n!=60 || memcmp(b,magic(),4)) continue;
+            if(n!=60)continue;
+            bool extension=!store && profile.extended && !memcmp(b,"ODP\2",4);
+            if(!extension && memcmp(b,magic(),4))continue;
 #ifdef MI_SHELF_TEST
             if(from.sin_addr.s_addr!=htonl(INADDR_LOOPBACK))continue;
 #else
@@ -554,7 +565,9 @@ struct Sync::Impl {
             auto& peer=peers[id];
             Tag generation{};
             std::copy(b+20,b+36,generation.begin());
-            bool changed=peer.revision!=generation || peer.endpoint.sin_addr.s_addr!=from.sin_addr.s_addr;
+            bool changed=peer.revision!=generation || peer.endpoint.sin_addr.s_addr!=from.sin_addr.s_addr ||
+                         (extension && !peer.extended);
+            peer.extended|=extension;
             peer.endpoint=from;
             peer.seen=now;
             if(changed) {
@@ -573,7 +586,7 @@ struct Sync::Impl {
             Channel ch(h,events);
             ch.start(client,channelKey,node,id,helloBytes);
             if(store)ch.exchange(client,*store);
-            else ch.exchangeProfile(client,local,profile);
+            else ch.exchangeProfile(client,local,profile,peer.extended);
             peer.failures=0;
             peer.seen=Clock::now();
             if(store) {

@@ -282,7 +282,7 @@ struct HandoffOptions {
         guard let basic = HandoffEdge(rawValue:Int(state.edge)),
               let held = HandoffEdge(rawValue:Int(state.chordEdge)),
               (0...1).contains(state.direct) else { return "切换方式无效，已保留本机设置。" }
-        let reserved = toolbar.key.map { HandoffBinding(key:UInt16($0),modifiers:[.control,.option]) }
+        let reserved = toolbar.binding
         let nextChord = HandoffBinding(usage:state.chordKey,mods:state.chordMods)
         let nextDirect = HandoffBinding(usage:state.directKey,mods:state.directMods)
         var ignored = false
@@ -487,7 +487,7 @@ struct HandoffPlan {
         chordEdge = options.chordEdge
         chord = options.chord
         delay = Double(options.delay)/1000
-        let reserved = toolbar.key.map { HandoffBinding(key:UInt16($0),modifiers:[.control,.option]) }
+        let reserved = toolbar.binding
         if chordEdge != .off {
             if chord == reserved {
                 chordEdge = .off

@@ -99,11 +99,30 @@ int main(){
     configure("");
     p.units=2;
     assert(mi_desk_prefs(&p) && p.units==3);
+    // Confirm a just-applied setting before the next poll. A quick undo
+    // to the previous value is a real edit, even with no intervening tick.
+    mi_desk_ack_prefs(&p);
+    p.units=2;assert(!mi_desk_prefs(&p));
+    mi_desk_stop();configure("");
+    p.units=3;assert(mi_desk_prefs(&p) && p.units==2);
+    mi_desk_ack_prefs(&p);
+    assert(mi_desk_limit(10)==50 && mi_desk_limit(10)==10);
+    mi_desk_stop();configure("");
+    assert(mi_desk_limit(50)==10);
+    assert(mi_desk_limit(50)==50);
+    mi_desk_stop();configure("");
     assert(mi_desk_collapse(1)==0 && mi_desk_limit(10)==50);
     assert(mi_desk_role()==MI_DESK_LOCAL && mi_desk_route(3,500,-2160).slot==1);
     assert(mi_desk_set_model(MI_DESK_MOUSE,MI_MASTER3) && mi_desk_channel(0,MI_DESK_MOUSE)==3);
     assert(mi_desk_set_model(MI_DESK_KEYBOARD,MI_MX_KEYS) && mi_desk_channel(0,MI_DESK_KEYBOARD)==3);
     auto key=shelf::randomId();
+    // The group can exist before the user has paired a clipboard peer.
+    binding="";
+    configure(key);assert(mi_desk_set_role(MI_DESK_HOST));
+    assert(!mi_desk_clip_shared(binding));
+    binding=firstPeer.c_str();configure(key);
+    assert(mi_desk_clip_shared(binding));
+    assert(mi_desk_set_role(MI_DESK_LOCAL));
     configure(key);
     assert(!mi_desk_clip_shared(binding) && mi_desk_clip_sync(5,binding)==5);
     assert(mi_desk_clip_toggle(2,1,binding) && mi_desk_clip(0,binding)==0);

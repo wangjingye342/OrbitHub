@@ -31,6 +31,7 @@ struct Controller {
     bool spatial=false;
     std::array<Gate,4> gate{},chord{};
     uint64_t revision=0;
+    ULONGLONG retryDeviceAt=0;
     int waitSide=Off,pendingDwell=-1;
     MIDeskRoute pendingRoute{};
     RECT screen{};
@@ -265,21 +266,21 @@ bool bind(const Options &o) {
     ctl.registered=!!RegisterHotKey(ctl.receiver,shortcut,o.directKey.mods|MOD_NOREPEAT,o.directKey.key);
     return ctl.registered;
 }
-void configure(HWND owner,const Options &next,bool background=false) {
-    if(!next.valid() || ctl.recording)return;
-    if(ctl.worker){status(L"请待检测完成后再更改");return;}
+bool configure(HWND owner,const Options &next,bool background=false) {
+    if(!next.valid() || ctl.recording)return false;
+    if(ctl.worker){status(L"请待检测完成后再更改");return false;}
     if(next.conflict()){
-        if(background){status(L"同步按键冲突，已保留本机设置");return;}
+        if(background){status(L"同步按键冲突，已保留本机设置");return false;}
         bind(ctl.options);
         MessageBoxW(owner,L"触边按键和直接快捷键相同，请给其中一种换个按键。",L"键鼠切换",MB_OK|MB_ICONINFORMATION);
-        return;
+        return false;
     }
     if(!bind(next)){
         bind(ctl.options);
-        if(background){status(L"同步快捷键已占用，已保留本机设置");return;}
+        if(background){status(L"同步快捷键已占用，已保留本机设置");return false;}
         MessageBoxW(owner,next.directKey.mouse()?L"无法启用鼠标按键，已保留原设置。":
                     L"这个快捷键已被占用或被系统保留，请换一个组合。",L"键鼠切换",MB_OK|MB_ICONINFORMATION);
-        return;
+        return false;
     }
     Options saved=next;
     if(ctl.spatial){
@@ -289,12 +290,13 @@ void configure(HWND owner,const Options &next,bool background=false) {
     ULONGLONG raw=saved.packed();
     if(RegSetKeyValueW(HKEY_CURRENT_USER,prefs,value,REG_QWORD,&raw,sizeof(raw))!=ERROR_SUCCESS) {
         bind(ctl.options);
-        if(background){status(L"保存同步设置失败");return;}
+        if(background){status(L"保存同步设置失败");return false;}
         MessageBoxW(owner,L"无法保存键鼠设置。",L"键鼠切换",MB_OK|MB_ICONINFORMATION);
-        return;
+        return false;
     }
     ctl.options=next;ctl.gate={};ctl.chord={};ctl.releaseBy=0;
     timer();status(idle);
+    return true;
 }
 }
 }
@@ -420,6 +422,34 @@ void HandoffDeskDwell(int index){
     next.dwell=index;
     configure(ctl.target,next,true);
 }
+// Store manual directions independently even while the map is active.
+// Only report a remote value as applied after both registration and saving.
+static void syncDeviceHandoff(){
+    const auto now=GetTickCount64();
+    const int edge=ctl.spatial?ctl.manualEdge:ctl.options.edge;
+    const int chord=ctl.spatial?ctl.manualChord:ctl.options.chordEdge;
+    int target=mi_device_sync(MI_DEVICE_HANDOFF,ctl.options.enabled,"");
+    int nextEdge=mi_device_sync(MI_DEVICE_EDGE,edge,"");
+    int nextChord=mi_device_sync(MI_DEVICE_CHORD_EDGE,chord,"");
+    if(target<0)target=ctl.options.enabled;
+    if(nextEdge<0)nextEdge=edge;
+    if(nextChord<0)nextChord=chord;
+    if(target==ctl.options.enabled && edge==nextEdge && chord==nextChord){ctl.retryDeviceAt=0;return;}
+    if(now<ctl.retryDeviceAt)return;
+    Options next=ctl.options;
+    next.enabled=target;
+    if(ctl.spatial){ctl.manualEdge=nextEdge;ctl.manualChord=nextChord;}
+    else {next.edge=nextEdge;next.chordEdge=nextChord;}
+    if(!configure(ctl.target,next,true)){
+        if(ctl.spatial){ctl.manualEdge=edge;ctl.manualChord=chord;}
+        ctl.retryDeviceAt=now+3000;
+        return;
+    }
+    ctl.retryDeviceAt=0;
+    mi_device_sync(MI_DEVICE_HANDOFF,ctl.options.enabled,"");
+    mi_device_sync(MI_DEVICE_EDGE,ctl.spatial?ctl.manualEdge:ctl.options.edge,"");
+    mi_device_sync(MI_DEVICE_CHORD_EDGE,ctl.spatial?ctl.manualChord:ctl.options.chordEdge,"");
+}
 void HandoffDeskTick(){
     if(!ctl.receiver || ctl.recording || ctl.worker)return;
     if(ctl.pendingDwell>=0)HandoffDeskDwell(ctl.pendingDwell);
@@ -436,8 +466,7 @@ void HandoffDeskTick(){
     }
     MIDeskTriggers state{next.edge,next.chordEdge,o.direct,usage(o.chordKey.key),sharedMods(o.chordKey.mods),
                          usage(o.directKey.key),sharedMods(o.directKey.mods)};
-    if(!mi_desk_triggers(&state) && !transition)return;
-    // Never enable the local handoff master switch via remote preferences.
+    if(!mi_desk_triggers(&state) && !transition){syncDeviceHandoff();return;}
     next.edge=state.edge;
     next.chordEdge=state.chordEdge;
     next.direct=state.direct;
@@ -447,7 +476,12 @@ void HandoffDeskTick(){
     // Turning a gesture off is safe even if its key cannot be represented.
     if(!chord && state.chordEdge)next.chordEdge=mapped?o.chordEdge:state.chordEdge;
     if(!direct && state.direct)next.direct=o.direct;
-    if(next.valid() && next.packed()!=o.packed())configure(ctl.target,next,true);
+    if(next.valid() && next.packed()!=o.packed() && configure(ctl.target,next,true)){
+        MIDeskTriggers applied{next.edge,next.chordEdge,next.direct,usage(next.chordKey.key),
+              sharedMods(next.chordKey.mods),usage(next.directKey.key),sharedMods(next.directKey.mods)};
+        mi_desk_ack_triggers(&applied);
+    }
+    syncDeviceHandoff();
 }
 
 void HandoffDeskOpen(HWND owner,int kind){

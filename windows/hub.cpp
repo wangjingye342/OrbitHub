@@ -16,6 +16,7 @@
 #include <vector>
 #include "hub.h"
 #include "handoff.h"
+#include "cliphud.h"
 #include "../shared/desk.h"
 #include "motion_clock.h"
 #include "glass.h"
@@ -1748,25 +1749,53 @@ void present(HMONITOR monitor,bool hoverMode) {
     ShowWindow(ui.hwnd,SW_SHOWNOACTIVATE);
     if(!hoverMode) {SetForegroundWindow(ui.hwnd);SetFocus(ui.hwnd);}
 }
-// Keep presentation settings independent of OS display topology and grants.
-void deskTick(bool screensChanged=false){
+// Publish only a display-set fingerprint and bit positions. A hot-plug
+// between opening a peer's editor and saving must not retarget that edit.
+static HubTrigger::DeviceScreens deviceScreens;
+static void scanDeviceScreens(){
+    deviceScreens=HubTrigger::DeviceScreens(HubTrigger::enumerate());
+    vector<MIDeskRect> screens;
+    for(const auto &s:deviceScreens.rows){
+        const RECT &r=s.bounds;
+        screens.push_back({int(r.left),int(r.top),int(r.right-r.left),int(r.bottom-r.top)});
+    }
+    mi_desk_screens(screens.data(),int(screens.size()));
+    mi_device_screen_count_sync(deviceScreens.count());
+}
+static void syncDeviceScreens(HubTrigger::Preferences &prefs,int field,Clock &retryAt){
+    const int local=deviceScreens.mask(prefs.selection());
+    const int desired=mi_device_sync(field,local,deviceScreens.context.c_str());
+    if(local<0 || desired<0 || desired==local){retryAt=0;return;}
+    const auto now=GetTickCount64();
+    if(now<retryAt)return;
+    auto context=deviceScreens.context;
+    scanDeviceScreens();
+    auto current=deviceScreens.mask(prefs.selection());
+    if(mi_device_sync(field,current,deviceScreens.context.c_str())!=desired ||
+       deviceScreens.context!=context || current!=local)return;
+    if(!deviceScreens.apply(prefs,desired)){retryAt=now+3000;return;}
+    mi_device_sync(field,deviceScreens.mask(prefs.selection()),deviceScreens.context.c_str());
+    if(field==MI_DEVICE_HANDOFF_SCREENS)HandoffResetGesture();
+    ui.recheckTrigger=true;ui.entered=0;
+    retryAt=0;
+}
+void deskTick(bool screensChanged=false,bool immediate=false){
     static Clock pollAt=0,scanAt=0;
     static bool inPrompt=false;
     auto now=GetTickCount64();
     if(screensChanged)scanAt=0;
+    if(immediate)pollAt=0;
     if(inPrompt || ui.share.root.empty() || ui.busy || ui.dragging || ui.dropping ||
        ui.down!=Nothing || now<pollAt || !IsWindowEnabled(ui.owner))return;
     pollAt=now+140;
     if(now>=scanAt){
         scanAt=now+5000;
-        vector<MIDeskRect> screens;
-        EnumDisplayMonitors(nullptr,nullptr,[](HMONITOR,HDC,LPRECT r,LPARAM ptr)->BOOL{
-            auto& list=*reinterpret_cast<vector<MIDeskRect>*>(ptr);
-            list.push_back({int(r->left),int(r->top),int(r->right-r->left),int(r->bottom-r->top)});
-            return TRUE;
-        },reinterpret_cast<LPARAM>(&screens));
-        mi_desk_screens(screens.data(),int(screens.size()));
+        scanDeviceScreens();
     }
+    static Clock nextScreen=0,nextHandoff=0,nextEdge=0;
+    syncDeviceScreens(trigger,MI_DEVICE_HUB_SCREENS,nextScreen);
+    syncDeviceScreens(handoffTrigger,MI_DEVICE_HANDOFF_SCREENS,nextHandoff);
+    mi_device_sync(MI_DEVICE_SHELF,int(ui.share.mode),"");
     constexpr int toCommon[]={0,4,2,1,3};
     constexpr unsigned fromCommon[]={0,3,2,4,1};
     MIDeskPrefs p{ui.prefs.order,ui.prefs.shelfUnits,trigger.sizeIndex(),
@@ -1780,22 +1809,34 @@ void deskTick(bool screensChanged=false){
             }
         }
         if(p.size!=trigger.sizeIndex() && trigger.applySize(p.size))ui.recheckTrigger=true;
+        static int failedShortcut=-1;
         if(p.shortcut>=0 && p.shortcut<int(std::size(fromCommon))){
             unsigned next=fromCommon[p.shortcut],previous=ui.shortcut;
             if(next!=previous){
                 changeShortcut(next);
-                if((shortcuts[next].key&&!ui.registered) || !save(L"HubShortcut",next))changeShortcut(previous);
-            }
+                if((shortcuts[next].key&&!ui.registered) || !save(L"HubShortcut",next)){
+                    changeShortcut(previous);
+                    if(failedShortcut!=p.shortcut)ClipHud_Handoff(L"无法使用同步快捷键，请检查占用",TRUE);
+                    failedShortcut=p.shortcut;
+                }else failedShortcut=-1;
+            }else if(ui.registered || !shortcuts[next].key)failedShortcut=-1;
         }
         HandoffDeskDwell(p.dwell);
+        MIDeskPrefs applied{ui.prefs.order,ui.prefs.shelfUnits,trigger.sizeIndex(),
+                            toCommon[ui.shortcut],HandoffDwell()};
+        mi_desk_ack_prefs(&applied);
     }
-    int hover=mi_desk_hover(ui.edge==Off?1:ui.edge==Top?0:int(ui.edge)+2);
+    int hover=mi_device_sync(MI_DEVICE_HOVER,ui.edge==Off?1:ui.edge==Top?0:int(ui.edge)+2,"");
     Edge next=hover==1?Off:hover>=3&&hover<=7?Edge(hover-2):Top;
-    if(next!=ui.edge && save(L"HubEdge",next)){
-        ui.edge=next;ui.lockout=true;ui.entered=0;ui.recheckTrigger=true;
+    if(hover<0 || next==ui.edge)nextEdge=0;
+    else if(now>=nextEdge){
+        if(save(L"HubEdge",next)){
+            ui.edge=next;ui.lockout=true;ui.entered=0;ui.recheckTrigger=true;
+            mi_device_sync(MI_DEVICE_HOVER,hover,"");
+        }else nextEdge=now+3000;
     }
     HandoffDeskTick();
-    if(!ui.visible && mi_desk_prompt()){
+    if(!immediate && !ui.visible && mi_desk_prompt()){
         inPrompt=true;
         HandoffDeskPrompt(ui.owner);
         inPrompt=false;
@@ -2078,6 +2119,13 @@ extern "C" const WCHAR *Hub_Shortcut(void) {
     if(!ui.hwnd)return L"工具台不可用";
     if(!shortcuts[ui.shortcut].key)return L"快捷键已关闭";
     return ui.registered?shortcuts[ui.shortcut].name:L"快捷键已占用，请重新选择";
+}
+extern "C" void Hub_SyncPreferences(void){if(ui.hwnd)deskTick(false,true);}
+extern "C" int Hub_PackedPort(const HubSnapshot *snapshot,int index){
+    if(!snapshot || index<0 || index>=snapshot->count || index>=8)return 0;
+    int kind=hubkey::family(*snapshot,index);
+    int family=kind==hubkey::DP?1:kind==hubkey::HDMI?2:kind==hubkey::USBC?3:0;
+    return (snapshot->ports[index].code&255)|(family<<8)|(hubkey::badge(*snapshot,index)<<16);
 }
 extern "C" void Hub_ChooseHotkey(HWND owner) {triggerMenu(owner,false);}
 extern "C" void Hub_ChooseEdge(HWND owner) {triggerMenu(owner,true);}

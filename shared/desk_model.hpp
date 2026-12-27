@@ -1,5 +1,7 @@
 #pragma once
 #include "desk.h"
+#include "desk_devices.hpp"
+#include "desk_labels.hpp"
 #include "hub_layout.h"
 #include "shelf_sync.hpp"
 #include <algorithm>
@@ -114,6 +116,7 @@ struct Document {
         for(int i=0;i<Fields;i++)values[i][0]=initial[i];
         values[Chord][1]=1;values[Hotkey][1]=3;
     }
+    int members()const{return ids[2].empty()?(ids[1].empty()?1:2):3;}
     int slot(const string &id)const {
         if(!id.empty())for(int i=0;i<3;i++)if(ids[i]==id)return i;
         return -1;
@@ -144,20 +147,36 @@ struct Document {
     }
 };
 
+struct Extension {
+    DeviceTable devices;
+    Labels labels;
+    void write(std::ostream& out)const{
+        out<<"P2";
+        devices.write(out);labels.write(out);
+    }
+    bool read(std::istream& in,int members){
+        string tag;
+        return (in>>tag) && tag=="P2" && devices.read(in,members) && labels.read(in,members);
+    }
+};
+
 struct Message {
     Node sender;
     string host;
     bool full=false;
     Document cfg;
+    Extension data{};
+    bool extended=false;
     string encode()const {
         std::ostringstream out;
         out.imbue(std::locale::classic());
         out<<"D1";sender.write(out);out<<' '<<std::quoted(host)<<' '<<full;
         if(full)cfg.write(out);
+        if(full && extended){out<<'\n';data.write(out);}
         return out.str();
     }
     bool decode(const string& raw){
-        if(raw.size()>8192)return false;
+        if(raw.size()>16384 || std::min(raw.size(),raw.find('\n'))>8192)return false;
         std::istringstream in(raw);
         in.imbue(std::locale::classic());
         string version;
@@ -165,6 +184,8 @@ struct Message {
            !(in>>std::quoted(host)>>full)||(!host.empty()&&!shelf::hexId(host)))return false;
         if(!full && !host.empty())return false;
         if(full && (!cfg.read(in)||cfg.ids[0]!=host||cfg.slot(sender.id)<0))return false;
+        extended=full && in.peek()=='\n';
+        if(extended && !data.read(in,cfg.members()))return false;
         return in.peek()==std::char_traits<char>::eof();
     }
 };
@@ -172,6 +193,7 @@ struct Message {
 struct Model {
     Node own;
     Document cfg;
+    Extension data;
     std::array<Node,3> peers{};
     std::array<Clock::time_point,3> seen{};
     int role=MI_DESK_UNSET;
@@ -239,7 +261,7 @@ struct Model {
         if(mode!=MI_DESK_FOLLOW)cfg.ids[0]=own.id;
         // A new sharing decision must start from this pairing's native
         // preferences or the new creator's seed, never a prior group's grant.
-        clipScope.clear();
+        clipScope.clear();data={};
         for(auto f:{ClipImage,ClipText,ClipFiles}){
             cfg.stamps[f]={};cfg.values[f]={1};
         }
@@ -255,7 +277,7 @@ struct Model {
     }
     string payload()const{
         if(!sharing())return {};
-        return Message{own,cfg.ids[0],!waiting(),cfg}.encode();
+        return Message{own,cfg.ids[0],!waiting(),cfg,data,true}.encode();
     }
     bool receive(const string& raw){
         Message msg;
@@ -308,6 +330,10 @@ struct Model {
         seen[from]=Clock::now();
         if(!(peers[from]==msg.sender)){peers[from]=msg.sender;touch();}
         if(!msg.full)return true;
+        if(msg.extended){
+            if(data.devices.merge(msg.data.devices,from))touch();
+            if(data.labels.merge(msg.data.labels))touch();
+        }
         // Lamport order and an installation-ID tie break converge without
         // comparing wall clocks. Concurrent edits to different fields survive.
         for(int i=0;i<Fields;i++)if(msg.cfg.stamps[i]>cfg.stamps[i]){

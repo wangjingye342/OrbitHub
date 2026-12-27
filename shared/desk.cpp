@@ -6,6 +6,7 @@
 #include <sys/stat.h>
 #endif
 #include "desk_model.hpp"
+#include "monocypher/monocypher.h"
 #include <atomic>
 #include <condition_variable>
 #include <filesystem>
@@ -24,6 +25,13 @@ struct Mirror {
     Value previous{},requested{};
     bool started=false,pending=false;
     Stamp applied{};
+    Clock::time_point retry{};
+    unsigned retries=0;
+    void ack(Value actual){
+        if(pending && actual==requested){
+            previous=actual;pending=false;
+        }
+    }
     bool poll(Model& m,Field f,Value& native){
         if(!m.editable())return false;
         const auto& stamp=m.cfg.stamps[f];
@@ -31,11 +39,21 @@ struct Mirror {
             m.set(f,native);
         previous=native;started=true;
         if(pending && native==requested)pending=false;
-        if(!stamp.first || stamp==applied)return false;
+        if(!stamp.first)return false;
+        if(stamp==applied){
+            if(!pending || Clock::now()<retry)return false;
+            // Registration and disk writes can fail temporarily. Retry an
+            // unacknowledged value without turning a fallback into an edit.
+            ++retries;
+            if(retries==1)++m.revision;
+        }else retries=0;
         applied=stamp;
         requested=m.cfg.values[f];
         pending=native!=requested;
-        if(pending)native=requested;
+        if(pending){
+            native=requested;
+            retry=Clock::now()+(retries==0 ? 3s : retries==1 ? 12s : 60s);
+        }
         return pending;
     }
 };
@@ -61,15 +79,15 @@ struct Engine {
         {Lock l(lock);stopping=true;++generation;cv.notify_all();}
         if(worker.joinable())worker.join();
         Lock l(lock);flush(true);key.clear();hint.clear();m=Model{};mirrors={};retrySave={};
-        peer.clear();peerScope.clear();
+        peer.clear();peerScope.clear();baseSaved.clear();extraSaved.clear();
         stopping=false;bound=false;prompted=false;onlineMask=0;saveError=false;
     }
     // Only validated preferences and display geometry go to this file.
     // No clipboard data, file paths, pairing secrets or system permissions.
-    bool save(){
+    string baseSaved,extraSaved;
+    fs::path extraFile()const{return file.parent_path()/"OrbitDevices.v1";}
+    static bool replaceFile(const fs::path& file,const string& contents){
         std::error_code error;
-        fs::create_directories(file.parent_path(),error);
-        if(error)return false;
         auto tmp=file;
         tmp+="."+shelf::randomId()+".tmp";
         std::ofstream out(tmp,std::ios::binary|std::ios::trunc);
@@ -77,6 +95,33 @@ struct Engine {
 #ifndef _WIN32
         chmod(tmp.c_str(),0600);
 #endif
+        out.write(contents.data(),contents.size());
+        out.close();
+        if(out.good()){
+#ifdef _WIN32
+            if(MoveFileExW(tmp.c_str(),file.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))return true;
+#else
+            fs::rename(tmp,file,error);
+            if(!error)return true;
+#endif
+        }
+        fs::remove(tmp,error);
+        return false;
+    }
+    static string roster(const Model& model){
+        std::ostringstream prefix;
+        prefix.imbue(std::locale::classic());
+        prefix<<"OrbitDevices1 "<<model.role<<' '<<model.own.id<<' '<<std::quoted(model.trust);
+        for(auto& id:model.cfg.ids)prefix<<' '<<std::quoted(id);
+        return prefix.str()+" ";
+    }
+    bool save(){
+        std::error_code error;
+        fs::create_directories(file.parent_path(),error);
+        if(error)return false;
+        // Keep the base 3.1 snapshot byte-compatible for rollback. A bad
+        // device cache must never discard the original pairing or roster.
+        std::ostringstream out;
         out.imbue(std::locale::classic());
         out<<"OrbitDesk1 "<<m.role<<' '<<std::quoted(m.trust)<<' '<<m.conflict;
         m.own.write(out);
@@ -92,17 +137,33 @@ struct Engine {
             for(const auto& id:m.rivals)out<<' '<<id;
         }
         if(!m.clipScope.empty())out<<" C1 "<<m.clipScope;
-        out.close();
-        if(out.good()){
-#ifdef _WIN32
-            if(MoveFileExW(tmp.c_str(),file.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))return true;
-#else
-            fs::rename(tmp,file,error);
-            if(!error)return true;
-#endif
+        std::ostringstream extra;
+        extra.imbue(std::locale::classic());
+        extra<<roster(m);m.data.write(extra);
+        auto base=out.str(),extension=extra.str();
+        if(!out.good() || !extra.good())return false;
+        bool changed=extension!=extraSaved;
+        if(changed && !replaceFile(extraFile(),extension))return false;
+        if(base!=baseSaved && !replaceFile(file,base)){
+            if(changed && !extraSaved.empty())replaceFile(extraFile(),extraSaved);
+            return false;
         }
-        fs::remove(tmp,error);
-        return false;
+        baseSaved=std::move(base);extraSaved=std::move(extension);
+        return true;
+    }
+    void restoreDevices(Model& model){
+        std::error_code ec;
+        const auto path=extraFile();
+        if(model.waiting() || fs::file_size(path,ec)>32768 || ec)return;
+        std::ifstream in(path,std::ios::binary);
+        in.imbue(std::locale::classic());
+        const auto tag=roster(model);
+        string prefix(tag.size(),' ');
+        Extension next;
+        if(in.read(prefix.data(),prefix.size()) && prefix==tag &&
+           next.read(in,model.cfg.members()) && in.peek()==std::char_traits<char>::eof()){
+            model.data=std::move(next);
+        }
     }
     void flush(bool force=false){
         if(!m.dirty || !m.initialized)return;
@@ -169,6 +230,7 @@ struct Engine {
         if(next.role==MI_DESK_FOLLOW && next.self()==0)next.cfg.ids={};
         else if(next.role!=MI_DESK_FOLLOW && next.self()!=0)return false;
         next.initialized=true;
+        restoreDevices(next);
         m=std::move(next);return true;
     }
     void session(){
@@ -190,7 +252,7 @@ struct Engine {
                 [&](const string& payload){
                     Lock l(lock);
                     if(current()){m.receive(payload);flush();}
-                }
+                },true
             };
             g.unlock();
             try{
@@ -260,7 +322,7 @@ struct Engine {
             // An invitation group can outlive a pairing. Forgetting or
             // replacing that pairing must not silently enroll the next one.
             if(m.clipScope.empty() && !key.empty()){
-                m.clipScope=peerScope.empty()?"-":peerScope;m.touch();
+                if(!peerScope.empty()){m.clipScope=peerScope;m.touch();}
             }else if(!m.clipScope.empty() && m.clipScope!="-" && m.clipScope!=peerScope){
                 m.clipScope="-";m.touch();
             }
@@ -306,7 +368,7 @@ int mi_desk_set_role(int role){
     if(!g.e.edit([&]{
         g.m.changeRole(role,id);
         if(g.m.sharing() && !id.empty())
-            g.m.clipScope=g.e.peerScope.empty()?"-":g.e.peerScope;
+            g.m.clipScope=g.e.peerScope;
         return true;
     }))return 0;
     g.e.mirrors={};g.e.session();
@@ -341,6 +403,7 @@ const char* mi_desk_status(){
     if(m.conflict)return "多台电脑创建了配置，请在其余电脑选择「加入并同步」";
     if(m.role==MI_DESK_UNSET)return "选择创建、加入或仅在本机使用";
     if(m.role==MI_DESK_LOCAL)return "仅本机 · 键鼠仍可独立切换";
+    for(auto& mirror:g.e.mirrors)if(mirror.pending && mirror.retries)return "部分设置尚未应用 · 正在重试";
     if(g.e.key.empty())return "请开启局域网联动或加入同一共享组";
     if(!g.e.bound)return "正在连接 · 若无响应请检查端口 47825";
     if(m.waiting())return "请在第一台电脑选择「创建配置」并保持在线";
@@ -425,20 +488,30 @@ int mi_desk_triggers(MIDeskTriggers* p){
     changed|=g.e.poll(Hotkey,p->directKey,&p->directMods);
     return changed;
 }
-int mi_desk_limit(int n){Guard g;g.e.poll(Limit,n);return n;}
-int mi_desk_hover(int n){
-    Guard g;
-    if(g.e.poll(Hover,n)){
-#ifdef _WIN32
-        bool unsupported=n==2;
-#else
-        bool unsupported=n>=3;
-#endif
-        if(unsupported){n=0;g.e.mirrors[Hover].requested={0};}
+void mi_desk_ack_prefs(const MIDeskPrefs *p){
+    if(!p)return;
+    Guard g;auto& mirrors=g.e.mirrors;
+    mirrors[Order].ack({int(p->order)});mirrors[Units].ack({p->units});
+    mirrors[Size].ack({p->size});mirrors[Shortcut].ack({p->shortcut});mirrors[Dwell].ack({p->dwell});
+}
+void mi_desk_ack_triggers(const MIDeskTriggers *p){
+    if(!p)return;
+    Guard g;auto& mirrors=g.e.mirrors;
+    if(g.m.get(Spatial)){
+        mirrors[Edge].ack({int(p->edge!=0)});mirrors[ChordEdge].ack({int(p->chordEdge!=0)});
     }
+    mirrors[Direct].ack({p->direct});
+    mirrors[desk::Chord].ack({p->chordKey,p->chordMods});
+    mirrors[Hotkey].ack({p->directKey,p->directMods});
+}
+static int scalarPref(Field f,int n){
+    Guard g;
+    if(g.e.poll(f,n))g.e.mirrors[f].ack({n});
     return n;
 }
-int mi_desk_collapse(int n){Guard g;g.e.poll(Collapse,n);return n;}
+int mi_desk_limit(int n){return scalarPref(Limit,n);}
+int mi_desk_hover(int n){return mi_device_sync(MI_DEVICE_HOVER,n,"");}
+int mi_desk_collapse(int n){return scalarPref(Collapse,n);}
 int mi_desk_clip_shared(const char *binding){
     Guard g;return g.e.clipShared(binding);
 }
@@ -465,4 +538,178 @@ int mi_desk_clip_toggle(int kind,int on,const char *binding){
     if(!g.e.clipShared(binding))return 1; // standalone, no change to the profile
     auto f=kind==1?ClipImage:kind==2?ClipText:ClipFiles;
     return g.e.edit([&]{return g.m.set(f,{on});});
+}
+
+// Device-scoped preferences use a closed list of numeric settings. No
+// arbitrary registry/defaults keys, paths or commands cross the network.
+namespace desk {
+static uint64_t fingerprint(const string& input){
+    uint64_t value=0;
+    crypto_blake2b(reinterpret_cast<uint8_t*>(&value),sizeof(value),
+                   reinterpret_cast<const uint8_t*>(input.data()),input.size());
+    return value?value:1;
+}
+static DeviceRow* localRow(Model& m){
+    int me=m.self();
+    if(!m.editable() || me<0)return nullptr;
+    auto& row=m.data.devices.rows[me];
+    if(!row.os){
+        row.incarnation=shelf::randomId();
+#ifdef _WIN32
+        row.os=1;
+#else
+        row.os=2;
+#endif
+        m.touch();
+    }
+    return &row;
+}
+static const DeviceRow* device(const Model& m,int slot){
+    if(!m.initialized || !range(slot,0,2) || m.cfg.ids[slot].empty())return nullptr;
+    auto& row=m.data.devices.rows[slot];
+    return row.os?&row:nullptr;
+}
+static uint64_t editToken(const Model& m,int slot,int field){
+    auto row=device(m,slot);
+    if(!row || !m.editable() || !DeviceRow::writable(field))return 0;
+    const auto& cell=row->cells[field];
+    if(cell.value<0 || row->hidden(field))return 0;
+    return fingerprint(m.cfg.ids[0]+m.cfg.ids[slot]+row->incarnation+":"+
+        std::to_string(field)+":"+std::to_string(cell.context)+":"+
+        std::to_string(cell.version)+":"+std::to_string(cell.writer));
+}
+
+static int report(Model& m,DeviceRow& row,int field,int actual,const char* context){
+    auto& cell=row.cells[field];
+    uint64_t scope=0;
+    if(actual!=-1){
+        if(!row.allowed(field,actual))return -1;
+        if(DeviceRow::contextual(field)){
+            if(!context || !*context || std::char_traits<char>::length(context)>32768)return -1;
+            // A registration-specific fingerprint of the ordered native
+            // screen IDs. Never send serial numbers or the native IDs.
+            scope=fingerprint(row.incarnation+context);
+        }
+    }
+    if(DeviceRow::contextual(field)){
+        // A display can be asleep or not yet enumerated at launch. Preserve
+        // queued edits until a native report establishes its actual identity.
+        if(actual<0){
+            if(!row.hidden(field)){row.unavailable|=1<<field;m.touch();}
+            return -1;
+        }
+        if(row.hidden(field)){row.unavailable&=~(1<<field);m.touch();}
+    }
+    if(cell.value!=actual && !cell.confirmed && cell.value>=0 && actual>=0 && scope==cell.context)
+        return cell.value; // durable local or remote edit awaiting native application
+    if(cell.context!=scope || cell.value!=actual){
+        // The hardware may have changed between a click and the next tick.
+        // Native hardware always owns this boundary, even for a pending edit.
+        if(!cell.assign(m.self(),actual,scope,true))return -1;
+        m.touch();
+    }else if(!cell.confirmed && actual>=0){
+        cell.confirmed=true;m.touch();
+    }
+    return actual;
+}
+}
+
+int mi_device_os(int slot){
+    Guard g;auto row=device(g.m,slot);return row?row->os:0;
+}
+int mi_device_get(int slot,int field){
+    Guard g;auto row=device(g.m,slot);
+    return row && range(field,0,MI_DEVICE_FIELDS-1) && !row->hidden(field)?row->cells[field].value:-1;
+}
+uint64_t mi_device_token(int slot,int field){
+    Guard g;return editToken(g.m,slot,field);
+}
+int mi_device_set(int slot,int field,int value,uint64_t token){
+    Guard g;
+    if(!token || token!=editToken(g.m,slot,field))return 0;
+    auto& row=g.m.data.devices.rows[slot];
+    if(!row.allowed(field,value))return 0;
+    auto& c=row.cells[field];
+    if(c.value==value)return 1;
+    return g.e.edit([&]{
+        if(!c.assign(g.m.self(),value,c.context,false))return false;
+        g.m.touch();return true;
+    });
+}
+int mi_device_pending(int slot){
+    Guard g;auto row=device(g.m,slot);return row && row->pending();
+}
+int mi_device_sync(int field,int local,const char *context){
+    if(!range(field,0,MI_DEVICE_FIELDS-1) || field==MI_DEVICE_PORT)return -1;
+    Guard g;auto row=localRow(g.m);
+    return row?report(g.m,*row,field,local,context):-1;
+}
+void mi_device_screen_count_sync(int count){
+    if(!range(count,0,16))count=0;
+    Guard g;auto row=localRow(g.m);
+    if(!row || (count && row->screens==count))return;
+    for(int f:{MI_DEVICE_HUB_SCREENS,MI_DEVICE_HANDOFF_SCREENS}){
+        report(g.m,*row,f,-1,"");
+        if(count && row->cells[f].value>=0)row->cells[f].assign(g.m.self(),-1,0,true);
+    }
+    if(count){row->screens=count;g.m.touch();}
+}
+int mi_device_screen_count(int slot){
+    Guard g;auto row=device(g.m,slot);return row?row->screens:0;
+}
+int mi_device_port_sync(int local,const char *context,const int *codes,int count){
+    std::array<int,16> next{};
+    string key;
+    if(local!=-1){
+        if(!codes || !range(count,1,16) || !context || !*context ||
+           std::char_traits<char>::length(context)>32000)return -1;
+        key=context;
+        for(int i=0;i<count;i++){
+            if(!codes[i])return -1;
+            next[i]=codes[i];
+        }
+        if(!DeviceRow::validPorts(next) || !range(local,0,255) ||
+           (local && std::none_of(next.begin(),next.end(),[=](int v){return (v&255)==local;})))return -1;
+        // Only actual VCP IDs identify the ports. Label edits can change
+        // a family's icon, number or order while the computer is offline.
+        std::array<int,16> ids{};
+        for(int i=0;i<count;++i)ids[i]=next[i]&255;
+        std::sort(ids.begin(),ids.begin()+count);
+        for(int i=0;i<count;++i)key+=":"+std::to_string(ids[i]);
+    }
+    Guard g;auto row=localRow(g.m);
+    if(!row)return -1;
+    if(local>=0 && row->ports!=next){row->ports=next;g.m.touch();}
+    return report(g.m,*row,MI_DEVICE_PORT,local,key.c_str());
+}
+int mi_device_port_code(int slot,int index){
+    Guard g;auto row=device(g.m,slot);
+    return row && !row->hidden(MI_DEVICE_PORT) && range(index,0,15)?row->ports[index]:0;
+}
+
+void mi_desk_label_screen(const char *model){
+    if(!model || !Labels::validScreen(model))return;
+    Guard g;
+    if(!g.m.sharing() || !g.m.editable() || g.m.trust.empty())return;
+    auto& labels=g.m.data.labels;
+    if(labels.screen==model)return;
+    labels={};labels.screen=model;g.m.touch();
+}
+int mi_desk_label_set(const char *model,int code,const char *title,const char *shortName){
+    if(!model || !title || !Labels::validScreen(model))return 0;
+    Guard g;
+    if(!g.m.sharing() || !g.m.editable() || g.m.trust.empty())return 0;
+    return g.e.edit([&]{
+        auto& labels=g.m.data.labels;
+        if(labels.screen!=model)labels={};
+        if(!labels.set(model,code,title,shortName?shortName:"",g.m.self()))return false;
+        g.m.touch();return true;
+    });
+}
+const char *mi_desk_label_get(const char *model,int code,int shortName){
+    Guard g;
+    string title,brief;
+    if(!model || !g.m.sharing() || !g.m.editable() || g.m.trust.empty() ||
+       !g.m.data.labels.get(model,code,title,brief))return "";
+    return copyText(shortName?brief:title);
 }

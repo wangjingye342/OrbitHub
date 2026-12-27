@@ -72,6 +72,13 @@ static MIDeskRoute route{1,2,2,1,1,2,1};
 static int keyboardModel,mouseTo,keyboardTo,mapped,routeSide,slot=0;
 static bool applyTriggers;
 static MIDeskTriggers triggers;
+static int defaults[3]={-1,-1,-1}, acknowledgements[3]={};
+extern "C" void mi_desk_ack_triggers(const MIDeskTriggers*){}
+extern "C" int mi_device_sync(int field,int actual,const char*){
+    assert(field>=0 && field<3);
+    if(defaults[field]==actual){++acknowledgements[field];defaults[field]=-1;}
+    return defaults[field]<0?actual:defaults[field];
+}
 extern "C" int mi_desk_self(){return slot;}
 extern "C" int mi_desk_member(int){return 1;}
 extern "C" MIDeskRoute mi_desk_probe_route(){return route;}
@@ -260,8 +267,21 @@ int main(){
     HandoffInit(win,WM_APP+14);
     assert(HandoffEdge()==Top && !HandoffChordEdge());
     HandoffDeskTick();assert(!HandoffEdge() && HandoffChordEdge());
+    // Remote manual direction edits must not arm a mapped gesture.
+    defaults[MI_DEVICE_EDGE]=Bottom;defaults[MI_DEVICE_CHORD_EDGE]=Right;
+    HandoffDeskTick();
+    assert(ctl.manualEdge==Bottom && ctl.manualChord==Right && !HandoffEdge());
+    assert(Options::unpack(raw).edge==Bottom && Options::unpack(raw).chordEdge==Right);
+    assert(acknowledgements[MI_DEVICE_EDGE]==1 && acknowledgements[MI_DEVICE_CHORD_EDGE]==1);
+    defaults[MI_DEVICE_EDGE]=Top;defaults[MI_DEVICE_CHORD_EDGE]=0;
+    HandoffDeskTick();
     mapped=0;applyTriggers=false;HandoffDeskTick();
     assert(HandoffEdge()==Top && !HandoffChordEdge() && !HandoffDirect());
+    defaults[MI_DEVICE_HANDOFF]=0;HandoffDeskTick();
+    assert(!HandoffEnabled() && acknowledgements[MI_DEVICE_HANDOFF]==1 && !Options::unpack(raw).enabled);
+    defaults[MI_DEVICE_HANDOFF]=1;HandoffDeskTick();
+    assert(HandoffEnabled() && acknowledgements[MI_DEVICE_HANDOFF]==2 && Options::unpack(raw).enabled);
+    assert(calls==10);
     rolePick=-1;HandoffDeskPrompt(win);assert(!roleWarnings);
     rolePick=0;HandoffDeskPrompt(win);assert(roleWarnings==1 && !ctl.recording);
     rolePick=2;HandoffDeskPrompt(win);assert(roleWarnings==1 && !ctl.recording);

@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cwchar>
 #include <iterator>
+#include <tuple>
 #include <set>
 #include <string>
 #include <vector>
@@ -30,6 +31,7 @@ struct Screen {
     HMONITOR monitor=nullptr;
     wstring source,name,info;
     Keys keys;
+    RECT bounds={};
     bool selected(const Keys &saved) const {
         for(const auto &k:keys)if(saved.count(k))return true;
         return false;
@@ -50,6 +52,7 @@ inline BOOL CALLBACK collect(HMONITOR mon,HDC,RECT*,LPARAM context) {
     item.monitor=mon;
     item.source=info.szDevice;
     const auto &r=info.rcMonitor;
+    item.bounds=r;
     item.info=std::to_wstring(r.right-r.left)+L" × "+std::to_wstring(r.bottom-r.top);
     if(info.dwFlags&MONITORINFOF_PRIMARY)item.info+=L" · 主屏";
     reinterpret_cast<vector<Screen>*>(context)->push_back(std::move(item));
@@ -387,6 +390,10 @@ public:
         }
         return true;
     }
+    const Keys& selection()const{return saved;}
+    bool applySelection(const Keys &keys){
+        return saved==keys || persist(Draft(true,index,keys,{}));
+    }
     void invalidate(){dirty=true;}
     bool allowed(HMONITOR mon) {
         if(!mon)return false;
@@ -424,6 +431,51 @@ public:
     bool chooseScreens(HWND owner) {
         invalidate();update();
         Draft d(true,index,saved,displays);d.handoff=handoff;return commit(owner,d);
+    }
+};
+
+// Device profiles use the screen-map order, never DISPLAY1 or an HMONITOR.
+// Only the owner translates that mask to its private stable display IDs.
+struct DeviceScreens {
+    vector<Screen> rows;
+    Keys ids;
+    std::string context;
+    explicit DeviceScreens(vector<Screen> screens={}):rows(std::move(screens)){
+        std::sort(rows.begin(),rows.end(),[](auto &a,auto &b){
+            auto key=[](const RECT &r){return std::make_tuple(r.left,r.top,r.right,r.bottom);};
+            return key(a.bounds)<key(b.bounds);
+        });
+        if(rows.empty() || rows.size()>16)return;
+        wstring identity;
+        for(size_t i=0;i<rows.size();++i){
+            auto &s=rows[i];
+            if(s.keys.empty() || (i && EqualRect(&s.bounds,&rows[i-1].bounds)))return;
+            identity+=L"[";
+            for(auto &k:s.keys){
+                if(k.empty() || !ids.insert(k).second)return;
+                identity+=std::to_wstring(k.size())+L":"+k;
+            }
+            identity+=L"]";
+        }
+        int n=WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,identity.c_str(),-1,nullptr,0,nullptr,nullptr);
+        if(n<=1)return;
+        context.resize(n);
+        if(!WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,identity.c_str(),-1,context.data(),n,nullptr,nullptr))
+            context.clear();
+        else context.pop_back();
+    }
+    int count()const{return context.empty()?0:int(rows.size());}
+    int mask(const Keys &selected)const{
+        if(!count() || !std::includes(ids.begin(),ids.end(),selected.begin(),selected.end()))return -1;
+        int value=0;
+        for(int i=0;i<count();++i)if(rows[i].selected(selected))value|=1<<i;
+        return value;
+    }
+    bool apply(Preferences &prefs,int value)const{
+        if(!count() || value<0 || unsigned(value)>=(1u<<count()) || mask(prefs.selection())<0)return false;
+        Keys next;
+        for(int i=0;i<count();++i)if(value&(1<<i))next.insert(rows[i].keys.begin(),rows[i].keys.end());
+        return prefs.applySelection(next);
     }
 };
 } // namespace HubTrigger

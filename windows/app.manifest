@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity type="win32" name="MonitorInput" version="3.1.2.0" processorArchitecture="*"/>
+  <assemblyIdentity type="win32" name="MonitorInput" version="3.2.0.0" processorArchitecture="*"/>
   <description>OrbitHub</description>
 
   <!-- 声明 DPI 感知。不声明的话 Windows 会把整个窗口按 150% 拉伸位图，

@@ -92,6 +92,20 @@ int main() {
     assert(!devices.allowed(monitor(1)) && devices.allowed(monitor(2)) && !devices.allowed(monitor(3)));
     assert(p.allowed(monitor(1)) && !p.allowed(monitor(2)));
     assert(prefs[screensKey]!=prefs[handoffScreensKey]);
+    // The editor uses map order, not the volatile Windows DISPLAY number.
+    auto list=live;
+    list[0].bounds={0,0,1440,900};list[1].bounds={0,-1080,1920,0};list[2].bounds={1440,0,2880,900};
+    DeviceScreens map(list);
+    assert(map.count()==3 && map.mask(p.selection())==6 && map.mask(devices.selection())==1);
+    assert(map.mask({})==0 && map.mask({L"DISCONNECTED"})==-1);
+    assert(!map.apply(p,8) && !map.apply(p,-1));
+    assert(map.apply(p,1) && p.selection()==Keys{L"PATH-B"} && map.apply(p,6));
+    canSave=false;assert(!map.apply(p,2) && map.mask(p.selection())==6);canSave=true;
+    std::swap(list[0].bounds,list[1].bounds);
+    DeviceScreens moved(list);assert(moved.context!=map.context && moved.mask(p.selection())==5);
+    list.pop_back();DeviceScreens unplugged(list);
+    assert(unplugged.mask(p.selection())==-1 && !unplugged.apply(p,1));
+    list[1].keys=list[0].keys;assert(DeviceScreens(list).count()==0);
     int before=scans;
     // Same model, different path. A changed handle or ordinal never grants access.
     live[0].keys={L"PATH-B"};live[1].keys={L"PATH-A"};

@@ -56,7 +56,7 @@ jobs:
           clang++ -std=c++17 -O2 -DMI_SHELF_TEST tests/shelf-sync.cpp shared/{shelf,shelf_store,shelf_sync}.cpp mono-test.o -o shelf-sync-test
           ./shelf-sync-test
           clang++ -std=c++17 -O2 -DMI_SHELF_TEST -c shared/{desk,shelf_store,shelf_sync}.cpp
-          for suite in desk-sync desk-model desk-api; do
+          for suite in desk-sync desk-model desk-api desk-labels desk-devices; do
             clang++ -std=c++17 -O2 -DMI_SHELF_TEST "tests/$suite.cpp" desk.o shelf_store.o shelf_sync.o mono-test.o -o "$suite"
             "./$suite"
           done
@@ -252,7 +252,7 @@ jobs:
           g++ -std=c++17 -O2 -static -DMI_SHELF_TEST tests/shelf-sync.cpp shared/{shelf,shelf_store,shelf_sync}.cpp mono-test.o -o shelf-sync-test.exe -lws2_32 -liphlpapi -lbcrypt -lole32 -lshell32 -luuid
           ./shelf-sync-test.exe
           g++ -static -std=c++17 -O2 -DMI_SHELF_TEST -c shared/{desk,shelf_store,shelf_sync}.cpp
-          for suite in desk-sync desk-model desk-api; do
+          for suite in desk-sync desk-model desk-api desk-labels desk-devices; do
             g++ -static -std=c++17 -O2 -DMI_SHELF_TEST "tests/$suite.cpp" desk.o shelf_store.o shelf_sync.o mono-test.o -o "$suite.exe" -lws2_32 -liphlpapi -lbcrypt -lole32 -lshell32 -luuid
             "./$suite.exe"
           done
