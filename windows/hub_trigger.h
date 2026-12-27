@@ -160,8 +160,8 @@ struct Draft {
     void paint(Gdiplus::Graphics &g,float scale) const {
         using namespace Gdiplus;
         using Glass::rgb;
-        auto ink=rgb(dark?0xf6f7fa:0x1d2026),sub=Glass::muted(dark),accent=Glass::accent(dark);
-        g.Clear(rgb(dark?0x202125:0xf4f5f8));
+        auto ink=rgb(dark?OrbitPalette::mainText:0x1d2026),sub=Glass::muted(dark),accent=Glass::accent(dark);
+        g.Clear(rgb(dark?OrbitPalette::panel:0xf4f5f8));
         g.SetSmoothingMode(SmoothingModeAntiAlias);
         g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
         g.ScaleTransform(scale,scale);
@@ -182,7 +182,7 @@ struct Draft {
         if(!enabled(count()+1))help=L"请至少选择一块屏幕，或选择「全部屏幕」。";
         label(help,
               hint,{21,39,width-42,22},sub);
-        Glass::flat(g,{18,top-2,width-36,float(step*count()+4)},11,rgb(dark?0x2c2d32:0xffffff));
+        Glass::flat(g,{18,top-2,width-36,float(step*count()+4)},11,rgb(dark?OrbitPalette::card:0xffffff));
         for(int i=0;i<count()+2;i++) {
             const bool over=hot==i;
             auto rect=box(i);

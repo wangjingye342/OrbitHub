@@ -1,0 +1,7 @@
+- insert:
+    - id: orbithub-voice
+      name: dsh-plugin-orbithub-voice
+      config:
+        # Absolute path to OrbitHub. Leave blank to disable.
+        executable: ''
+        includeTitles: false

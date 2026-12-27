@@ -5,6 +5,7 @@
 #include "hub_layout.h"
 #include "handoff.h"
 #include "desk.h"
+#include "agent_events.h"
 #ifdef __APPLE__
 #include "clip_png.h"
 #endif

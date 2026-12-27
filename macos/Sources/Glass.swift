@@ -50,6 +50,10 @@ enum OrbitMark {
 }
 
 struct Glass {
+    // The notch can soften its surface as it opens. Settings use the same
+    // paint at full opacity, independent of the desktop behind them.
+    static let panelRGB = 0x222429
+    static let moduleRGB = 0x292c32
     let dark: Bool
     var ink: NSColor { color(dark ? 0xf3f3f5 : 0x202125) }
     var sub: NSColor { color(dark ? 0xb1b3bb : 0x646870) }
@@ -110,6 +114,38 @@ struct Glass {
     }
 }
 
+// Scope the fixed palette to OrbitHub’s own settings surfaces. The status
+// item and system panels must still follow the user's chosen appearance.
+enum SettingsTheme {
+    static let glass = Glass(dark: true)
+    static let background = glass.color(Glass.panelRGB)
+    static let card = glass.color(Glass.moduleRGB)
+    static let sidebar = glass.color(0x191b20)
+    static let selection = glass.color(0x29384e)
+    static let accent = glass.color(0x8ec6ff)
+    static var increaseContrast: Bool { NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast }
+    static var border: NSColor { glass.color(0xffffff, increaseContrast ? 0.36 : 0.08) }
+    static var appearance: NSAppearance? {
+        NSAppearance(named: increaseContrast ? .accessibilityHighContrastDarkAqua : .darkAqua)
+    }
+
+    // Apply before first display, including when the panel is opened directly.
+    static func apply(to window: NSWindow) {
+        window.appearance = appearance
+        window.backgroundColor = background
+    }
+    static func alert() -> NSAlert {
+        let alert = NSAlert()
+        apply(to: alert.window)
+        return alert
+    }
+    static func menu() -> NSMenu {
+        let menu = NSMenu()
+        menu.appearance = appearance
+        return menu
+    }
+}
+
 // The sidebar and the compact tab strip use the same page IDs, buttons,
 // animated selection position and keyboard navigation.
 enum SettingsSection: Int, CaseIterable {
@@ -149,8 +185,8 @@ private final class TabButton: NSButton {
         } else { super.keyDown(with:event) }
     }
     override func draw(_ dirtyRect:NSRect) {
-        let g = Glass(dark:effectiveAppearance.bestMatch(from:[.aqua,.darkAqua]) == .darkAqua)
-        let tint = isCurrent ? g.accent : (sidebar ? g.ink : g.sub)
+        let g = SettingsTheme.glass
+        let tint = isCurrent ? SettingsTheme.accent : (sidebar ? g.ink : g.sub)
         let section = SettingsSection.allCases[tag]
         let attrs: [NSAttributedString.Key:Any] = [
             .font:font ?? NSFont.systemFont(ofSize:13), .foregroundColor:tint]
@@ -175,7 +211,6 @@ final class SettingsTabs: NSView {
     private var hover = -1
     private var area: NSTrackingArea?
     private(set) var selected = 0
-    private var glass: Glass { Glass(dark: effectiveAppearance.bestMatch(from:[.aqua,.darkAqua]) == .darkAqua) }
     override var acceptsFirstResponder: Bool { true }
     override var isFlipped: Bool { true }
 
@@ -247,7 +282,7 @@ final class SettingsTabs: NSView {
             button.needsDisplay = true
         }
         timer?.invalidate()
-        if !animate || !glass.motion || position == CGFloat(index) {
+        if !animate || !SettingsTheme.glass.motion || position == CGFloat(index) {
             position = CGFloat(index)
             needsDisplay = true
             return
@@ -263,7 +298,7 @@ final class SettingsTabs: NSView {
         RunLoop.main.add(t,forMode:.common)
     }
     override func draw(_ dirtyRect:NSRect) {
-        let g = glass
+        let g = SettingsTheme.glass
         let before = segment(CGFloat(SettingsSection.dividerIndex-1))
         let after = segment(CGFloat(SettingsSection.dividerIndex))
         let divider = sidebar
@@ -272,7 +307,7 @@ final class SettingsTabs: NSView {
         g.ink.withAlphaComponent(0.10).setFill()
         divider.fill()
         if hover>=0 && hover != selected { g.highlight(segment(CGFloat(hover))) }
-        g.flat(segment(position),8,g.accent.withAlphaComponent(g.dark ? 0.14 : 0.10))
+        g.flat(segment(position),8,SettingsTheme.selection,SettingsTheme.increaseContrast ? SettingsTheme.accent : nil)
         if window?.firstResponder === self {
             g.flat(segment(CGFloat(selected)).insetBy(dx:1,dy:1),9,.clear,.keyboardFocusIndicatorColor)
         }

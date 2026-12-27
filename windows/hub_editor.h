@@ -78,12 +78,12 @@ struct Draft {
     void paint(Graphics &g,float scale) const {
         g.SetSmoothingMode(SmoothingModeAntiAlias);
         g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
-        auto bg=rgb(dark?0x202125:0xf4f5f8);
-        auto ink=rgb(dark?0xf6f7fa:0x1d2026);
+        auto bg=rgb(dark?OrbitPalette::panel:0xf4f5f8);
+        auto ink=rgb(dark?OrbitPalette::mainText:0x1d2026);
         auto faint=Glass::muted(dark);
         auto secondary=rgb(dark?0x63666f:0xc0c3ca);
         auto accent=Glass::accent(dark);
-        auto card=rgb(dark?0x2c2d32:0xffffff);
+        auto card=rgb(dark?OrbitPalette::card:0xffffff);
         auto highlight=rgb(dark?0xffffff:0x0a1020,19);
         g.Clear(bg);
         g.ScaleTransform(scale,scale);
@@ -127,9 +127,10 @@ struct Draft {
             Glass::flat(g,r,8,rgb(active?0x243951:id?0x292b31:0x1b1c20),
                         active?rgb(0x78bdff):rgb(0xffffff,18));
             if(id) {
-                HubModules::sectionIcon(g,id,r.X+r.Width/2-8,69,active?rgb(0xb0d9ff):rgb(0x8ebffa),
+                const bool compact=r.Width<38 || id==MI_HUB_VOICE;
+                HubModules::sectionIcon(g,id,r.X+r.Width/2-8,compact?r.Y+r.Height/2-8:69,active?rgb(0xb0d9ff):rgb(0x8ebffa),
                                         rgb(active?0x243951:0x292b31));
-                if(r.Width>=38)text(moduleNames[id],slots>6?small:hint,RectF(r.X,86,r.Width,20),rgb(0xf1f3f7));
+                if(!compact)text(moduleNames[id],slots>6?small:hint,RectF(r.X,86,r.Width,20),rgb(0xf1f3f7));
             } else text(L"＋",body,r,rgb(0x999eac));
         }
         if(l.maxScroll>0)
@@ -154,7 +155,7 @@ struct Draft {
                     text(j==1?L"小":j==2?L"中":L"大",hint,r,shelf==j?ink:faint);
                 }
             }else{
-                text(!enabled?L"未添加":id==MI_HUB_DISPLAY?L"随接口数量调整":id==MI_HUB_CLIPBOARD?L"3 个图标":L"",hint,RectF(150,y,129,rowHeight),faint);
+                text(!enabled?L"未添加":id==MI_HUB_DISPLAY?L"随接口数量调整":id==MI_HUB_CLIPBOARD?L"3 个图标":id==MI_HUB_VOICE?L"1 个图标 · 仅本机":L"",hint,RectF(150,y,129,rowHeight),faint);
             }
             if(enabled)for(int dir=0;dir<2;++dir){
                 int command=(dir?DownBase:UpBase)+id;

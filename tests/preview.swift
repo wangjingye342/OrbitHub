@@ -3,6 +3,100 @@
 let app = NSApplication.shared
 precondition(mi_hdr_read(0) == -1 && mi_hdr_write(0, 1) == 0)
 
+// Synthetic hook metadata only. No real agent, speech, clipboard or user
+// preferences are accessed by this target.
+do {
+    func hook(_ values: [String:Any], _ agent:String = "codex", titles:Bool = true,
+              label:String = "") -> AgentVoiceEvent? {
+        AgentVoiceEvent.hook(agent, data:try! JSONSerialization.data(withJSONObject:values),
+                             label:label, titles:titles)
+    }
+    let complete:[String:Any] = ["hook_event_name":"Stop","session_id":"s1","turn_id":"t1",
+        "thread_title":"OrbitHub", "last_assistant_message":"PRIVATE", "prompt":"PRIVATE"]
+    let event = hook(complete)!
+    precondition(event.phrase(titles:true) == "Codex，OrbitHub，任务已完成")
+    precondition(hook(complete,titles:false)?.title == "")
+    precondition(hook(complete,label:"工作区")?.title == "工作区")
+    precondition(hook(["hook_event_name":"Stop","agent_id":"child"]) == nil)
+    precondition(hook(["hook_event_name":"SubagentStop"]) == nil)
+    precondition(hook(["hook_event_name":"Stop","stop_hook_active":true]) == nil)
+    precondition(hook(["hook_event_name":"Stop","error":"PRIVATE"]) == nil)
+    precondition(hook(["hook_event_name":"AfterAgent","prompt_response":"PRIVATE"],"gemini")?.title == "")
+    precondition(hook(["hook_event_name":"Notification","notification_type":"idle_prompt"],"claude") == nil)
+    let prompt = hook(["hook_event_name":"Notification","notification_type":"permission_prompt"],"claude")!
+    precondition(prompt.phrase(titles:false) == "Claude，需要你确认")
+    precondition(hook(["hook_event_name":"PermissionRequest"])?.event == .attention)
+    precondition(hook(["hook_event_name":"PermissionRequest","title":"PRIVATE"])?.title == "")
+    precondition(hook(["hook_event_name":"Notification","notification_type":"permission_prompt","title":"PRIVATE"],"claude")?.title == "")
+    precondition(hook(["hook_event_name":"Notification","notification_type":"ToolPermission"],"gemini")?.event == .attention)
+    precondition(hook(["hook_event_name":"AfterAgent","prompt_id":"g2"],"gemini")?.id == "g2")
+    precondition(hook(["hook_event_name":"Stop","session_title":"a\nb"])?.title == "")
+    precondition(hook(["hook_event_name":"StopFailure"],"claude")?.event == .failed)
+    var gravity:[String:Any] = ["hookEventName":"Stop","conversationId":"a","fullyIdle":false]
+    precondition(hook(gravity,"antigravity") == nil)
+    gravity["fullyIdle"] = true
+    gravity["rootConversationId"] = "b"
+    precondition(hook(gravity,"antigravity") == nil)
+    gravity["rootConversationId"] = "a"
+    gravity["terminationReason"] = "USER_CANCELED"
+    precondition(hook(gravity,"antigravity") == nil)
+    gravity["terminationReason"] = "MAX_INVOCATIONS"
+    precondition(hook(gravity,"antigravity")?.event == .failed)
+    gravity["terminationReason"] = "NO_TOOL_CALL"
+    precondition(hook(gravity,"antigravity")?.event == .complete)
+    precondition(AgentVoiceEvent(agent:"dsh",event:"failed",title:"<speak>PRIVATE</speak>")?.phrase(titles:true) == "DSH，任务失败")
+    precondition(AgentVoiceEvent(agent:"other",event:"complete") == nil)
+    precondition(AgentVoiceEvent(agent:"codex",event:"message") == nil)
+    precondition(AgentVoiceEvent.hook("codex",data:Data(count:AgentVoiceEvent.hookLimit+1),titles:true) == nil)
+    precondition(AgentVoiceCommand.example(path:"/A' B",agent:"gemini") == "'/A'\\'' B' --agent-hook gemini")
+    var recent = AgentVoiceRecent()
+    precondition(recent.accept(event,now:0) && !recent.accept(event,now:1))
+    precondition(recent.accept(hook(["hook_event_name":"Stop","session_id":"s1","turn_id":"t2"])!,now:1))
+    precondition(recent.accept(event,now:125))
+    let gravityTurn = hook(gravity,"antigravity")!
+    precondition(recent.accept(gravityTurn,now:126))
+    precondition(!recent.accept(AgentVoiceEvent(agent:"antigravity",event:"complete",id:"a:3")!,now:127))
+    precondition(recent.accept(gravityTurn,now:129))
+
+    let suite = "OrbitHub.AgentTest." + UUID().uuidString
+    let prefs = UserDefaults(suiteName:suite)!
+    defer { prefs.removePersistentDomain(forName:suite) }
+    var options = AgentVoicePreferences(defaults:prefs)
+    precondition(!options.enabled && !options.automatic && options.titles && options.attention)
+    precondition(!options.accepts(event))
+    options.enabled = true
+    options.attention = false
+    options.titles = false
+    options.automatic = true
+    options.save(prefs)
+    precondition(options.accepts(event) && !options.accepts(prompt))
+    precondition(AgentVoicePreferences(defaults:prefs) == options)
+
+    let fm = FileManager.default
+    let support = fm.temporaryDirectory.appendingPathComponent(suite,isDirectory:true)
+    try fm.createDirectory(at:support,withIntermediateDirectories:false)
+    defer { try? fm.removeItem(at:support) }
+    precondition(AgentVoiceInbox(receiver:false,support:support) == nil)
+    do {
+        let inbox = AgentVoiceInbox(receiver:true,support:support)!
+        precondition(inbox.send(event))
+        let folder = support.appendingPathComponent("OrbitHub/AgentEvents")
+        let entries = try fm.contentsOfDirectory(at:folder,includingPropertiesForKeys:nil)
+        let file = entries.first { $0.pathExtension == "json" }!
+        let info = try fm.attributesOfItem(atPath:file.path)
+        precondition((info[.posixPermissions] as? NSNumber)?.intValue == 0o600)
+        let encoded = try String(contentsOf:file,encoding:.utf8)
+        precondition(!encoded.contains("PRIVATE"))
+        precondition(inbox.take() == [event] && inbox.take().isEmpty && !fm.fileExists(atPath:file.path))
+        precondition(inbox.send(event) && inbox.take(now:Date(timeIntervalSinceNow:130)).isEmpty)
+        precondition(inbox.send(event) && inbox.take(discard:true).isEmpty && inbox.take().isEmpty)
+        try fm.createSymbolicLink(at:file,withDestinationURL:folder)
+        precondition(inbox.take().isEmpty && fm.fileExists(atPath:file.path))
+    }
+    precondition(AgentVoiceInbox(receiver:false,support:support) == nil)
+}
+print("Agent event privacy, hook parsing, persistence, deduplication and private inbox passed.")
+
 // A label can repeat. Choices must keep their original hardware indexes.
 do {
     let inputs = [InputSource(code:17,title:"HDMI"),InputSource(code:15,title:"DP"),
@@ -171,10 +265,50 @@ for (width, height, scale, expected) in [(2560,1080,1,true), (3840,1080,1,true),
 UserDefaults.standard.register(defaults:["SharedDisplay":"LHC907D","LinkEnabled":true])
 if let info = NSDictionary(contentsOfFile:"macos/Info.plist"),
    let version = info["OrbitHubReleaseVersion"] as? String { Link.version = version }
+// Change the host appearance, never the windows under test. The initial
+// open, live changes and independently opened panels must all stay dark.
+let originalAppearance = app.appearance
+app.appearance = NSAppearance(named:.aqua)
+func findControls<T:NSView>(_ view:NSView,_ type:T.Type) -> [T] {
+    if let found = view as? T { return [found] }
+    return view.subviews.flatMap { findControls($0,type) }
+}
+func checkDarkAppearance(_ appearance:NSAppearance?) {
+    precondition(appearance?.bestMatch(from:[.aqua,.darkAqua]) == .darkAqua)
+}
+func checkSettingsColor(_ color:NSColor?,_ hex:Int) {
+    guard let rgb = color?.usingColorSpace(.sRGB) else { preconditionFailure("Missing settings color") }
+    precondition(rgb.alphaComponent > 0.99 &&
+        abs(rgb.redComponent*255-CGFloat(hex >> 16)) < 3 &&
+        abs(rgb.greenComponent*255-CGFloat((hex >> 8)&255)) < 3 &&
+        abs(rgb.blueComponent*255-CGFloat(hex&255)) < 3)
+}
+func checkSettingsWindow(_ window:NSWindow, cards:Bool = true) {
+    checkDarkAppearance(window.appearance)
+    checkSettingsColor(window.backgroundColor,0x222429)
+    let content = window.contentView!
+    checkDarkAppearance(content.effectiveAppearance)
+    if cards {
+        let groups = findControls(content,CardView.self)
+        precondition(!groups.isEmpty)
+        for group in groups {
+            checkSettingsColor(NSColor(cgColor:group.layer!.backgroundColor!),0x292c32)
+        }
+    }
+    for field in findControls(content,ClosureField.self) { checkDarkAppearance(field.effectiveAppearance) }
+    for picker in findControls(content,ClosurePopUp.self) {
+        checkDarkAppearance(picker.effectiveAppearance)
+        checkDarkAppearance(picker.menu?.appearance)
+    }
+}
+checkSettingsColor(SettingsTheme.selection,0x29384e)
+checkSettingsColor(SettingsTheme.accent,0x8ec6ff)
+checkDarkAppearance(SettingsTheme.alert().window.appearance)
 let settings = SettingsWindowController()
 let previewHub = DesktopHub() // not started, no network listener or hotkey registration
 do {
     let menu = previewHub.statusMenu()
+    checkDarkAppearance(menu.appearance)
     precondition(menu.items.count == 4 && menu.items[2].action == nil)
     let commands = menu.items.filter { $0.action != nil }
     precondition(commands.map(\.title) == ["打开工具台", "设置…", "退出 OrbitHub"])
@@ -195,6 +329,8 @@ settings.localAddress = { "192.0.2.11" }
 settings.show()
 let window = app.windows.first { $0.title == "OrbitHub 设置" }!
 let content = window.contentView!
+checkSettingsWindow(window)
+precondition(content.isOpaque && app.effectiveAppearance.bestMatch(from:[.aqua,.darkAqua]) == .aqua)
 content.layoutSubtreeIfNeeded()
 window.displayIfNeeded()
 let bitmap = content.bitmapImageRepForCachingDisplay(in: content.bounds)!
@@ -216,13 +352,14 @@ let settingPages: [(SettingsSection,String,[String])] = [
     (.files,"files-settings",["剪贴板同步","同步图片","同步文本","同步文件","单张图片上限","同步状态",
                                "文件暂存区","同步范围","保留时间","暂存容量"]),
     (.hub,"hub-settings",["呼出方式","全局快捷键","悬停展开","模块布局","显示与排序","快捷入口","显示菜单栏图标"]),
-    (.general,"general-settings",["启动与权限","开机自动启动","系统权限","应用与更新","诊断与日志"])
+    (.general,"general-settings",["启动与权限","开机自动启动","系统权限","智能体语音播报","语音播报","自动识别本机任务","播报内容","等待确认时提醒","应用与更新","诊断与日志"])
 ]
 precondition(settingPages.map { $0.0 } == SettingsSection.allCases)
 for dark in [false,true] {
-    window.appearance = NSAppearance(named:dark ? .darkAqua : .aqua)
+    app.appearance = NSAppearance(named:dark ? .darkAqua : .aqua)
     for (section,filename,required) in settingPages {
         settings.show(section:section)
+        checkSettingsWindow(window)
         content.layoutSubtreeIfNeeded()
         window.displayIfNeeded()
         let labels = visibleLabels(content)
@@ -247,6 +384,40 @@ for dark in [false,true] {
         }
         if section == .hub { precondition(!labels.contains("设备与屏幕") && !labels.contains("剪贴板同步")) }
         if section == .general {
+            let buttons = allButtons(content)
+            let test = buttons.first { $0.title == "试听" }!
+            precondition(buttons.contains { $0.title == "接入智能体" })
+            func voiceControls(_ view:NSView) -> [NSControl] {
+                if let item = view as? ClosureToggle { return [item] }
+                if let item = view as? ClosurePopUp { return [item] }
+                return view.subviews.flatMap(voiceControls)
+            }
+            let controls = voiceControls(content)
+            let master = controls.first { $0.accessibilityLabel() == "语音播报" } as! ClosureToggle
+            let automatic = controls.first { $0.accessibilityLabel() == "自动识别本机任务" } as! ClosureToggle
+            let attention = controls.first { $0.accessibilityLabel() == "等待确认时提醒" } as! ClosureToggle
+            let mode = controls.first { $0.accessibilityLabel() == "播报内容" } as! ClosurePopUp
+            precondition(master.state == .off && !automatic.isEnabled && !attention.isEnabled)
+            master.onToggle?(true)
+            precondition(automatic.isEnabled && attention.isEnabled)
+            mode.onSelect?(1)
+            test.performClick(nil)
+            precondition(AgentVoice.shared.previewPhrase == "Codex，任务已完成")
+            automatic.onToggle?(true)
+            attention.onToggle?(false)
+            previewHub.setVoiceEnabled(false)
+            precondition(master.state == .off && !automatic.isEnabled && !attention.isEnabled)
+            previewHub.setVoiceEnabled(true)
+            precondition(master.state == .on && automatic.isEnabled && attention.isEnabled)
+            let retained = AgentVoice.shared.preferences
+            precondition(retained.automatic && !retained.titles && !retained.attention)
+            automatic.onToggle?(false)
+            attention.onToggle?(true)
+            mode.onSelect?(0)
+            test.performClick(nil)
+            precondition(AgentVoice.shared.previewPhrase == "Codex，OrbitHub，任务已完成")
+            master.onToggle?(false)
+            precondition(!AgentVoice.shared.preferences.enabled && !automatic.isEnabled)
             // Keep a direct way to quit even with the status item hidden.
             let quit = allButtons(content).first { $0.title == "退出 OrbitHub" }
             precondition(quit?.target === app && quit?.action == #selector(NSApplication.terminate(_:)))
@@ -256,6 +427,8 @@ for dark in [false,true] {
             precondition(permissionButton(content) != nil)
         }
         content.cacheDisplay(in:content.bounds,to:bitmap)
+        let rail = findControls(content,SettingsTabs.self).first!
+        checkSettingsColor(bitmap.colorAt(x:3,y:bitmap.pixelsHigh/2),rail.sidebar ? 0x191b20 : 0x222429)
         let suffix = dark ? "-dark" : ""
         try bitmap.representation(using:.png,properties:[:])!.write(to:URL(fileURLWithPath:"mac-\(filename)\(suffix).png"))
     }
@@ -263,11 +436,8 @@ for dark in [false,true] {
 // Route native controls through a preview-only edit sink. No HID access,
 // personal preferences, system clipboard or installed devices are needed.
 do {
-    func findControls<T:NSView>(_ view:NSView,_ type:T.Type) -> [T] {
-        if let found = view as? T { return [found] }
-        return view.subviews.flatMap { findControls($0,type) }
-    }
     func renderDevice(_ name:String,_ dark:Bool) throws {
+        checkSettingsWindow(window)
         content.layoutSubtreeIfNeeded()
         window.displayIfNeeded()
         content.cacheDisplay(in:content.bounds,to:bitmap)
@@ -276,7 +446,7 @@ do {
             to:URL(fileURLWithPath:"mac-device-\(name)\(suffix).png"))
     }
     for dark in [false,true] {
-        window.appearance = NSAppearance(named:dark ? .darkAqua : .aqua)
+        app.appearance = NSAppearance(named:dark ? .darkAqua : .aqua)
         settings.show(section:.link)
         content.layoutSubtreeIfNeeded()
         let rows = allButtons(content).filter { $0.title == "设置" }.sorted { $0.tag < $1.tag }
@@ -467,10 +637,12 @@ func permissionButton(_ view: NSView) -> NSButton? {
 }
 let linkButton = permissionButton(content)!
 precondition(!linkButton.visibleRect.isEmpty)
+app.appearance = NSAppearance(named:.aqua)
 linkButton.performClick(nil)
 window.close()
 let guide = app.windows.first { $0.title == "OrbitHub · 权限检查" }!
 let privacy = guide.contentView!
+checkSettingsWindow(guide)
 precondition(Permissions.reopenIfVisible())
 precondition(guide.contentView === privacy)
 func allButtons(_ view: NSView) -> [NSButton] {
@@ -503,11 +675,9 @@ for (dark, policy, canListen, filename) in [
 ] {
     Permissions.previewAccess = .init(policy: policy, canListen: canListen)
     precondition(Permissions.refreshIfVisible() && restartButton.isHidden == canListen)
-    guide.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
-    privacy.wantsLayer = true
-    privacy.effectiveAppearance.performAsCurrentDrawingAppearance {
-        privacy.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
-    }
+    app.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+    checkSettingsWindow(guide)
+    checkSettingsColor(NSColor(cgColor:privacy.layer!.backgroundColor!),0x222429)
     privacy.layoutSubtreeIfNeeded()
     guide.displayIfNeeded()
     let headings = visibleLabels(privacy)
@@ -538,7 +708,9 @@ do {
     let history = Permissions.History(defaults: defaults)
     Permissions.presentWelcome(installed: false, using: history)
     precondition(!guide.isVisible)
+    app.appearance = NSAppearance(named:.aqua)
     Permissions.presentWelcome(installed: true, using: history)
+    checkSettingsWindow(guide)
     precondition(guide.isVisible && guide.contentView === privacy)
     precondition(history.takeFailure(.files))
     Permissions.report(.files, using: history)
@@ -548,7 +720,8 @@ do {
     Permissions.report(.files, using: history)
     precondition(!guide.isVisible)
 }
-print("Permission panel in both appearances, refresh, reopen and dismissal passed.")
+app.appearance = originalAppearance
+print("Fixed dark settings and permission panel in both host appearances, refresh, reopen and dismissal passed.")
 
 // Synthetic status events only. Exercise the same non-activating panel used
 // by the menu bar app without starting clipboard or network monitoring.
@@ -565,7 +738,7 @@ do {
     let origin = ClipboardPose()
     let still = origin.sample(elapsed: 0, remaining: 0.01, motion: false)
     precondition(still.opacity == 1 && still.drop == 0)
-    for hz in [60, 120, 144, 240] {
+    for hz in [60, 120, 144, 160, 240] {
         var last = origin
         for elapsed in stride(from: 0.0, through: ClipboardPose.enter, by: 0.1 / Double(hz)) {
             let p = origin.sample(elapsed: elapsed, remaining: 1, motion: true)
@@ -589,10 +762,29 @@ func notifyHUD(_ token: UInt64, _ phase: Int32, _ kind: ClipboardKind, _ result:
 }
 notifyHUD(1, Int32(MI_CLIP_PREPARING), .text)
 notifyHUD(1, Int32(MI_CLIP_DONE), .text, Int32(MI_CLIP_SENT_TEXT))
-precondition(!app.windows.contains { $0.contentView is ClipboardPill && $0.isVisible })
+precondition(!app.windows.contains { $0.contentView is ClipboardStage && $0.isVisible })
 notifyHUD(2, Int32(MI_CLIP_DONE), .image, Int32(MI_CLIP_RECEIVED))
-let hudWindow = app.windows.first { $0.contentView is ClipboardPill }!
-let pill = hudWindow.contentView as! ClipboardPill
+let hudWindow = app.windows.first { $0.contentView is ClipboardStage }!
+let hudStage = hudWindow.contentView as! ClipboardStage
+let pill = hudStage.pill
+do {
+    // At 1x the old rounded window movement could only draw 13 positions.
+    // The stage should preserve all 26 samples without moving the panel.
+    let base = hudWindow.frame
+    var last: CGFloat = -13
+    for i in 0..<26 {
+        let pose = ClipboardPose().sample(elapsed:Double(i)/160,remaining:1,motion:true)
+        hudStage.apply(pose,interactive:false)
+        let shift = hudStage.layer!.sublayerTransform.m42
+        precondition(shift > last && abs(shift + pose.drop) < 0.00001)
+        precondition(hudWindow.frame == base)
+        last = shift
+    }
+    hudStage.apply(ClipboardPose(opacity:1,drop:4),interactive:true)
+    precondition(hudStage.layer!.sublayerTransform.m42 == 0 && pill.frame.minY == ClipboardPose.travel - 4)
+    hudStage.apply(ClipboardPose(opacity:1,drop:0),interactive:false)
+    precondition(hudStage.bounds.contains(pill.frame))
+}
 precondition(hudWindow.ignoresMouseEvents && !hudWindow.canBecomeMain && !hudWindow.canBecomeKey)
 precondition(hudWindow.styleMask.contains(.nonactivatingPanel))
 precondition(pill.notice?.message == "图片可粘贴")

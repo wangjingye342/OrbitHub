@@ -28,7 +28,7 @@ xcrun clang++ -std=c++17 -DMI_SHELF_TEST -O2 tests/shelf-sync.cpp shared/{shelf,
 for unit in wire pair clipboard handoff; do
     xcrun clang -c "shared/$unit.c" -o "$work/$unit.o"
 done
-for unit in shelf shelf_store shelf_sync desk; do
+for unit in shelf shelf_store shelf_sync desk agent_events; do
     xcrun clang++ -std=c++17 -c "shared/$unit.cpp" -o "$work/$unit.o"
 done
 xcrun clang -fobjc-arc -c macos/Sources/HDR.m -o "$work/HDR.o"
@@ -36,8 +36,8 @@ xcrun clang -c macos/handoff_hid.c -o "$work/handoff_hid.o"
 sed '/^let app = NSApplication.shared/,$d' macos/Sources/main.swift > "$work/main.swift"
 cat tests/preview.swift tests/mac-hub.swift >> "$work/main.swift"
 xcrun swiftc -D HUB_PREVIEW -import-objc-header shared/wire.h "$work"/*.o "$work/main.swift" \
-    macos/Sources/{DisplayMemory,Permissions,ClipboardItems,ImageClipboard,ClipboardHUD,Glass,Hub,Handoff,Settings,Update}.swift \
-    -lc++ -framework Carbon -framework ImageIO -framework Cocoa -framework IOKit -framework CoreGraphics -lz -o "$work/render"
+    macos/Sources/{DisplayMemory,Permissions,AgentVoice,ClipboardItems,ImageClipboard,ClipboardHUD,Glass,Hub,Handoff,Settings,Update}.swift \
+    -lc++ -lsqlite3 -framework AVFoundation -framework Carbon -framework ImageIO -framework Cocoa -framework IOKit -framework CoreGraphics -lz -o "$work/render"
 mkdir "$out/Previews"
 (cd "$out/Previews" && "$work/render")
 printf '\n已完成。未安装或启动应用。请先退出旧版，再打开新生成的 OrbitHub.app。\n%s\n' "$out"

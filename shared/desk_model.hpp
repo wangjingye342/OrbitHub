@@ -74,6 +74,22 @@ inline bool permutation(int n) {
     return n==123||n==132||n==213||n==231||n==312||n==321;
 }
 
+// The D1 profile (including the local rollback file) supports the original
+// five modules. Older clients reject the entire document on an unknown ID.
+// Keep voice visibility and position in the native preferences of each device.
+inline int sharedOrder(uint32_t native){
+    if(mi_hub_clean(native)!=native)return -1;
+    return int(mi_hub_index(native,MI_HUB_VOICE)<0?native:mi_hub_toggle(native,MI_HUB_VOICE));
+}
+inline uint32_t localOrder(uint32_t shared,uint32_t native){
+    int slot=mi_hub_index(native,MI_HUB_VOICE);
+    if(slot<0)return shared;
+    const int end=mi_hub_count(shared);
+    uint32_t withVoice=mi_hub_toggle(shared,MI_HUB_VOICE);
+    if(slot+1==mi_hub_count(native) || slot>=end)return withVoice;
+    return mi_hub_move(withVoice,MI_HUB_VOICE,slot-end);
+}
+
 enum Field { Count,Mouse,Keyboard,MouseMap,KeyMap,Spatial,Positions,Order,Units,
              Size,Shortcut,Dwell,Edge,ChordEdge,Direct,Chord,Hotkey,Limit,Hover,
              MasterMap,MXKeysMap,Collapse,ClipImage,ClipText,ClipFiles,Fields };
@@ -91,7 +107,7 @@ inline bool valid(Field f,const Value& v){
         case Collapse:case ClipImage:case ClipText:case ClipFiles:
         case Spatial:case Direct:return n==0||n==1;
         case Positions:for(int x:v)if(!range(x,-1000000,1000000))return false;return true;
-        case Order:return n>=0 && mi_hub_clean(uint32_t(n))==uint32_t(n);
+        case Order:return n>=0 && sharedOrder(uint32_t(n))==n;
         case Units:return range(n,1,3);
         case Size:case Dwell:return range(n,0,3);
         case Shortcut:case Edge:case ChordEdge:return range(n,0,4);
@@ -110,7 +126,7 @@ struct Document {
     std::array<Stamp,Fields> stamps{};
     uint64_t clock=0;
     Document() {
-        int initial[]={2,1,2,123,123,0,0,MI_HUB_DEFAULT_ORDER,2,1,0,1,0,0,1,0,14,30,0,
+        int initial[]={2,1,2,123,123,0,0,MI_HUB_LEGACY_ORDER,2,1,0,1,0,0,1,0,14,30,0,
                        123,123,1,1,1,1};
         static_assert(sizeof(initial)/sizeof(*initial)==Fields);
         for(int i=0;i<Fields;i++)values[i][0]=initial[i];

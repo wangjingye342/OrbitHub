@@ -109,8 +109,7 @@ static void DrawBtn(HDC dc, RECT rc, const WCHAR *text, BOOL primary, BOOL hot) 
                  : g_rb.th.accent;
         fg = g_rb.th.onAccent;
     } else {
-        bg = hot ? (g_rb.th.dark ? RGB(54, 76, 112) : RGB(232, 232, 236))
-                 : (g_rb.th.dark ? RGB(40, 56, 84) : RGB(240, 240, 244));
+        bg = hot ? RGB(52, 57, 66) : g_rb.th.card;
         fg = g_rb.th.textMain;
     }
     br = CreateSolidBrush(bg);
@@ -158,7 +157,7 @@ static void Paint(HWND h) {
     }
     SelectObject(dc, of);
 
-    // 输入框描边（EDIT 自己填背景，这里只补一圈边框，让白底不那么突兀）
+    // EDIT 自己填背景，这里只补一圈边框
     RECT er = { DIP(18) - 1, DIP(66) - 1, g_rb.w - DIP(18) + 1, DIP(66) + DIP(34) + 1 };
     HPEN fp = CreatePen(PS_SOLID, 1, g_rb.th.fieldBorder);
     HGDIOBJ op = SelectObject(dc, fp);

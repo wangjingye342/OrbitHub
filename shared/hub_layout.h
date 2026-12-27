@@ -8,9 +8,10 @@
 // bits. Zero is a valid, intentionally empty workspace. Never renumber IDs.
 enum {
     MI_HUB_SHELF = 1, MI_HUB_DISPLAY, MI_HUB_CLIPBOARD, MI_HUB_DEVICE,
-    MI_HUB_CAPACITY, MI_HUB_LAST = MI_HUB_CAPACITY
+    MI_HUB_CAPACITY, MI_HUB_VOICE, MI_HUB_LAST = MI_HUB_VOICE
 };
-#define MI_HUB_DEFAULT_ORDER 0x321u
+#define MI_HUB_LEGACY_ORDER 0x321u
+#define MI_HUB_DEFAULT_ORDER 0x6321u
 // Compact toolbar design tokens, in logical points before per-display scale.
 // Keep Win32 and AppKit in sync. See docs/design/OrbitHub.md.
 #define MI_HUB_BAR_HEIGHT 68
@@ -27,6 +28,7 @@ enum {
 // Dock controls always use one pitch, regardless of module or monitor.
 // A shelf page keeps three positions; an input group sizes to its ports.
 #define MI_HUB_PITCH 48
+#define MI_HUB_VOICE_WIDTH (MI_HUB_PITCH + 2 * MI_HUB_KEY_INSET)
 #define MI_HUB_UNIT 160
 #if MI_HUB_UNIT != (3 * MI_HUB_PITCH + 2 * MI_HUB_KEY_INSET)
 #error "Keep three dock positions in a shelf segment"
@@ -68,6 +70,12 @@ static inline uint32_t mi_hub_clean(uint32_t order) {
         seen |= 1u << id;
     }
     return order;
+}
+// Apply this only when loading local settings. Removing the voice button
+// deliberately recreates the old default, so persist the migration marker.
+static inline uint32_t mi_hub_upgrade_order(uint32_t order, int migrated) {
+    order=mi_hub_clean(order);
+    return !migrated && order==MI_HUB_LEGACY_ORDER ? MI_HUB_DEFAULT_ORDER : order;
 }
 static inline int mi_hub_count(uint32_t order) {
     int count = 0;
@@ -114,16 +122,20 @@ static inline int mi_hub_input_slots(int count) {
 static inline double mi_hub_width(MIHubLayout l, int index) {
     int id=mi_hub_id(l.order,index);
     if (id==MI_HUB_DISPLAY) return l.displayWidth;
+    if (id==MI_HUB_VOICE) return MI_HUB_VOICE_WIDTH;
     return MI_HUB_UNIT * (id==MI_HUB_SHELF ? l.shelfUnits : 1);
 }
 // Calculate the prefix in physical layout points. Only the shelf has
 // internal scroll stops. Extra empty slots preserve the existing add controls.
 static inline double mi_hub_prefix(MIHubLayout l,int cells) {
-    int display=mi_hub_index(l.order,MI_HUB_DISPLAY);
-    int shelf=mi_hub_index(l.order,MI_HUB_SHELF);
-    if(display>=0 && shelf>=0 && shelf<display)display+=l.shelfUnits-1;
-    double delta=display>=0 && display<cells ? l.displayWidth-MI_HUB_UNIT : 0;
-    return cells*MI_HUB_UNIT+delta;
+    double width=0;
+    for(int i=0;i<l.count && cells>0;++i) {
+        int span=mi_hub_id(l.order,i)==MI_HUB_SHELF ? l.shelfUnits : 1;
+        if(cells<span)break;
+        width+=mi_hub_width(l,i);
+        cells-=span;
+    }
+    return width+cells*MI_HUB_UNIT;
 }
 static inline double mi_hub_display_width(int inputs) {
     return mi_hub_input_slots(inputs)*MI_HUB_PITCH + 2*MI_HUB_KEY_INSET;
@@ -135,13 +147,21 @@ static inline MIHubLayout mi_hub_layout_sized(uint32_t order,int shelfUnits,doub
     l.inputs=inputs;
     l.displayWidth=displayWidth;
     l.count=mi_hub_count(l.order);
-    l.units=l.count+(mi_hub_index(l.order,MI_HUB_SHELF)>=0 ? l.shelfUnits-1 : 0);
+    const int hasShelf=mi_hub_index(l.order,MI_HUB_SHELF)>=0;
+    l.units=l.count+(hasShelf ? l.shelfUnits-1 : 0);
     l.visible=MI_HUB_MIN_UNITS;
-    while(l.visible<MI_HUB_MAX_UNITS && l.visible<l.units &&
-          MI_HUB_FIXED_WIDTH+mi_hub_prefix(l,l.visible+1)<=available*.72)++l.visible;
     double view=mi_hub_prefix(l,l.visible);
-    if(mi_hub_index(l.order,MI_HUB_SHELF)>=0 && view<l.shelfUnits*MI_HUB_UNIT)
+    if(hasShelf && view<l.shelfUnits*MI_HUB_UNIT)
         view=l.shelfUnits*MI_HUB_UNIT;
+    // Two single-key groups can make even four cells narrower than a
+    // large shelf. Keep the shelf accessible while honouring the growth cap.
+    while(l.visible<MI_HUB_MAX_UNITS && l.visible<l.units &&
+          MI_HUB_FIXED_WIDTH+view<=available*.72) {
+        double next=mi_hub_prefix(l,l.visible+1);
+        if(MI_HUB_FIXED_WIDTH+next>available*.72)break;
+        if(next>view)view=next;
+        ++l.visible;
+    }
     l.width=MI_HUB_FIXED_WIDTH+view;
     l.contentWidth=mi_hub_prefix(l,l.units);
     l.maxScroll=l.contentWidth>view ? l.contentWidth-view : 0;

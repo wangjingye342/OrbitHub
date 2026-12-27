@@ -10,22 +10,17 @@ private final class SettingsBackdrop: NSView {
     static let railWidth: CGFloat = 164
     var sidebar = false
     override var isFlipped: Bool { true }
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        needsDisplay = true
-    }
+    override var isOpaque: Bool { true }
     override func draw(_ dirtyRect: NSRect) {
-        let g = Glass(dark: effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua)
-        let opacity: CGFloat = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency ? 1 : 0.94
-        g.color(g.dark ? 0x202126 : 0xf5f6f8,opacity).setFill()
+        SettingsTheme.background.setFill()
         bounds.fill()
         if sidebar {
-            g.color(g.dark ? 0xe1eeff : 0x264e78,g.dark ? 0.032 : 0.041).setFill()
+            SettingsTheme.sidebar.setFill()
             NSRect(x:0,y:0,width:Self.railWidth,height:bounds.height).fill()
-            g.color(g.dark ? 0xffffff : 0x212530,0.055).setFill()
+            SettingsTheme.border.setFill()
             NSRect(x:Self.railWidth-1,y:0,width:1,height:bounds.height).fill()
         }
-        g.wordmark(at:NSPoint(x:28,y:28),suffix:sidebar ? "" : " 设置")
+        SettingsTheme.glass.wordmark(at:NSPoint(x:28,y:28),suffix:sidebar ? "" : " 设置")
     }
 }
 
@@ -44,7 +39,9 @@ final class CardView: NSView {
         wantsLayer = true
         layer?.cornerRadius = 12
         layer?.cornerCurve = .continuous
-        layer?.borderWidth = 0.5
+        layer?.borderWidth = SettingsTheme.increaseContrast ? 1 : 0.5
+        layer?.backgroundColor = SettingsTheme.card.cgColor
+        layer?.borderColor = SettingsTheme.border.cgColor
 
         stack.orientation = .vertical
         stack.alignment = .leading
@@ -58,21 +55,9 @@ final class CardView: NSView {
             stack.leadingAnchor.constraint(equalTo: leadingAnchor),
             stack.trailingAnchor.constraint(equalTo: trailingAnchor)
         ])
-        updateColors()
     }
 
     required init?(coder: NSCoder) { fatalError() }
-
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        updateColors()
-    }
-
-    private func updateColors() {
-        let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-        layer?.backgroundColor = NSColor(white:1,alpha:dark ? 0.062 : 0.86).cgColor
-        layer?.borderColor = NSColor(white:dark ? 1 : 0,alpha:dark ? 0.045 : 0.065).cgColor
-    }
 
     func addRow(_ row: NSView, divider: Bool = true) {
         if divider && !stack.arrangedSubviews.isEmpty {
@@ -182,6 +167,7 @@ final class ClosurePopUp: NSPopUpButton {
         font = NSFont.systemFont(ofSize: 12.5)
         controlSize = .regular
         addItems(withTitles:items)
+        menu?.appearance = SettingsTheme.appearance
         // A repeated custom title must never shift the hardware indexes.
         if numberOfItems != items.count {
             removeAllItems()
@@ -226,12 +212,12 @@ private final class HubLayoutPreview: NSView {
     var inputCount = 4
     override var isFlipped: Bool { true }
     override func draw(_ dirtyRect: NSRect) {
-        let g = Glass(dark: true)
+        let g = SettingsTheme.glass
         let layout = modules.geometry(available:1920,inputCount:inputCount)
         let count = layout.count + max(0,Int32(MI_HUB_MIN_UNITS)-layout.units)
         let extent = CGFloat(mi_hub_x(layout,count,0))-HubRail.leading
         let scale = (bounds.width-18)/extent
-        g.flat(bounds,15,g.color(0x141519))
+        g.flat(bounds,15,SettingsTheme.sidebar)
         for i in 0..<count {
             let item = HubModule(rawValue: mi_hub_id(layout.order,i))
             let x = CGFloat(mi_hub_x(layout,i,0))-HubRail.leading
@@ -241,8 +227,12 @@ private final class HubLayoutPreview: NSView {
                 g.color(0xffffff,0.14).setFill()
                 NSRect(x:area.minX,y:14,width:1,height:bounds.height-28).fill()
             }
+            if item == .voice {
+                HubVoiceGlyph.draw(at:CGPoint(x:area.midX,y:area.midY),scale:HubVoiceGlyph.editorScale,level:1,ink:SettingsTheme.accent)
+                continue
+            }
             let compact = area.width < 38
-            g.symbol(item?.symbol ?? "plus", NSRect(x:area.midX-9,y:compact ? area.midY-9 : 11,width:18,height:18),g.accent)
+            g.symbol(item?.symbol ?? "plus", NSRect(x:area.midX-9,y:compact ? area.midY-9 : 11,width:18,height:18),SettingsTheme.accent)
             if compact { continue }
             let style = NSMutableParagraphStyle()
             style.alignment = .center
@@ -279,6 +269,7 @@ final class HubLayoutEditor: NSObject, NSWindowDelegate {
         panel = NSPanel(contentRect: NSRect(x:0,y:0,width:468,height:height),
                         styleMask:[.titled,.closable],backing:.buffered,defer:false)
         super.init()
+        SettingsTheme.apply(to:panel)
         panel.title = "模块布局"
         preview.inputCount = inputCount
         panel.isReleasedWhenClosed = false
@@ -290,7 +281,7 @@ final class HubLayoutEditor: NSObject, NSWindowDelegate {
         background.boxType = .custom
         background.cornerRadius = 12
         background.borderWidth = 0
-        background.fillColor = .controlBackgroundColor
+        background.fillColor = SettingsTheme.card
         content.addSubview(background)
         hint.font = .systemFont(ofSize:11)
         hint.textColor = .secondaryLabelColor
@@ -306,7 +297,12 @@ final class HubLayoutEditor: NSObject, NSWindowDelegate {
             let view = NSView(frame:NSRect(x:18,y:0,width:432,height:48))
             content.addSubview(view)
             let symbol = NSImageView(frame:NSRect(x:15,y:14,width:20,height:20))
-            symbol.image = NSImage(systemSymbolName: module.symbol, accessibilityDescription:nil)
+            if module == .voice {
+                symbol.image = HubVoiceGlyph.template
+                symbol.imageScaling = .scaleNone
+            } else if let name = module.symbol {
+                symbol.image = NSImage(systemSymbolName:name,accessibilityDescription:nil)
+            }
             view.addSubview(symbol)
             let title = NSTextField(labelWithString:module.label)
             title.frame = NSRect(x:43,y:13,width:78,height:21)
@@ -365,7 +361,7 @@ final class HubLayoutEditor: NSObject, NSWindowDelegate {
             row.up.isHidden = !enabled
             row.down.isHidden = !enabled
             row.title.textColor = enabled ? .labelColor : .secondaryLabelColor
-            row.symbol.contentTintColor = enabled ? .controlAccentColor : .secondaryLabelColor
+            row.symbol.contentTintColor = enabled ? SettingsTheme.accent : .secondaryLabelColor
         }
         widthChoice.selectedSegment = Int(draft.shelfUnits)-1
         widthChoice.isHidden = !active.contains(.shelf)
@@ -414,6 +410,7 @@ private final class HandoffRecorder: NSObject, NSWindowDelegate {
     init(direct:Bool) {
         self.direct = direct
         super.init()
+        SettingsTheme.apply(to:panel)
         panel.title = direct ? "录制切换快捷键" : "录制触边按键"
         panel.isReleasedWhenClosed = false
         panel.delegate = self
@@ -529,9 +526,9 @@ struct DeskComputer {
     let member: Bool
     var sharing = true
 
-    func tint(_ g:Glass) -> NSColor {
-        let colors = g.dark ? [0x90ccff,0x76e4c5,0xcab2ff] : [0x126bbb,0x097463,0x734abc]
-        return g.color(colors[Int(slot)])
+    var tint: NSColor {
+        let colors = [SettingsTheme.accent,SettingsTheme.glass.color(0x76e4c5),SettingsTheme.glass.color(0xcab2ff)]
+        return colors[Int(slot)]
     }
     func caption(_ index:Int, in frame:NSRect) -> (name:String?,detail:String) {
         let code = screens.count > 1 ? letter + String(index+1) : letter
@@ -639,7 +636,7 @@ final class DeskMapView: NSView {
         return screens.map { frame(for:computer,screen:$0) }
     }
     override func draw(_ dirtyRect:NSRect) {
-        let g = Glass(dark:effectiveAppearance.bestMatch(from:[.aqua,.darkAqua]) == .darkAqua)
+        let g = SettingsTheme.glass
         let area = bounds.insetBy(dx:12,dy:4)
         g.flat(area,9,g.ink.withAlphaComponent(0.035))
         NSGraphicsContext.saveGraphicsState()
@@ -648,9 +645,9 @@ final class DeskMapView: NSView {
         for computer in computers.sorted(by:{ $0.slot != selection && $1.slot == selection }) {
             let frames = monitors(computer)
             let selected = selection == computer.slot
-            let tint = computer.tint(g)
+            let tint = computer.tint
             // Keep the small identifiers readable over their own tinted fills.
-            let detail = tint.blended(withFraction:g.dark ? 0.10 : 0.18,of:g.ink) ?? tint
+            let detail = tint.blended(withFraction:0.10,of:g.ink) ?? tint
             let live = !computer.sharing || computer.local || computer.online
             for (index,frame) in frames.enumerated() where frame.width > 4 && frame.height > 4 {
                 let box = frame.insetBy(dx:2,dy:2)
@@ -940,7 +937,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     private func invalidDisplayEdit(_ message:String = "显示器或端口已变化，请重新选择。") {
         reloadForExternalSync()
         guard let window, window.attachedSheet == nil else { return }
-        let alert = NSAlert()
+        let alert = SettingsTheme.alert()
         alert.messageText = "未保存更改"
         alert.informativeText = message
         alert.addButton(withTitle:"好")
@@ -969,6 +966,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
                          styleMask: [.titled, .closable],
                          backing: .buffered,
                          defer: false)
+        SettingsTheme.apply(to:w)
         w.title = "OrbitHub 设置"
         w.titlebarAppearsTransparent = true
         w.titleVisibility = .hidden
@@ -1014,14 +1012,9 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     // MARK: 根布局与自适应导航
 
     private func buildRoot(sidebar: Bool) -> NSView {
-        let effect = NSVisualEffectView()
-        effect.material = .underWindowBackground
-        effect.blendingMode = .behindWindow
-        effect.state = .active
-        let root = SettingsBackdrop(frame: effect.bounds)
+        let root = SettingsBackdrop(frame:.zero)
         root.sidebar = sidebar
         root.autoresizingMask = [.width, .height]
-        effect.addSubview(root)
 
         let seg = SettingsTabs(selected:selectedTab.rawValue,sidebar:sidebar)
         seg.translatesAutoresizingMaskIntoConstraints = false
@@ -1108,7 +1101,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             holder.trailingAnchor.constraint(equalTo: root.trailingAnchor),
             holder.bottomAnchor.constraint(equalTo: root.bottomAnchor)
         ])
-        return effect
+        return root
     }
 
     private func tabChanged(_ raw: Int) {
@@ -1438,7 +1431,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         guide.bezelStyle = .inline
         guide.controlSize = .small
         guide.isBordered = false
-        guide.contentTintColor = .linkColor
+        guide.contentTintColor = SettingsTheme.accent
         guide.toolTip = "检查网络、剪贴板、文件和键鼠权限"
         return guide
     }
@@ -1573,9 +1566,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         let row = NSView()
         let key = NSTextField(labelWithString:device.letter)
         key.font = .monospacedSystemFont(ofSize:11,weight:.semibold)
-        key.textColor = NSColor(name:nil) { appearance in
-            device.tint(Glass(dark:appearance.bestMatch(from:[.aqua,.darkAqua]) == .darkAqua))
-        }
+        key.textColor = device.tint
         let name = NSTextField(labelWithString:device.name)
         name.font = .systemFont(ofSize:12)
         name.lineBreakMode = .byTruncatingTail
@@ -1589,7 +1580,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         edit.tag = Int(device.slot)
         edit.bezelStyle = .inline
         edit.isBordered = false
-        edit.contentTintColor = .linkColor
+        edit.contentTintColor = SettingsTheme.accent
         edit.image = NSImage(systemSymbolName:"chevron.right",accessibilityDescription:nil)
         edit.imagePosition = .imageTrailing
         edit.setAccessibilityLabel("编辑 " + device.letter + " " + device.name + " 的专属设置")
@@ -1715,7 +1706,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             pick.identifier = NSUserInterfaceItemIdentifier("device-" + String(field))
             pick.isEnabled = option.token != 0
             pick.setAccessibilityLabel(title + " · " + summary)
-            let list = NSMenu()
+            let list = SettingsTheme.menu()
             list.autoenablesItems = false
             func add(_ name:String,_ value:Int32,_ selectedNow:Bool) {
                 let item = list.addItem(withTitle:name,action:#selector(selectDeviceScreen(_:)),keyEquivalent:"")
@@ -1938,7 +1929,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     }
     private func deskChanged(_ success:Int32) {
         if success == 0, let window, window.attachedSheet == nil {
-            let alert = NSAlert()
+            let alert = SettingsTheme.alert()
             alert.messageText = "暂时无法更改设置"
             alert.informativeText = String(validatingUTF8:mi_desk_status()) ?? "请检查设备连接，再试一次。"
             alert.beginSheetModal(for:window,completionHandler:nil)
@@ -1966,7 +1957,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             guard (0...1).contains(i) else { return }
             if mi_desk_set_count(Int32(i+2)) != 0 { self?.deskChanged(1); return }
             self?.refreshDesk()
-            let alert = NSAlert()
+            let alert = SettingsTheme.alert()
             alert.messageText = "暂时无法调整设备数量"
             alert.informativeText = "请先完成同步。如果第三台电脑已加入，需保留它的通道。"
             if let window = self?.window { alert.beginSheetModal(for:window,completionHandler:nil) }
@@ -2036,7 +2027,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         guard let hub else { return }
         let handoff = sender.tag == 1
         let selected = handoff ? hub.handoff.options.triggerScreens : hub.preferences.triggerScreens
-        let menu = NSMenu()
+        let menu = SettingsTheme.menu()
         menu.autoenablesItems = false
         let all = menu.addItem(withTitle:"全部显示器", action:#selector(changeTriggerScreen(_:)), keyEquivalent:"")
         all.target = self
@@ -2147,9 +2138,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             for device in computers {
                 let label = NSTextField(labelWithString:device.short)
                 label.font = .systemFont(ofSize:11,weight:.medium)
-                label.textColor = NSColor(name:nil) { appearance in
-                    device.tint(Glass(dark:appearance.bestMatch(from:[.aqua,.darkAqua]) == .darkAqua))
-                }
+                label.textColor = device.tint
                 label.toolTip = device.name
                 let value = kind == mouseKind ? device.channels.mouse : device.channels.keyboard
                 let picker = ClosurePopUp(items:["1","2","3"],selected:Int(value)-1)
@@ -2394,6 +2383,107 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 
     // MARK: 通用
 
+    private func addVoiceSettings(_ stack: NSStackView) {
+        let service = AgentVoice.shared
+        let options = service.preferences
+        addSectionHeader(stack, "智能体语音播报", scope: "仅本机")
+        let card = CardView()
+        let enabled = ClosureToggle(on: options.enabled)
+        let detect = ClosureToggle(on: options.automatic)
+        let attention = ClosureToggle(on: options.attention)
+        let status = NSTextField(wrappingLabelWithString: service.status)
+        status.font = .systemFont(ofSize:11)
+        status.textColor = .secondaryLabelColor
+        status.preferredMaxLayoutWidth = 275
+        service.onStatus = { [weak status, weak enabled, weak detect, weak attention, weak service] value in
+            status?.stringValue = value
+            guard let on = service?.preferences.enabled else { return }
+            enabled?.state = on ? .on : .off
+            detect?.isEnabled = on
+            attention?.isEnabled = on
+        }
+        enabled.onToggle = { [weak self] on in
+            if let hub = self?.hub { hub.setVoiceEnabled(on) }
+            else { service.update { $0.enabled = on } }
+        }
+        card.addRow(makeSettingRow(title:"语音播报", subtitleView:status, control:enabled))
+
+        detect.isEnabled = options.enabled
+        detect.onToggle = { on in service.update { $0.automatic = on } }
+        card.addRow(makeSettingRow(title:"自动识别本机任务",
+            subtitle:"仅查看 Codex 和 Antigravity 的任务状态与对话名，不读取正文。", control:detect))
+
+        let mode = ClosurePopUp(items:["智能体和对话名","仅智能体"],selected:options.titles ? 0 : 1)
+        mode.setAccessibilityLabel("播报内容")
+        mode.onSelect = { value in service.update { $0.titles = value == 0 } }
+        let test = button("试听", #selector(tryAgentVoice))
+        test.toolTip = "使用示例任务试听，不会启动自动识别"
+        let choice = NSStackView(views:[mode,test])
+        choice.spacing = 8
+        card.addRow(makeSettingRow(title:"播报内容",control:choice))
+        attention.isEnabled = options.enabled
+        attention.onToggle = { on in service.update { $0.attention = on } }
+        card.addRow(makeSettingRow(title:"等待确认时提醒",control:attention))
+        card.addRow(makeSettingRow(title:"其他接入方式",
+            subtitle:"通过事件命令接收智能体的完成、确认或失败通知。",
+            control:button("接入智能体", #selector(agentVoiceGuide))))
+        addFullWidth(stack,card)
+    }
+
+    @objc private func tryAgentVoice() { AgentVoice.shared.test() }
+
+    @objc private func agentVoiceGuide() {
+        guard let window, window.attachedSheet == nil, let path = Bundle.main.executableURL?.path else { return }
+        let alert = SettingsTheme.alert()
+        alert.messageText = "接入智能体"
+        alert.informativeText = "在对应应用的事件设置中使用命令。请保持 OrbitHub 运行。已自动识别的应用无需重复接入。"
+        let choices: [(String,String,String)] = [
+            ("Gemini CLI", "结束时使用 AfterAgent，工具授权使用 Notification。", "gemini"),
+            ("Claude Code", "结束时使用 Stop，等待确认时使用 PermissionRequest。", "claude"),
+            ("Codex", "结束时使用 Stop，等待确认时使用 PermissionRequest。", "codex"),
+            ("Antigravity", "任务结束时使用 Stop，子会话会自动忽略。", "antigravity"),
+            ("DSH", "下面是完成事件示例。自动接入请配置 DSH 适配器。", "dsh")
+        ]
+        let pick = ClosurePopUp(items:choices.map { $0.0 }, selected:0)
+        pick.setAccessibilityLabel("接入的智能体")
+        let hint = NSTextField(wrappingLabelWithString:"")
+        hint.font = .systemFont(ofSize:12)
+        let command = NSTextField(wrappingLabelWithString:"")
+        command.isSelectable = true
+        command.font = .monospacedSystemFont(ofSize:11,weight:.regular)
+        command.lineBreakMode = .byCharWrapping
+        command.setAccessibilityLabel("本机命令")
+        let stack = NSStackView(views:[pick,hint,command])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 8
+        for field in [hint,command] {
+            field.widthAnchor.constraint(equalToConstant:340).isActive = true
+            field.preferredMaxLayoutWidth = 340
+        }
+        pick.onSelect = { index in
+            let (_,note,agent) = choices[index]
+            hint.stringValue = note
+            command.stringValue = AgentVoiceCommand.example(path:path,agent:agent)
+        }
+        pick.onSelect?(0)
+        stack.frame.size = NSSize(width:340,height:max(124,stack.fittingSize.height+24))
+        alert.accessoryView = stack
+        alert.addButton(withTitle:"完成")
+        alert.addButton(withTitle:"复制命令")
+        alert.beginSheetModal(for:window) { result in
+            guard result == .alertSecondButtonReturn else { return }
+            #if !HUB_PREVIEW
+            // The executable path can contain a local user name. Don't relay it.
+            let item = NSPasteboardItem()
+            guard item.setString(command.stringValue,forType:.string),
+                  item.setData(Data(),forType:.init("org.nspasteboard.TransientType")) else { return }
+            NSPasteboard.general.prepareForNewContents(with:.currentHostOnly)
+            NSPasteboard.general.writeObjects([item])
+            #endif
+        }
+    }
+
     private func buildGeneralTab() -> NSView {
         let stack = makePageStack()
 
@@ -2408,7 +2498,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         autoToggle.onToggle = { [weak self, weak autoToggle] on in
             if let reason = Autostart.set(on) {
                 autoToggle?.state = Autostart.isEnabled ? .on : .off
-                let alert = NSAlert()
+                let alert = SettingsTheme.alert()
                 alert.messageText = "无法更改自动启动设置"
                 alert.informativeText = reason
                 alert.addButton(withTitle: "好")
@@ -2420,6 +2510,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         genCard.addRow(makeSettingRow(title: "开机自动启动", control: autoToggle))
         genCard.addRow(makeSettingRow(title:"系统权限",subtitle:"查看各项功能的授权状态。",control:permissionButton()))
         addFullWidth(stack,genCard)
+        addVoiceSettings(stack)
         let quit = button("退出 OrbitHub", #selector(NSApplication.terminate(_:)))
         quit.target = NSApp
         addSectionHeader(stack, "应用与更新", action: quit)
@@ -2747,7 +2838,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     }
 
     @objc private func resetCode() {
-        let a = NSAlert()
+        let a = SettingsTheme.alert()
         a.messageText = "忘记此电脑？"
         a.informativeText = "这会同时关闭联动。重新开启后会自动发现附近设备。"
         a.addButton(withTitle: "取消")
@@ -2794,7 +2885,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
                     }
                     return
                 }
-                let alert = NSAlert()
+                let alert = SettingsTheme.alert()
                 alert.messageText = "发现新版本 v\(info.version)"
                 alert.informativeText = "当前版本 v\(Update.currentVersion)。下载并校验通过后，OrbitHub 将自动更新并重启。"
                 alert.addButton(withTitle: "下载并安装")
@@ -2806,7 +2897,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
                 NSApp.terminate(nil)
             } catch {
                 guard installing || self.window === origin else { return }
-                let alert = NSAlert()
+                let alert = SettingsTheme.alert()
                 alert.messageText = installing ? "更新失败" : "无法检查更新"
                 alert.informativeText = error.localizedDescription
                 alert.addButton(withTitle: "好")

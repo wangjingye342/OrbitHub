@@ -2,6 +2,7 @@
 // Logical units throughout. All geometry is scaled once at the window boundary.
 #include <gdiplus.h>
 #include <cmath>
+#include "ui_theme.h"
 namespace Glass {
 using namespace Gdiplus;
 // Only unscaled low-height ultrawide desktops need a readability boost.
@@ -41,10 +42,10 @@ inline void flat(Graphics &g,RectF r,float radius,Color fill,Color edge=Color(0,
     SolidBrush brush(fill); g.FillPath(&brush,&p);
     if(edge.GetA()){ Pen pen(edge,1);g.DrawPath(&pen,&p); }
 }
-inline Color muted(bool dark) { return rgb(dark?0xb1b3bb:0x646870); }
-inline Color accent(bool dark) { return rgb(dark?0x86baff:0x145cb6); }
+inline Color muted(bool dark) { return rgb(dark?OrbitPalette::hint:0x646870); }
+inline Color accent(bool dark) { return rgb(dark?OrbitPalette::selectedText:0x145cb6); }
 inline void background(Graphics &g,RectF r,float radius,bool dark,bool translucent) {
-    flat(g,r,radius,rgb(dark?0x202125:0xf5f5f7,translucent?248:255),
+    flat(g,r,radius,rgb(dark?OrbitPalette::panel:0xf5f5f7,translucent?248:255),
          rgb(dark?0xffffff:0x101014,dark?37:24));
 }
 inline void glass(Graphics &g,RectF r,float rad,bool dark,float hover=0) {
@@ -53,7 +54,7 @@ inline void glass(Graphics &g,RectF r,float rad,bool dark,float hover=0) {
     if(!dark && hover>0) flat(g,r,rad,rgb(0x13151a,(BYTE)(hover*12)));
 }
 inline void track(Graphics &g,RectF r,bool dark) {
-    flat(g,r,10,rgb(dark?0x16171a:0xe7e8ec));
+    flat(g,r,10,rgb(dark?OrbitPalette::rail:0xe7e8ec));
 }
 inline void slider(Graphics &g,RectF r,bool dark) {
     flat(g,r,7,rgb(dark?0x3c3d42:0xffffff),rgb(0x101014,14));

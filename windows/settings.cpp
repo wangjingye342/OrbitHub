@@ -29,6 +29,18 @@ using namespace Gdiplus;
 #endif
 typedef HRESULT (WINAPI *PFN_DwmSet2)(HWND, DWORD, LPCVOID, DWORD);
 
+static void applySettingsFrame(HWND h,BOOL dark) {
+    if(HMODULE dw=LoadLibraryW(L"dwmapi.dll")){
+        auto set=(PFN_DwmSet2)GetProcAddress(dw,"DwmSetWindowAttribute");
+        if(set){
+            DWORD corner=2;
+            set(h,DWMWA_WINDOW_CORNER_PREFERENCE,&corner,sizeof(corner));
+            set(h,DWMWA_USE_IMMERSIVE_DARK_MODE,&dark,sizeof(dark));
+        }
+        FreeLibrary(dw);
+    }
+}
+
 // ---------------- 布局常量（DIP） ----------------
 static const int SET_W      = 760;
 static const int RAIL_W     = 186;
@@ -254,7 +266,7 @@ static void drawSwitch(Graphics &g, RECT r, BOOL on,float amount,BOOL enabled) {
 static void drawCard(Graphics &g, int topY, int botY) {
     if (botY <= topY) return;
     RectF card(CARD_X, (REAL)topY, CARD_W, (REAL)(botY - topY));
-    Glass::flat(g,card,12,Glass::rgb(g_set.th.dark?0x292c32:0xffffff),
+    Glass::flat(g,card,12,Glass::rgb(g_set.th.dark?OrbitPalette::card:0xffffff),
                 Glass::rgb(g_set.th.dark?0xffffff:0x1a2638,g_set.th.dark?13:21));
 }
 
@@ -332,14 +344,14 @@ static void drawSettings(Graphics &g,int W,int H,float sc) {
 
     g.ScaleTransform(sc, sc);
     const bool dark=g_set.th.dark;
-    const Color main=Glass::rgb(dark?0xf3f5f8:0x1c2230);
-    const Color sub=Glass::rgb(dark?0xc6cad2:0x475265);
-    const Color hint=Glass::rgb(dark?0xaeb5c0:0x596479);
-    const Color selected=Glass::rgb(dark?0x8ec6ff:0x0758b2);
+    const Color main=Glass::rgb(dark?OrbitPalette::mainText:0x1c2230);
+    const Color sub=Glass::rgb(dark?OrbitPalette::secondary:0x475265);
+    const Color hint=Glass::rgb(dark?OrbitPalette::hint:0x596479);
+    const Color selected=Glass::rgb(dark?OrbitPalette::selectedText:0x0758b2);
     const Color hover=Glass::rgb(dark?0xffffff:0x162b4e,dark?13:11);
     const float height=H/sc;
-    g.Clear(Glass::rgb(dark?0x1e2025:0xf7f8fa));
-    SolidBrush rail(Glass::rgb(dark?0x17191e:0xedf0f5));
+    g.Clear(Glass::rgb(dark?OrbitPalette::panel:0xf7f8fa));
+    SolidBrush rail(Glass::rgb(dark?OrbitPalette::rail:0xedf0f5));
     g.FillRectangle(&rail,0.f,0.f,(REAL)RAIL_W,height);
     Pen split(Glass::rgb(dark?0xffffff:0x071828,dark?18:22),1/sc);
     g.DrawLine(&split,(REAL)RAIL_W,0.f,(REAL)RAIL_W,height);
@@ -399,7 +411,7 @@ static void drawSettings(Graphics &g,int W,int H,float sc) {
         const float line=(tabItemDip(3).GetBottom()+tabItemDip(4).Y)*.5f;
         g.DrawLine(&split,23.f,line,float(RAIL_W-23),line);
         const RectF marker=tabItemDip(g_set.tabPosition);
-        Glass::flat(g,marker,9,Glass::rgb(dark?0x29384e:0xd9e7fc));
+        Glass::flat(g,marker,9,Glass::rgb(dark?OrbitPalette::selection:0xd9e7fc));
         for(int t=0;t<TAB_COUNT;t++){
             auto ir=tabItemDip(t);
             bool sel=t==g_set.tab;
@@ -948,20 +960,7 @@ void SettingsShow(HWND owner, const SetRow *rows, int n, SetActionFn fn, int ini
                              GetModuleHandleW(NULL), NULL);
     if (!h) { g_set.used = FALSE; return; }
 
-    {
-        HMODULE dw = LoadLibraryW(L"dwmapi.dll");
-        if (dw) {
-            PFN_DwmSet2 set = (PFN_DwmSet2)GetProcAddress(dw, "DwmSetWindowAttribute");
-            if (set) {
-                DWORD corner = 2;
-                set(h, DWMWA_WINDOW_CORNER_PREFERENCE, &corner, sizeof(corner));
-                BOOL dk = g_set.th.dark;
-                set(h, DWMWA_USE_IMMERSIVE_DARK_MODE, &dk, sizeof(dk));
-            }
-            FreeLibrary(dw);
-        }
-    }
-
+    applySettingsFrame(h,g_set.th.dark);
     ShowWindow(h, SW_SHOW);
     SetForegroundWindow(h);
     SetFocus(h);
@@ -1079,9 +1078,9 @@ static void drawPicker(Graphics &g,float sc) {
     g.SetPixelOffsetMode(PixelOffsetModeHalf);
     g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
     const bool dark=g_pick.th.dark;
-    const Color main=Glass::rgb(dark?0xf3f5f8:0x1c2230);
-    const Color accent=Glass::rgb(dark?0x8ec6ff:0x0758b2);
-    g.Clear(Glass::rgb(dark?0x22252b:0xf7f8fa));
+    const Color main=Glass::rgb(dark?OrbitPalette::mainText:0x1c2230);
+    const Color accent=Glass::rgb(dark?OrbitPalette::selectedText:0x0758b2);
+    g.Clear(Glass::rgb(dark?OrbitPalette::panel:0xf7f8fa));
     g.ScaleTransform(sc,sc);
     const WCHAR *fam=L"Microsoft YaHei UI";
     { FontFamily ff(fam); if (!ff.IsAvailable()) fam=L"Segoe UI"; }
@@ -1101,7 +1100,7 @@ static void drawPicker(Graphics &g,float sc) {
         float y=46.f+i*34.f;
         bool on=i==g_pick.sel;
         RectF choice(9,y+1,PICK_W-18,32);
-        if(on) Glass::flat(g,choice,10,Glass::rgb(0xffffff,dark?23:255));
+        if(on) Glass::flat(g,choice,10,Glass::rgb(dark?OrbitPalette::selection:0xffffff));
         if(i==g_pick.hover)
             Glass::flat(g,choice,10,Glass::rgb(dark?0xffffff:0x0a315d,i==g_pick.pressed?31:17));
         Text2(g,g_pick.items[i],&row,RectF(18,y,238,34),on?accent:main,StringAlignmentNear);
@@ -1267,20 +1266,7 @@ int PickBox(HWND owner, const WCHAR *title, const WCHAR *const *items, int n, in
                              owner, NULL, GetModuleHandleW(NULL), NULL);
     if (!h) {g_pick.used=FALSE; return -1;}
 
-    {
-        HMODULE dw = LoadLibraryW(L"dwmapi.dll");
-        if (dw) {
-            PFN_DwmSet2 set = (PFN_DwmSet2)GetProcAddress(dw, "DwmSetWindowAttribute");
-            if (set) {
-                DWORD corner = 2;
-                set(h, DWMWA_WINDOW_CORNER_PREFERENCE, &corner, sizeof(corner));
-                BOOL dk = g_pick.th.dark;
-                set(h, DWMWA_USE_IMMERSIVE_DARK_MODE, &dk, sizeof(dk));
-            }
-            FreeLibrary(dw);
-        }
-    }
-
+    applySettingsFrame(h,g_pick.th.dark);
     ShowWindow(h, SW_SHOW);
     SetForegroundWindow(h);
     SetFocus(h);

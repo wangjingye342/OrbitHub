@@ -32,6 +32,7 @@ jobs:
         run: |
           clang tests/wire.c shared/wire.c -o wire-test
           python3 tests/check_wire.py ./wire-test
+          python3 tests/agent-events.py
           clang -std=c11 -O2 tests/hub-layout.c -o hub-layout
           ./hub-layout
           clang -std=c11 -O2 tests/handoff.c shared/handoff.c -o handoff-test
@@ -93,11 +94,11 @@ jobs:
           clang -fobjc-arc -c macos/Sources/HDR.m -o "$tmp/HDR.o"
           clang -c shared/pair.c -o "$tmp/pair.o"
           clang -c shared/monocypher/monocypher.c -o "$tmp/monocypher.o"
-          for file in shelf shelf_sync shelf_store desk; do
+          for file in shelf shelf_sync shelf_store desk agent_events; do
             clang++ -std=c++17 -c "shared/$file.cpp" -o "$tmp/$file.o"
           done
           swiftc -D HUB_PREVIEW -import-objc-header shared/wire.h "$tmp"/*.o "$tmp/main.swift" \
-            macos/Sources/{DisplayMemory,Permissions,ClipboardItems,ImageClipboard,ClipboardHUD,Glass,Hub,Handoff,Settings,Update}.swift -lc++ -framework Carbon -framework ImageIO -framework Cocoa -framework IOKit -framework CoreGraphics -lz -o "$tmp/render"
+            macos/Sources/{DisplayMemory,Permissions,AgentVoice,ClipboardItems,ImageClipboard,ClipboardHUD,Glass,Hub,Handoff,Settings,Update}.swift -lc++ -lsqlite3 -framework AVFoundation -framework Carbon -framework ImageIO -framework Cocoa -framework IOKit -framework CoreGraphics -lz -o "$tmp/render"
           "$tmp/render"
       - uses: actions/upload-artifact@v4
         if: always() && !cancelled()
@@ -265,6 +266,11 @@ jobs:
           (cd windows && windres app.rc -O coff -o ../hub-test.res)
           g++ -std=c++17 -O2 -static tests/hub.cpp hub-test.res -o hub-test.exe -lgdiplus -lgdi32 -luser32 -lshell32 -lole32 -luuid -ladvapi32 -lcomdlg32
           ./hub-test.exe
+      - name: Check agent notifications with synthetic events
+        run: |
+          set -euo pipefail
+          g++ -std=c++17 -O2 -static tests/agent-voice.cpp shared/agent_events.cpp -o voice-test.exe -lsapi -lole32 -luuid -lshell32 -luser32 -ladvapi32 -lruntimeobject
+          ./voice-test.exe
       - name: Test Windows update channels
         run: |
           set -euo pipefail
@@ -277,6 +283,8 @@ jobs:
           python tests/check_wire.py ./wire-test.exe
           if ($LASTEXITCODE) { exit 1 }
           python tests/clipboard.py ./clipboard.dll
+          if ($LASTEXITCODE) { exit 1 }
+          python tests/agent-events.py
           if ($LASTEXITCODE) { exit 1 }
           python tests/image-settings.py
           if ($LASTEXITCODE) { exit 1 }

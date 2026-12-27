@@ -59,7 +59,8 @@ enum HubTriggerSize: Int, CaseIterable {
 // IDs and layout geometry are shared with Win32. Only the enabled items
 // are stored, in visual order. An intentionally empty layout stays empty.
 enum HubModule: Int32, CaseIterable {
-    case shelf = 1, display, clipboard, device, capacity
+    case shelf = 1, display, clipboard, device, capacity, voice
+    var hasBoard: Bool { self == .display || self == .clipboard || self == .voice }
     var label: String {
         switch self {
         case .shelf: return "暂存区"
@@ -67,16 +68,60 @@ enum HubModule: Int32, CaseIterable {
         case .clipboard: return "剪贴板"
         case .device: return "设备"
         case .capacity: return "暂存容量"
+        case .voice: return "语音播报"
         }
     }
-    var symbol: String {
+    var symbol: String? {
         switch self {
         case .shelf: return "tray"
         case .display: return "display"
         case .clipboard: return "doc.on.clipboard"
         case .device: return "laptopcomputer"
         case .capacity: return "internaldrive"
+        case .voice: return nil
         }
+    }
+}
+
+// Draw the same vector on the rail, in the compact layout preview, and
+// as a template in the editor row. Keep clear space around the 16 pt image.
+enum HubVoiceGlyph {
+    static let editorScale: CGFloat = 0.75
+    static let template: NSImage = {
+        let image = NSImage(size:NSSize(width:16,height:16),flipped:true) { _ in
+            HubVoiceGlyph.draw(at:CGPoint(x:8,y:8),scale:HubVoiceGlyph.editorScale,level:1,ink:.black)
+            return true
+        }
+        image.isTemplate = true
+        return image
+    }()
+
+    static func draw(at center: CGPoint, scale: CGFloat, level: CGFloat, ink: NSColor) {
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        ctx.saveGState()
+        defer { ctx.restoreGState() }
+        ctx.translateBy(x:center.x,y:center.y)
+        ctx.scaleBy(x:scale,y:scale)
+        ctx.setStrokeColor(ink.cgColor)
+        ctx.setFillColor(ink.cgColor)
+        ctx.setLineJoin(.round)
+        ctx.setLineCap(.round)
+        ctx.setLineWidth(1.85)
+        let face = CGRect(x:-9,y:-5.65,width:18,height:13)
+        ctx.addPath(CGPath(roundedRect:face,cornerWidth:4.6,cornerHeight:4.6,transform:nil))
+        ctx.move(to:CGPoint(x:0,y:-5.65))
+        ctx.addLine(to:CGPoint(x:0,y:-8.5))
+        ctx.strokePath()
+        ctx.fillEllipse(in:CGRect(x:-1.55,y:-10,width:3.1,height:3.1))
+
+        // Only the eyes open and close. The shell and antenna stay fixed.
+        let width = 4.1 - 1.85*level, height = 1.85 + 2.45*level
+        let radius = min(width,height)/2
+        for x: CGFloat in [-3.25,3.25] {
+            let eye = CGRect(x:x-width/2,y:1-height/2,width:width,height:height)
+            ctx.addPath(CGPath(roundedRect:eye,cornerWidth:radius,cornerHeight:radius,transform:nil))
+        }
+        ctx.fillPath()
     }
 }
 
@@ -132,10 +177,12 @@ struct HubPreferences {
             let stored = defaults.object(forKey: "Hub.ModuleOrder") as? NSNumber
             let order = stored.flatMap { UInt32(exactly: $0.int64Value) } ?? UInt32(MI_HUB_DEFAULT_ORDER)
             let units = defaults.integer(forKey: "Hub.ShelfUnits")
-            return HubModules(order: mi_hub_clean(order), shelfUnits: (1...3).contains(units) ? Int32(units) : 2)
+            let migrated = defaults.bool(forKey: "Hub.VoiceLayoutMigrated")
+            return HubModules(order: mi_hub_upgrade_order(order, migrated ? 1 : 0), shelfUnits: (1...3).contains(units) ? Int32(units) : 2)
         }
         nonmutating set {
             defaults.set(Int(newValue.order), forKey: "Hub.ModuleOrder")
+            defaults.set(true, forKey: "Hub.VoiceLayoutMigrated")
             defaults.set(Int(newValue.shelfUnits), forKey: "Hub.ShelfUnits")
         }
     }
@@ -660,7 +707,7 @@ final class HubShelf {
         let files = selection.filter { items.contains($0) }
         guard !files.isEmpty else { return }
         let originalKey = key
-        let alert = NSAlert()
+        let alert = SettingsTheme.alert()
         alert.messageText = "移除 \(files.count) 个暂存副本？"
         let names = files.prefix(3).map(\.name).joined(separator: "、")
         let scope = mode == .local ? "原始文件会保留。" : "其他设备的暂存副本也将移除。原始文件和已拖出的文件会保留。"
@@ -679,7 +726,7 @@ final class HubShelf {
 
     private func invite() {
         guard keyAvailable else { return }
-        let alert = NSAlert()
+        let alert = SettingsTheme.alert()
         alert.messageText = "邀请设备加入暂存区"
         alert.informativeText = "在另一台电脑点工具台左侧的星环，选择「工具台 → 管理共享 → 加入共享组」，输入下面的邀请密钥。持有密钥的同网设备能接收和移除组内所有暂存文件，请勿公开。"
         let code = NSTextField(labelWithString: key)
@@ -691,7 +738,7 @@ final class HubShelf {
     }
 
     private func join() {
-        let alert = NSAlert()
+        let alert = SettingsTheme.alert()
         alert.messageText = "加入共享组"
         alert.informativeText = "输入另一台电脑显示的 32 位邀请密钥。仅加入自己的可信设备组。切换后，原暂存区的文件会留在原处。"
         let code = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 338, height: 26))
@@ -702,7 +749,7 @@ final class HubShelf {
         alert.addButton(withTitle: "取消")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         guard let group = Self.cleanKey(code.stringValue) else {
-            let invalid = NSAlert()
+            let invalid = SettingsTheme.alert()
             invalid.messageText = "邀请密钥格式不正确"
             invalid.informativeText = "请核对另一台电脑上的 32 位密钥。"
             invalid.runModal()
@@ -723,11 +770,12 @@ final class HubShelf {
         if mode != .pair && Store.linkEnabled && !binding.isEmpty { choices.append(.pair) }
         choices.append(contentsOf: [.create, .join])
         if storedMode != .local { choices.append(.local) }
-        let alert = NSAlert()
+        let alert = SettingsTheme.alert()
         alert.messageText = "暂存区同步设置"
         alert.informativeText = "当前\(headline)。拖入后直接共享给同组设备，移除也会同步。仅与可信设备共享。暂存副本保留 7 天，切换分组不会转移原文件。\(mode == .group ? "切换前请记下本组密钥。" : "")"
         let menu = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 308, height: 26))
         menu.addItems(withTitles: choices.map { $0.rawValue })
+        menu.menu?.appearance = SettingsTheme.appearance
         alert.accessoryView = menu
         alert.addButton(withTitle: "继续")
         alert.addButton(withTitle: "取消")
@@ -811,6 +859,7 @@ struct HubSnapshot {
     var currentClip: ClipboardKind?
     var canEnable = false
     var enabled: Int32 = 0
+    var voiceEnabled = false
 
     // The local type belongs in the header hint only. It must never
     // influence the appearance or availability of a sync preference.
@@ -837,7 +886,7 @@ enum HubAction: Equatable {
     case settings, connection, editLayout, dismiss
     case preferences(SettingsSection)
     case add, clear([HubFile]), export(HubFile), browse(Int), capacity
-    case monitor(Int), source(UInt16), mirror, inputs(Int), toggle(ClipboardKind)
+    case monitor(Int), source(UInt16), mirror, inputs(Int), toggle(ClipboardKind), voice
 }
 
 // Compact geometry shared by connector selectors and independent switches.
@@ -980,26 +1029,44 @@ struct HubPort: Equatable {
 // A relay lets the clock tear down even if its client closes mid-frame.
 final class HubFrameClock: NSObject {
     private final class Relay: NSObject {
-        let draw: () -> Void
-        init(_ draw: @escaping () -> Void) { self.draw = draw }
-        @objc func tick(_ sender: AnyObject) { draw() }
+        let draw: (CFTimeInterval) -> Void
+        private var previous: CFTimeInterval = 0
+        init(_ draw: @escaping (CFTimeInterval) -> Void) { self.draw = draw }
+        @objc func tick(_ sender: AnyObject) {
+            let now = CACurrentMediaTime()
+            var target = now
+            if #available(macOS 14.0, *), let link = sender as? CADisplayLink {
+                target = link.targetTimestamp
+            }
+            previous = HubFrameClock.frameTime(now: now, target: target, previous: previous)
+            draw(previous)
+        }
     }
     private var invalidate: (() -> Void)?
     var isRunning: Bool { invalidate != nil }
     static func interval(for rate: Int) -> TimeInterval {
         1.0 / Double(rate > 0 ? rate : 60)
     }
-    func start(on view: NSView, _ draw: @escaping () -> Void) {
+    // A frame callback may arrive early, late or twice for the same refresh.
+    // Use presentation time, with a monotonic fallback for stale timestamps.
+    static func frameTime(now: CFTimeInterval, target: CFTimeInterval, previous: CFTimeInterval) -> CFTimeInterval {
+        max(previous, target.isFinite && target >= now && target - now < 0.1 ? target : now)
+    }
+    func start(on view: NSView, _ draw: @escaping (CFTimeInterval) -> Void) {
         guard !isRunning else { return }
         let relay = Relay(draw)
+        let rate = view.window?.screen?.maximumFramesPerSecond ?? 0
         if #available(macOS 14.0, *) {
-            // The default frame rate follows the display hosting the view,
-            // including ProMotion and the system's power-saving policy.
             let link = view.displayLink(target: relay, selector: #selector(Relay.tick(_:)))
+            // Prefer the host screen's full cadence for these short transitions.
+            // Leave room for variable refresh and the system's power policy.
+            if rate > 0 {
+                let peak = Float(rate)
+                link.preferredFrameRateRange = CAFrameRateRange(minimum: min(60,peak), maximum: peak, preferred: peak)
+            }
             invalidate = { link.invalidate() }
             link.add(to: .main, forMode: .common)
         } else {
-            let rate = view.window?.screen?.maximumFramesPerSecond ?? 60
             let timer = Timer(timeInterval: Self.interval(for:rate), target:relay,
                               selector:#selector(Relay.tick(_:)), userInfo:nil, repeats:true)
             invalidate = { timer.invalidate() }
@@ -1015,6 +1082,7 @@ final class HubFrameClock: NSObject {
 enum HubMotion {
     static let hoverDelay: TimeInterval = 0.065
     static let leaveDelay = TimeInterval(MI_HUB_LEAVE_MS) / 1000
+    static let interactive: CGFloat = 0.95
     static let openDuration: TimeInterval = 0.210
     static let closeDuration: TimeInterval = 0.140
     static let resizeDuration: TimeInterval = 0.165
@@ -1051,14 +1119,21 @@ enum HubMotion {
         return p*p*(3-2*p)
     }
     static func spread(_ t: CGFloat) -> CGFloat {
-        let p = 1-min(1,max(0,t/0.83))
-        return 1-p*p*p
+        // Let the wings pick up speed over the first few refreshes. A
+        // plain cubic ease-out covered 7% of their travel on the first tick.
+        let p = min(1,max(0,t/0.83)), q = 1-p
+        return 1-q*q*q*q*(1+3*p)
     }
     static func settle(_ t: CGFloat) -> CGFloat {
         let p = min(1, max(0,t))-1
         return 1 + p*p*(1.42*p+0.42)
     }
-    static func depth(_ t: CGFloat) -> CGFloat { settle((t-0.09)/0.91) }
+    static func depth(_ t: CGFloat) -> CGFloat {
+        // Ease into the downward motion after the horizontal lead, retaining
+        // a small settling movement at the bottom.
+        let p = min(1,max(0, (t-0.09)/0.91))
+        return 1+(settle(p)-1)*(1+2*p*(1-p))
+    }
     static func lift(_ t: CGFloat) -> CGFloat {
         phase(t, from:0, to:0.36) * (1-phase(t, from:0.36, to:1))
     }
@@ -1202,13 +1277,15 @@ final class HubSurface: NSView, NSDraggingSource {
     private var warmth = [Int32: CGFloat]()
     private var selectedFiles = Set<String>()
     var isDragging: Bool { draggingIn || draggingOut }
-    var showsClipboard: Bool {
-        let index = mi_hub_index(geometry.order, HubModule.clipboard.rawValue)
+    var showsClipboard: Bool { shows(.clipboard) }
+    private func shows(_ module: HubModule) -> Bool {
+        let index = mi_hub_index(geometry.order, module.rawValue)
         return index >= 0 && !section(index).intersection(viewport).isEmpty
     }
     private var releasingKey: HubAction?
     private var pressure: CGFloat = 0
     private var keyLevels = [ClipboardKind: CGFloat]()
+    private var voiceLevel: CGFloat?
     private var ports = [HubPort]()
     private var monitorKey = ""
     private var sourceLevels = [UInt16:CGFloat]()
@@ -1248,6 +1325,11 @@ final class HubSurface: NSView, NSDraggingSource {
             }
             if !selectedFiles.isEmpty { selectedFiles.formIntersection(snapshot.files.map(\.id)) }
             if oldValue.enabled != snapshot.enabled { animateKeyLevels(from: oldValue.enabled) }
+            let voiceChanged = oldValue.voiceEnabled != snapshot.voiceEnabled
+            if voiceChanged {
+                if pressed?.action == .voice { pressed = nil }
+                animateVoice(from: oldValue.voiceEnabled)
+            }
             // The model poll is independent of the frame clock. Refreshing
             // an unchanged snapshot must not repaint a stationary toolbar.
             let warningExpired = dragWarningUntil > 0 && ProcessInfo.processInfo.systemUptime >= dragWarningUntil
@@ -1260,20 +1342,33 @@ final class HubSurface: NSView, NSDraggingSource {
             let linkChanged = oldValue.online != snapshot.online || oldValue.peerAddress != snapshot.peerAddress ||
                 oldValue.enabled != snapshot.enabled || oldValue.canEnable != snapshot.canEnable ||
                 oldValue.clipStatus != snapshot.clipStatus || oldValue.currentClip != snapshot.currentClip
-            if sourcesChanged || shelfChanged || linkChanged || warningExpired ||
+            if sourcesChanged || shelfChanged || linkChanged || voiceChanged || warningExpired ||
                 reducedTransparency != NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency {
+                revealImages.removeAll()
                 needsDisplay = true
             }
         }
     }
     var onAction: ((HubAction) -> Void)?
     var onDrop: (([URL]) -> Bool)?
-    var message: String? { didSet { if message != oldValue { needsDisplay = true } } }
+    fileprivate var onReentry: (() -> Void)?
+    var message: String? {
+        didSet {
+            if message != oldValue {
+                revealImages.removeAll()
+                needsDisplay = true
+            }
+        }
+    }
     var progress: CGFloat = 1 {
         didSet {
             guard oldValue != progress else { return }
             outline = nil
-            updateMask()
+            let interactive = progress >= HubMotion.interactive
+            if interactive != (oldValue >= HubMotion.interactive) {
+                revealImages.removeAll()
+                updateMask()
+            }
             needsDisplay = true
         }
     }
@@ -1345,6 +1440,8 @@ final class HubSurface: NSView, NSDraggingSource {
         frame = NSRect(origin:.zero,size:area.size)
         bounds = anchor.canvas
         backdrop?.frame = frame
+        backdrop?.maskImage = nil
+        revealImages.removeAll()
         outline = nil
         updateMask()
         if pointer != nil, let window, window.isVisible {
@@ -1355,7 +1452,7 @@ final class HubSurface: NSView, NSDraggingSource {
 
     // All simultaneous transitions share one frame, one clock read and one
     // invalidation. A new target replaces the pending track in-place.
-    private enum Track: CaseIterable { case reveal, resize, scroll, hover, release, source, levels, page }
+    private enum Track: CaseIterable { case reveal, resize, scroll, hover, release, source, levels, voice, page }
     private struct Transition {
         let began: CFTimeInterval
         let duration: TimeInterval
@@ -1373,10 +1470,9 @@ final class HubSurface: NSView, NSDraggingSource {
             return
         }
         transitions[track] = Transition(began:CACurrentMediaTime(),duration:duration,update:update)
-        clock.start(on:self) { [weak self] in self?.advance() }
+        clock.start(on:self) { [weak self] time in self?.advance(at:time) }
     }
-    private func advance() {
-        let now = CACurrentMediaTime()
+    private func advance(at now: CFTimeInterval) {
         let motion = g.motion
         for track in Track.allCases {
             guard let step = transitions[track] else { continue }
@@ -1390,6 +1486,7 @@ final class HubSurface: NSView, NSDraggingSource {
     fileprivate func stopAnimations() {
         snapTimer?.invalidate()
         transitions.removeAll()
+        revealImages.removeAll()
         clock.stop()
     }
     fileprivate func reveal(_ open: Bool, finished: @escaping () -> Void) {
@@ -1404,7 +1501,7 @@ final class HubSurface: NSView, NSDraggingSource {
     // Reduce Motion keeps the change in contrast but skips the physical motion.
     private func releaseKey(_ action: HubAction) {
         switch action {
-        case .source, .export, .toggle, .add, .browse, .inputs, .settings: break
+        case .source, .export, .toggle, .voice, .add, .browse, .inputs, .settings: break
         default: return
         }
         releasingKey = action
@@ -1444,6 +1541,20 @@ final class HubSurface: NSView, NSDraggingSource {
         }
     }
 
+    private func animateVoice(from previous: Bool) {
+        guard progress == 1, shows(.voice) else {
+            transitions[.voice] = nil
+            voiceLevel = nil
+            return
+        }
+        let origin = voiceLevel ?? (previous ? 1 : 0)
+        let target: CGFloat = snapshot.voiceEnabled ? 1 : 0
+        voiceLevel = origin
+        animate(.voice, for:0.18) { [weak self] fraction in
+            let t = HubMotion.phase(fraction,from:0,to:1)
+            self?.voiceLevel = t >= 1 ? nil : origin+(target-origin)*t
+        }
+    }
     private func animateKeyLevels(from oldMask: Int32) {
         guard progress == 1, showsClipboard else {
             transitions[.levels] = nil
@@ -1468,6 +1579,7 @@ final class HubSurface: NSView, NSDraggingSource {
     }
 
     private func updateHover() {
+        guard progress >= HubMotion.interactive else { return }
         let next = hit(viewport) ? (0..<slotCount).first { hit(section($0)) } : nil
         let orbit = hit(markRect)
         let action = pointer.flatMap { self.action(at: $0) }
@@ -1508,7 +1620,10 @@ final class HubSurface: NSView, NSDraggingSource {
         addTrackingArea(area)
         tracking = area
     }
-    override func mouseEntered(with event: NSEvent) { mouseMoved(with: event) }
+    override func mouseEntered(with event: NSEvent) {
+        onReentry?()
+        mouseMoved(with: event)
+    }
     override func mouseMoved(with event: NSEvent) {
         if pointer == nil && keyboardAction != nil { needsDisplay = true }
         pointer = convert(event.locationInWindow, from: nil)
@@ -1532,7 +1647,7 @@ final class HubSurface: NSView, NSDraggingSource {
         if hit(clipped) || (keyboardAction == action && pointer == nil) { hoverHint = hint }
     }
     func action(at point: NSPoint) -> HubAction? {
-        guard !resizing, progress >= 0.95 else { return nil }
+        guard !resizing, progress >= HubMotion.interactive else { return nil }
         return targets.last { $0.0.contains(point) }?.1
     }
     override func mouseDown(with event: NSEvent) {
@@ -1613,6 +1728,7 @@ final class HubSurface: NSView, NSDraggingSource {
             if temporaryShelf { results.append(("返回暂存容量",.capacity)) }
             results.append(("暂存区设置",.preferences(.files)))
         case .clipboard: results.append(("剪贴板与文件",.preferences(.files)))
+        case .voice: results.append(("语音播报设置",.preferences(.general)))
         case .device:
             results.append(("设备与同步",.connection))
             results.append(("键鼠切换",.preferences(.handoff)))
@@ -1625,11 +1741,10 @@ final class HubSurface: NSView, NSDraggingSource {
     private var chosenCommand: Int?
     @objc private func chooseCommand(_ item: NSMenuItem) { chosenCommand = item.tag }
     private func showMenu(at point:NSPoint) {
-        guard !trackingMenu, !isDragging, !resizing, progress >= 0.95 else { return }
+        guard !trackingMenu, !isDragging, !resizing, progress >= HubMotion.interactive else { return }
         let commands = contextActions(at:point)
         guard !commands.isEmpty else { return }
-        let menu = NSMenu()
-        menu.appearance = NSAppearance(named:.darkAqua)
+        let menu = SettingsTheme.menu()
         menu.font = NSFont.menuFont(ofSize:12)
         let originalDisplay = snapshot.model
         for (index,command) in commands.enumerated() {
@@ -1730,7 +1845,7 @@ final class HubSurface: NSView, NSDraggingSource {
         needsDisplay = true
     }
     override func scrollWheel(with event: NSEvent) {
-        guard !resizing, progress >= 0.95 else { return }
+        guard !resizing, progress >= HubMotion.interactive else { return }
         let x = event.scrollingDeltaX, y = event.scrollingDeltaY
         if geometry.maxScroll == 0 {
             guard event.momentumPhase.isEmpty else { return }
@@ -1758,7 +1873,7 @@ final class HubSurface: NSView, NSDraggingSource {
         return result
     }
     override func keyDown(with event: NSEvent) {
-        guard !isDragging, (!resizing && progress >= 0.95) || event.keyCode == UInt16(kVK_Escape) else { return }
+        guard !isDragging, (!resizing && progress >= HubMotion.interactive) || event.keyCode == UInt16(kVK_Escape) else { return }
         switch event.keyCode {
         case UInt16(kVK_F10) where event.modifierFlags.contains(.shift):
             let area = targets.first(where:{ $0.1 == keyboardAction })?.0 ?? section(keyboardIndex ?? 0)
@@ -1879,7 +1994,7 @@ final class HubSurface: NSView, NSDraggingSource {
         if let outline { return outline }
         let w = min(bounds.width, (camera?.width ?? 145)+20)
         let h = camera?.height ?? 5
-        let open = progress
+        let open = progress >= HubMotion.interactive ? 1 : progress
         let width = w+(bounds.width-w)*HubMotion.spread(open)
         let bottom = h+(bounds.height-h-10)*HubMotion.depth(open)
         let left = (bounds.width-width)/2
@@ -1910,8 +2025,12 @@ final class HubSurface: NSView, NSDraggingSource {
 
     private func updateMask() {
         guard let backdrop else { return }
-        backdrop.isHidden = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
-        guard !backdrop.isHidden else { return }
+        // Replacing a behind-window blur mask every 6.25 ms entails a
+        // WindowServer update for each frame. Reveal a solid shell first,
+        // then blend in the stationary material under the same final path.
+        let hidden = progress < HubMotion.interactive || NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+        if backdrop.isHidden != hidden { backdrop.isHidden = hidden }
+        guard !hidden, backdrop.maskImage == nil else { return }
         let path = silhouette()
         let mask = NSImage(size: bounds.size, flipped:true) { _ in
             NSColor.black.setFill()
@@ -1944,7 +2063,8 @@ final class HubSurface: NSView, NSDraggingSource {
         shadow.shadowBlurRadius = 7
         shadow.set()
         // The material only softens the desktop behind this matte surface.
-        g.color(0x222429,reduce ? 1 : 0.95).setFill()
+        let blend = reduce ? 0 : HubMotion.phase(open, from:HubMotion.interactive, to:1)
+        g.color(Glass.panelRGB, 1 - 0.05 * blend).setFill()
         path.fill()
         NSGraphicsContext.restoreGraphicsState()
         path.addClip()
@@ -1955,17 +2075,73 @@ final class HubSurface: NSView, NSDraggingSource {
                 options:.drawsBeforeStartingLocation)
         }
 
-        let chrome = HubMotion.phase(open, from: 0.22, to: 0.72)
+        // Keep the connection label out of the moving left corner.
+        let chrome = HubMotion.phase(open, from: 0.50, to: 0.84)
         let body = HubMotion.phase(open, from: 0.30, to: 0.92)
-        drawGroup(alpha: body, shift: -9*(1-body)) { drawOverview() }
-        drawGroup(alpha: chrome, shift: -3*(1-chrome)) { drawHeader() }
+        drawGroup(.body, alpha: body, shift: -9*(1-body)) { drawOverview() }
+        drawGroup(.header, alpha: chrome, shift: -3*(1-chrome)) { drawHeader() }
         // The file or module under a stationary pointer can change after a
         // wheel gesture, a page turn or a synchronisation update.
-        if pointer != nil && progress >= 0.95 { updateHover() }
+        if pointer != nil && progress >= HubMotion.interactive { updateHover() }
     }
 
-    private func drawGroup(alpha: CGFloat, shift: CGFloat, content: () -> Void) {
+    private enum RevealGroup { case header, body }
+    private var revealImages: [RevealGroup:NSImage] = [:]
+
+    #if HUB_PREVIEW
+    var previewRevealImages: [NSImage] { [RevealGroup.body,.header].compactMap { revealImages[$0] } }
+    #endif
+
+    // Warm file icons and text before starting the clock. Resolving even
+    // one uncached Finder icon midway through a reveal can miss several
+    // refreshes on a 160 Hz display.
+    func prepareReveal() {
+        guard progress == 0, g.motion, !isDragging else { return }
+        revealImages[.body] = snapshotGroup { drawOverview() }
+        revealImages[.header] = snapshotGroup { drawHeader() }
+        targets.removeAll(keepingCapacity:true)
+        hoverHint = nil
+        floatingHint = nil
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        revealImages.removeAll()
+        needsDisplay = true
+    }
+
+    // Only the clip, opacity and vertical offset change during the reveal.
+    // Render each group once at the actual backing resolution, then discard
+    // it before hit testing becomes live. No cached file or label survives
+    // a model change, resize or window closure.
+    private func snapshotGroup(_ content: () -> Void) -> NSImage? {
+        guard bounds.width > 0, bounds.height > 0 else { return nil }
+        let scale = window?.backingScaleFactor ?? 1
+        let width = Int(ceil(frame.width * scale)), height = Int(ceil(frame.height * scale))
+        guard width > 0, height > 0, let rgb = CGColorSpace(name:CGColorSpace.sRGB),
+              let bitmap = CGContext(data:nil, width:width, height:height, bitsPerComponent:8,
+                                     bytesPerRow:0, space:rgb,
+                                     bitmapInfo:CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        bitmap.translateBy(x:0,y:CGFloat(height))
+        bitmap.scaleBy(x:CGFloat(width)/bounds.width,y:-CGFloat(height)/bounds.height)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext:bitmap,flipped:true)
+        content()
+        NSGraphicsContext.restoreGraphicsState()
+        guard let image = bitmap.makeImage() else { return nil }
+        return NSImage(cgImage:image,size:bounds.size)
+    }
+
+    private func drawGroup(_ group: RevealGroup, alpha: CGFloat, shift: CGFloat, content: () -> Void) {
         guard alpha > 0, let ctx = NSGraphicsContext.current?.cgContext else { return }
+        if progress < HubMotion.interactive && !isDragging && !resizing {
+            if revealImages[group] == nil { revealImages[group] = snapshotGroup(content) }
+            if let image = revealImages[group] {
+                image.draw(in:bounds.offsetBy(dx:0,dy:shift),from:.zero,operation:.sourceOver,
+                           fraction:alpha,respectFlipped:true,hints:nil)
+                return
+            }
+        }
         ctx.saveGState()
         ctx.setAlpha(alpha)
         ctx.translateBy(x: 0, y: shift)
@@ -2011,9 +2187,9 @@ final class HubSurface: NSView, NSDraggingSource {
                 if length < width {
                     label(brief,in:NSRect(x:right,y:0,width:width,height:inset),size:11.5,
                           color:hoverHint == nil && notice != nil ? accent : muted,alignment:.right,filename:true)
-                } else if progress >= 0.95 { floatingHint = brief }
+                } else if progress >= HubMotion.interactive { floatingHint = brief }
             }
-        } else if progress >= 0.95 { floatingHint = brief }
+        } else if progress >= HubMotion.interactive { floatingHint = brief }
     }
 
     private func drawOverview() {
@@ -2049,8 +2225,7 @@ final class HubSurface: NSView, NSDraggingSource {
                 g.flat(rect.insetBy(dx:2,dy:1),10,g.color(0xffffff,heat*0.046))
             }
             let prior = index > 0 ? self.module(at:index-1) : nil
-            let adjacentBoards = (module == .display && prior == .clipboard) ||
-                                 (module == .clipboard && prior == .display)
+            let adjacentBoards = module?.hasBoard == true && prior?.hasBoard == true
             if rect.minX > area.minX && !adjacentBoards {
                 let seam = box(rect.minX-0.5,HubRail.center-17,1,34)
                 g.color(0xffffff,0.12).setFill()
@@ -2073,6 +2248,7 @@ final class HubSurface: NSView, NSDraggingSource {
                 drawShelf(rect, hiddenUnits: hidden)
             case .display: drawDisplay(rect)
             case .clipboard: drawClipboard(rect)
+            case .voice: drawVoice(rect)
             case .device, .capacity: drawSummary(module, rect)
             }
         }
@@ -2098,7 +2274,9 @@ final class HubSurface: NSView, NSDraggingSource {
         let x = rect.minX
         let y = HubRail.margin
         let iconRect = box(x+12,HubRail.center-11,22,22)
-        g.symbol(module.symbol,iconRect,module == .device && snapshot.online ? mint : muted)
+        if let symbol = module.symbol {
+            g.symbol(symbol,iconRect,module == .device && snapshot.online ? mint : muted)
+        }
         label(module.label,in:box(x+42,y-1,112,19),size:11.5,weight:.medium,color:muted)
         if module == .device {
             let value = snapshot.online ? (snapshot.peerAddress.isEmpty ? "已连接" : snapshot.peerAddress) : "离线"
@@ -2138,7 +2316,7 @@ final class HubSurface: NSView, NSDraggingSource {
 
     // A whole module has one surface. Hits stay separate but even a
     // hovered, selected or pressed key never receives its own backplate.
-    private var boardColor: NSColor { g.color(0x292c32) }
+    private var boardColor: NSColor { g.color(Glass.moduleRGB) }
     private func drawBoard(_ rect:NSRect) {
         let board = HubRail.board(rect)
         let outline = NSBezierPath(roundedRect:board,xRadius:HubRail.keyRadius,yRadius:HubRail.keyRadius)
@@ -2357,6 +2535,21 @@ final class HubSurface: NSView, NSDraggingSource {
             ctx.setLineWidth(1.72)
             move(-span,span); line(span,-span); ctx.strokePath()
         }
+    }
+
+    private func drawVoice(_ rect: NSRect) {
+        drawBoard(rect)
+        let tile = HubRail.key(rect,index:0,count:1)
+        let on = snapshot.voiceEnabled
+        target(tile,.voice,hint:(on ? "关闭" : "开启") + "智能体语音播报")
+        let level = voiceLevel ?? (on ? 1 : 0)
+        let color = 0x59d8b1
+        let active = shade(0xd5dbe4,color,HubRail.clipTint)
+        let inactive = g.color(0x929eaf)
+        let ink = inactive.blended(withFraction:level,of:active) ?? (on ? active : inactive)
+        let face = glyphFrame(tile,.voice)
+        HubVoiceGlyph.draw(at:HubRail.glyphCenter(face),scale:face.height/HubRail.keyHeight,level:level,ink:ink)
+        lamp(tile,g.color(color),level:level,width:HubRail.lampWidth*0.5*(1+level))
     }
 
     private func drawClipboard(_ rect: NSRect) {
@@ -2634,7 +2827,7 @@ final class DesktopHub {
         guard !modal && !trackingStatusMenu && !handoff.recording && !handoff.busy && NSApp.modalWindow == nil else { return }
         if allowPrompt && !Permissions.guideVisible && !visible && mi_desk_prompt() != 0 {
             modal = true
-            let prompt = NSAlert()
+            let prompt = SettingsTheme.alert()
             prompt.messageText = "选择设置来源"
             prompt.informativeText = "首台电脑创建配置，其他电脑加入后均可修改通用设置，也能按设备调整键鼠、工具台和显示器。剪贴板开关会同步，内容只在配对电脑之间传送。请仅与可信电脑共享。"
             prompt.addButton(withTitle:"创建配置")
@@ -2725,8 +2918,10 @@ final class DesktopHub {
 
     private func startPulse() {
         guard pulse == nil else { return }
-        let timer = Timer(timeInterval: 0.055, repeats: true) { [weak self] _ in self?.sample() }
-        timer.tolerance = 0.009
+        // Keep status polling independent of display refresh. Shorten the
+        // fallback for leave/reentry detection only on hover-opened panels.
+        let timer = Timer(timeInterval: hoverActivated ? 0.020 : 0.055, repeats: true) { [weak self] _ in self?.sample() }
+        timer.tolerance = hoverActivated ? 0.002 : 0.009
         pulse = timer
         RunLoop.main.add(timer, forMode: .common)
     }
@@ -2782,7 +2977,7 @@ final class DesktopHub {
         guard !targets.isEmpty else { return }
         // Sample the pointer only. No event tap, input monitoring, or
         // per-tick display enumeration. Stay at low cadence when parked.
-        let timer = Timer(timeInterval:0.07, repeats:true) { [weak self] timer in
+        let timer = Timer(timeInterval:0.050, repeats:true) { [weak self] timer in
             guard let self, self.panel == nil else { return }
             if !self.hotKeyActive && self.targets.count == 1 && self.triggerScreens.count > 1 {
                 let blocked = self.blockedID
@@ -2795,7 +2990,7 @@ final class DesktopHub {
                 self.movingUntil = now + 0.18
             }
             if now < self.movingUntil {
-                timer.fireDate = Date(timeIntervalSinceNow:0.018)
+                timer.fireDate = Date(timeIntervalSinceNow:0.008)
                 self.checkTrigger()
             }
         }
@@ -2808,7 +3003,7 @@ final class DesktopHub {
         onMenuVisibility(preferences.needsIcon(hotKeyAvailable:hotKeyActive, hasTrigger:canHover))
     }
     func statusMenu() -> NSMenu {
-        let menu = NSMenu()
+        let menu = SettingsTheme.menu()
         menu.addItem(withTitle: "打开工具台", action: #selector(openFromMenu), keyEquivalent: "").target = self
         menu.addItem(withTitle: "设置…", action: #selector(settingsFromMenu), keyEquivalent: ",").target = self
         menu.addItem(.separator())
@@ -2939,6 +3134,11 @@ final class DesktopHub {
         onPresent()
         let surface = HubSurface(anchor: anchor)
         surface.onAction = { [weak self] action in self?.invoke(action) }
+        surface.onReentry = { [weak self] in
+            guard let self, self.hoverActivated else { return }
+            self.exitedAt = nil
+            if self.closing && !self.suppressUntilLeave { self.sample() }
+        }
         surface.onDrop = { [weak self] files in
             guard let self else { return false }
             self.temporary = false
@@ -2956,8 +3156,9 @@ final class DesktopHub {
         self.exitedAt = nil
         self.lastTrigger = nil
         self.closing = false
-        startPulse()
         refresh(model)
+        surface.prepareReveal()
+        startPulse()
         if hover { panel.orderFrontRegardless() }
         else { panel.makeKeyAndOrderFront(nil); panel.makeFirstResponder(surface) }
         let clicks: NSEvent.EventTypeMask = [.leftMouseDown,.rightMouseDown,.otherMouseDown]
@@ -2991,6 +3192,7 @@ final class DesktopHub {
         data.clipStatus = ClipboardSync.status
         if surface.showsClipboard { data.currentClip = ImageClipboard.currentKind(on:.general) }
         data.enabled = ClipboardSync.mask
+        data.voiceEnabled = AgentVoice.shared.preferences.enabled
         surface.snapshot = data
     }
 
@@ -3034,6 +3236,11 @@ final class DesktopHub {
         modal = false
         syncDesk()
     }
+    // Both entry points switch the same local preference, even when no peer is online.
+    func setVoiceEnabled(_ enabled: Bool) {
+        AgentVoice.shared.update { $0.enabled = enabled }
+        surface?.snapshot.voiceEnabled = AgentVoice.shared.preferences.enabled
+    }
     private func invoke(_ action: HubAction) {
         switch action {
         case .source,.monitor,.mirror:
@@ -3049,6 +3256,13 @@ final class DesktopHub {
         case .dismiss: dismiss()
         case .monitor, .mirror:
             perform(action)
+        case .voice:
+            guard let seen = surface?.snapshot.voiceEnabled, seen == AgentVoice.shared.preferences.enabled else {
+                refresh()
+                return
+            }
+            setVoiceEnabled(!seen)
+            return
         case .toggle(let kind):
             let enable = !ClipboardSync.isEnabled(kind)
             guard let seen = surface?.snapshot,

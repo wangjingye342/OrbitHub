@@ -41,6 +41,10 @@ g++ -std=c++17 -O2 -c ../shared/shelf_sync.cpp -o shelf_sync.o
 if errorlevel 1 goto fail
 g++ -std=c++17 -O2 -c ../shared/shelf_store.cpp -o shelf_store.o
 if errorlevel 1 goto fail
+g++ -std=c++17 -O2 -c ../shared/agent_events.cpp -o agent_events.o
+if errorlevel 1 goto fail
+g++ -std=c++17 -O2 -c agent_voice.cpp -o agent_voice.o
+if errorlevel 1 goto fail
 g++ -std=c++17 -O2 -c hub.cpp -o hub.o
 if errorlevel 1 goto fail
 g++ -O2 -c cliphud.cpp -o cliphud.o
@@ -54,11 +58,11 @@ if errorlevel 1 goto fail
 
 echo [3/3] 链接...
 g++ -static -O2 -s -mwindows -o MonitorInput.exe ^
-    monocypher.o pair.o wire.o clipboard.o shelf.o desk.o shelf_sync.o shelf_store.o handoff_protocol.o handoff_hid.o handoff.o hub.o imageclip.o cliphud.o tray.o ui_theme.o settings.o renamebox.o hdr.o display.o link.o update.o app.res ^
-    -luser32 -lshell32 -lgdi32 -ladvapi32 -lgdiplus -lws2_32 -liphlpapi -luxtheme -lwinhttp -lbcrypt -lwindowscodecs -lole32 -luuid -lcomdlg32 -lhid -lsetupapi -lcfgmgr32
+    monocypher.o pair.o wire.o clipboard.o shelf.o desk.o shelf_sync.o shelf_store.o handoff_protocol.o handoff_hid.o handoff.o agent_events.o agent_voice.o hub.o imageclip.o cliphud.o tray.o ui_theme.o settings.o renamebox.o hdr.o display.o link.o update.o app.res ^
+    -luser32 -lshell32 -lgdi32 -ladvapi32 -lgdiplus -lws2_32 -liphlpapi -luxtheme -lwinhttp -lbcrypt -lwindowscodecs -lole32 -luuid -lcomdlg32 -lhid -lsetupapi -lcfgmgr32 -lsapi -lruntimeobject
 if errorlevel 1 goto fail
 
-del /q monocypher.o pair.o wire.o clipboard.o shelf.o desk.o shelf_sync.o shelf_store.o handoff_protocol.o handoff_hid.o handoff.o hub.o imageclip.o cliphud.o tray.o ui_theme.o settings.o renamebox.o hdr.o display.o link.o update.o app.res 2>nul
+del /q monocypher.o pair.o wire.o clipboard.o shelf.o desk.o shelf_sync.o shelf_store.o handoff_protocol.o handoff_hid.o handoff.o agent_events.o agent_voice.o hub.o imageclip.o cliphud.o tray.o ui_theme.o settings.o renamebox.o hdr.o display.o link.o update.o app.res 2>nul
 echo.
 echo 编译完成: MonitorInput.exe
 pause

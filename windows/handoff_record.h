@@ -31,9 +31,9 @@ struct Recorder {
     }
     void paint(Graphics &g) const {
         using Glass::rgb;
-        auto text=rgb(dark?0xf6f9fc:0x1c2c3b), muted=rgb(dark?0xb8c7d3:0x536578);
-        auto ink=rgb(dark?0xa3edff:0x075eaa);
-        g.Clear(rgb(dark?0x202e3b:0xf1f6fb));
+        auto text=rgb(dark?OrbitPalette::mainText:0x1c2c3b), muted=rgb(dark?OrbitPalette::hint:0x536578);
+        auto ink=rgb(dark?OrbitPalette::selectedText:0x075eaa);
+        g.Clear(rgb(dark?OrbitPalette::panel:0xf1f6fb));
         g.ScaleTransform(scale,scale);
         g.SetSmoothingMode(SmoothingModeAntiAlias);
         g.SetPixelOffsetMode(PixelOffsetModeHalf);
@@ -45,7 +45,7 @@ struct Recorder {
         Text2(g,direct?L"按下组合键、功能键，或在这里按鼠标中键、侧键":
                        L"按下要配合触边使用的键，或在这里按鼠标中键、侧键",
               &note,{18,38,328,22},muted,StringAlignmentNear);
-        Glass::flat(g,{18,68,328,46},10,rgb(0xffffff,dark?19:245),rgb(dark?0x76c5dc:0x558ac0,105));
+        Glass::flat(g,{18,68,328,46},10,rgb(dark?OrbitPalette::card:0xffffff,dark?255:245),rgb(dark?OrbitPalette::selectedText:0x558ac0,105));
         auto label=binding.label();
         Text2(g,label.c_str(),label.size()>25?&body:&title,{24,68,316,46},ink,StringAlignmentCenter);
         const WCHAR *tip=warning?warning:binding.mouse()?L"鼠标原有操作仍会生效":direct?
@@ -143,12 +143,7 @@ bool recordBinding(HWND owner,bool direct,Binding &binding) {
     HWND dialog=CreateWindowExW(WS_EX_TOOLWINDOW,wc.lpszClassName,direct?L"切换快捷键":L"触边按键",
         WS_POPUP,x,y,width,height,owner,nullptr,wc.hInstance,&r);
     if(!dialog)return false;
-    if(HMODULE dw=LoadLibraryW(L"dwmapi.dll")){
-        auto set=(PFN_DwmSet2)GetProcAddress(dw,"DwmSetWindowAttribute");
-        DWORD corner=2;
-        if(set)set(dialog,DWMWA_WINDOW_CORNER_PREFERENCE,&corner,sizeof(corner));
-        FreeLibrary(dw);
-    }
+    applySettingsFrame(dialog,r.dark);
     EnableWindow(owner,FALSE);
     ShowWindow(dialog,SW_SHOW);SetForegroundWindow(dialog);SetFocus(dialog);
     MSG msg;

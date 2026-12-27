@@ -76,7 +76,7 @@ using namespace HubModules;
 using HubArt::Symbol;
 enum Mode { Local, Paired, Group };
 enum Target { Nothing, Settings, Browse, Empty, Back, Next, Remove, DismissInvite, ShelfReturn,
-              Restore, MoreInputs, Layout, Layout2, Layout3, Devices, Storage, ClipLink,
+              Restore, MoreInputs, Layout, Layout2, Layout3, Devices, Storage, ClipLink, VoiceKey, VoiceSettings,
               ShelfHint, DisplayHint, ClipHint, PortBase, ClipBase=PortBase+8, PreviewBase=ClipBase+3, End=PreviewBase+previews };
 constexpr bool displayTarget(int id) {
     return id==DisplayHint || id==MoreInputs || (id>=PortBase && id<ClipBase);
@@ -241,7 +241,7 @@ struct LayoutPrefs {
     uint32_t order=defaultOrder;
     int shelfUnits=defaultShelfUnits;
     void load() {
-        order=mi_hub_clean(pref(L"HubOrder",UINT32_MAX,defaultOrder));
+        order=mi_hub_upgrade_order(pref(L"HubOrder",UINT32_MAX,defaultOrder),pref(L"HubVoiceLayout",1));
         shelfUnits=int(pref(L"HubShelfUnits",3,defaultShelfUnits));
         if(!shelfUnits)shelfUnits=defaultShelfUnits;
     }
@@ -249,6 +249,12 @@ struct LayoutPrefs {
         if(order!=next.order && !save(L"HubOrder",next.order))return false;
         if(shelfUnits!=next.shelfUnits && !save(L"HubShelfUnits",next.shelfUnits)) {
             if(order!=next.order)save(L"HubOrder",order);
+            return false;
+        }
+        // The exact old default can now mean the user hid the voice key.
+        if(order!=next.order && !save(L"HubVoiceLayout",1)){
+            save(L"HubOrder",order);
+            if(shelfUnits!=next.shelfUnits)save(L"HubShelfUnits",shelfUnits);
             return false;
         }
         *this=next;
@@ -285,7 +291,7 @@ struct Panel {
     bool framePending=false,autoHide=false;
     double began=0,lastFrame=0;
     float duration=openMs;
-    float warmth[End]={},keyLight[3]={},keyDepth[End]={};
+    float warmth[End]={},keyLight[3]={},voiceLight=0,keyDepth[End]={};
     float portChange=1.f, fileChange=1.f;
     DWORD previousPort=0;
     int fileDirection=0;
@@ -377,6 +383,7 @@ struct Panel {
             if(r.Width)r.Inflate(-9,-3);
             return r;
         }
+        if(id==VoiceKey)return rowKey(module(VoiceModule),1,0);
         if(id>=ClipBase && id<PreviewBase)
             return rowKey(module(ClipboardModule),3,id-ClipBase);
         if(displayTarget(id)) {
@@ -560,6 +567,9 @@ void refresh(bool draw) {
         }
         ui.model=state;
         fitInputs();
+        if(!ui.opening || !ui.animated || !ui.module(VoiceModule).IntersectsWith(ui.viewport()))
+            ui.voiceLight=state.voiceEnabled?1.f:0.f;
+        else if(ui.voiceLight!=(state.voiceEnabled?1.f:0.f))kick();
         if(!ui.opening || !ui.animated || !ui.showsClipboard())
             for(int i=0;i<3;i++)ui.keyLight[i]=float((state.enabled>>i)&1);
         else for(int i=0;i<3;i++)
@@ -727,6 +737,17 @@ wstring currentClipLabel() {
     for(int i=0;i<3;i++)if(ui.model.clipKind==(1<<i))return clipNames[i];
     return {};
 }
+void drawVoice(Graphics &g,RectF r) {
+    HubArt::housing(g,groupBox(r));
+    const RectF key=ui.rect(VoiceKey);
+    const auto transform=glyphMotion(g,VoiceKey,key);
+    const auto accent=rgb(0x59d8b1);
+    const auto tint=HubArt::mix(rgb(0xd5dbe4),accent,float(MI_HUB_CLIP_TINT));
+    const auto pt=hubkey::glyphCenter(key);
+    HubModules::agentIcon(g,pt.X,pt.Y,HubArt::mix(rgb(0x929eaf),tint,ui.voiceLight),ui.voiceLight);
+    g.Restore(transform);
+    HubArt::lamp(g,key,ui.voiceLight,accent,MI_HUB_LAMP_WIDTH*.5f*(1+ui.voiceLight));
+}
 void drawClipboard(Graphics &g,RectF r) {
     const auto face=HubArt::housing(g,groupBox(r));
     constexpr unsigned accents[]={0x91cbff,0xc9b6ff,0xffca86};
@@ -762,14 +783,14 @@ void drawOverview(Graphics &g) {
         int kind=mi_hub_id(layout.order,i);
         RectF slot=ui.module(kind);
         if(!slot.IntersectsWith(zone))continue;
-        // The paired input/clipboard housings already have their own edges.
-        const int previous=i?mi_hub_id(layout.order,i-1):0;
-        if(i && slot.X>zone.X && !(kind==DisplayModule && previous==ClipboardModule) &&
-           !(kind==ClipboardModule && previous==DisplayModule))
+        // Adjacent button groups already have their own edges.
+        auto keys=[](int id){return id==DisplayModule || id==ClipboardModule || id==VoiceModule;};
+        if(i && slot.X>zone.X && !(keys(kind) && keys(mi_hub_id(layout.order,i-1))))
             g.DrawLine(&rule,slot.X,center-17,slot.X,center+17);
         if(kind==ui.shelfKind())drawShelf(g);
         else if(kind==DisplayModule)drawDisplay(g,slot);
         else if(kind==ClipboardModule)drawClipboard(g,slot);
+        else if(kind==VoiceModule)drawVoice(g,slot);
         else {
             hover(g,kind==DevicesModule?Devices:Storage,11);
             title(g,slot,kind,moduleNames[kind]);
@@ -797,7 +818,7 @@ void drawOverview(Graphics &g) {
     if(ui.focus!=Settings && ui.available(ui.focus)) {
         RectF r=ui.rect(ui.focus);
         if(!r.IsEmptyArea()) {
-            const bool key=ui.focus>=PortBase && ui.focus<PreviewBase;
+            const bool key=ui.focus==VoiceKey || (ui.focus>=PortBase && ui.focus<PreviewBase);
             if(key)r.Inflate(.9f,.9f);else r.Inflate(-1,-1);
             GraphicsPath path;outline(path,r,key?HubArt::keyRadius:9.f);
             Pen line(rgb(0x78bdff,176),1.2f);g.DrawPath(&line,&path);
@@ -848,6 +869,7 @@ wstring headerHint() {
             if(!ui.dropTarget)info+=L"  ·  请点加号添加";
             return info;
         }
+        case VoiceKey:return ui.model.voiceEnabled?L"关闭智能体语音播报":L"开启智能体语音播报";
         case ClipLink:case ClipHint: {
             auto type=currentClipLabel();
             if(!type.empty() && *ui.model.clipStatus)type+=L"  ·  ";
@@ -957,7 +979,7 @@ void paint(Graphics &g) {
         GraphicsPath line;outline(line,shadow,panelRadius+j*.7f);
         SolidBrush fill(rgb(0x090f19,BYTE(9-j)));g.FillPath(&fill,&line);
     }
-    SolidBrush base(rgb(0x202228,ui.translucent && !ui.inviteUntil?244:255));
+    SolidBrush base(rgb(OrbitPalette::panel,ui.translucent && !ui.inviteUntil?244:255));
     g.FillPath(&base,&body);
     auto state=g.Save();
     if(ui.progress<1) {
@@ -1420,6 +1442,10 @@ HubMenu::Menu actionsFor(int id,const HubSnapshot &model) {
         }
         if(model.restore)menu.add(Restore,Icon::Desktop,L"恢复本机桌面",{},false,true);
         menu.add(displaySettingsCommand,Icon::Gear,L"显示器设置",{},false,!model.restore);
+    } else if(id==VoiceKey) {
+        menu.title=L"智能体语音播报";
+        menu.add(VoiceSettings,Icon::Gear,L"播报设置");
+        menu.add(Layout,Icon::Layout,L"编辑模块布局");
     } else if(id==ClipHint || (id>=ClipBase && id<PreviewBase) || id==Devices) {
         menu.title=id==Devices?L"设备":L"剪贴板";
         if(id==Devices)menu.add(Devices,Icon::Link,L"设备与同步");
@@ -1462,6 +1488,7 @@ void menuCommand(int command,const HubSnapshot &model) {
         case displaySettingsCommand:action=HUB_DISPLAY_SETTINGS;break;
         case Devices:action=HUB_LINK;break;
         case ClipLink:action=HUB_CLIP_SETTINGS;break;
+        case VoiceSettings:action=HUB_VOICE_SETTINGS;break;
         default:return;
     }
     dismiss(true);ui.action(action,0,&model);
@@ -1520,6 +1547,11 @@ void choose(int id) {
         render();return;
     }
     if(!ui.action)return;
+    if(id==VoiceKey) {
+        ui.action(HUB_VOICE,!ui.pressedModel.voiceEnabled,&ui.pressedModel);
+        ui.updated=0;
+        refresh();return;
+    }
     if(id>=ClipBase && id<ClipBase+3) {
         DWORD mask=1u<<(id-ClipBase);
         if(!(mask&ui.pressedModel.enabled) && !ui.pressedModel.ready && !ui.pressedModel.clipShared) {
@@ -1548,7 +1580,7 @@ void navigate(WPARAM key,bool reverse=false) {
         if(ui.available(ui.focus) && ui.scroll==ui.scrollTarget && !ui.snapAfter &&
            (ui.focus==Settings || ui.viewport().Contains(ui.rect(ui.focus)))) {
             ui.pressedModel=ui.model;
-            if(ui.animated && ui.focus>=PortBase) {
+            if(ui.animated && (ui.focus>=PortBase || ui.focus==VoiceKey)) {
                 ui.keyDepth[ui.focus]=1.f;
                 kick();
             }
@@ -1576,7 +1608,8 @@ void navigate(WPARAM key,bool reverse=false) {
             add(MoreInputs,kind);
         } else if(kind==ClipboardModule) {
             for(int id=ClipBase;id<PreviewBase;id++)add(id,kind);
-        } else add(kind==DevicesModule?Devices:Storage,kind);
+        } else if(kind==VoiceModule)add(VoiceKey,kind);
+        else add(kind==DevicesModule?Devices:Storage,kind);
     }
     for(int i=0;i<ui.placeholders();i++)add(Layout+i,0);
     if(stops.empty())return;
@@ -1667,12 +1700,14 @@ void nextFrame() {
         if(*value<1.f)*value=ui.animated?std::min(1.f,*value+dt/150.f):1.f;
         if(*value<1.f)more=true;
     }
-    for(int i=0;i<3;i++) {
-        float target=float((ui.model.enabled>>i)&1);
-        ui.keyLight[i]+=(target-ui.keyLight[i])*(ui.animated?1-expf(-dt/39.f):1);
-        if(fabsf(ui.keyLight[i]-target)<.008f)ui.keyLight[i]=target;
+    const float lampStep=ui.animated?1-expf(-dt/39.f):1;
+    auto fadeLamp=[&](float& level,float target){
+        level+=(target-level)*lampStep;
+        if(fabsf(level-target)<.008f)level=target;
         else more=true;
-    }
+    };
+    for(int i=0;i<3;i++)fadeLamp(ui.keyLight[i],float((ui.model.enabled>>i)&1));
+    fadeLamp(ui.voiceLight,ui.model.voiceEnabled?1.f:0.f);
     const float hoverStep=ui.animated?1-expf(-dt/32.f):1;
     const float pressStep=ui.animated?1-expf(-dt/26.f):1;
     const float releaseStep=ui.animated?1-expf(-dt/35.f):1;

@@ -182,10 +182,10 @@ struct Editor {
     }
     void paint(Graphics &g)const{
         using Glass::rgb;
-        Color text=rgb(dark?0xf3f5f8:0x1c2230),muted=rgb(dark?0xaeb5c0:0x546076);
-        Color accent=rgb(dark?0x8ec6ff:0x0758b2),surface=rgb(dark?0x181a20:0xebeef3);
+        Color text=rgb(dark?OrbitPalette::mainText:0x1c2230),muted=rgb(dark?OrbitPalette::hint:0x546076);
+        Color accent=rgb(dark?OrbitPalette::selectedText:0x0758b2),surface=rgb(dark?OrbitPalette::rail:0xebeef3);
         Color hoverFill=rgb(dark?0xffffff:0x193257,dark?16:13);
-        g.Clear(rgb(dark?0x22252b:0xf7f8fa));
+        g.Clear(rgb(dark?OrbitPalette::panel:0xf7f8fa));
         g.ScaleTransform(scale,scale);
         g.SetSmoothingMode(SmoothingModeAntiAlias);
         g.SetPixelOffsetMode(PixelOffsetModeHalf);
@@ -200,7 +200,7 @@ struct Editor {
             auto r=region(id);
             if(selected || active(id)){
                 auto pill=r;pill.Inflate(-2,-2);
-                Glass::flat(g,pill,6,selected?rgb(dark?0x384456:0xffffff):hoverFill);
+                Glass::flat(g,pill,6,selected?rgb(dark?OrbitPalette::selection:0xffffff):hoverFill);
             }
             label(caption,selected?badge:body,r,selected?accent:muted);
         };
@@ -287,7 +287,7 @@ struct Editor {
                 label(state(i),note,{71,y+16,158,19},muted,StringAlignmentNear);
                 for(int kind=1;kind<=2;++kind){
                     auto track=channel(i,kind,1);track.Width=126;
-                    Glass::flat(g,track,8,rgb(dark?0x262930:0xdce1ea));
+                    Glass::flat(g,track,8,rgb(dark?OrbitPalette::card:0xdce1ea));
                     for(int v=1;v<=3;++v){
                         WCHAR digit[]={WCHAR('0'+v),0};
                         key(channelId(i,kind,v),digit,v==channels[i][kind-1]);
@@ -406,12 +406,7 @@ void SettingsDesk(HWND owner,int kind){
     HWND dialog=CreateWindowExW(WS_EX_TOOLWINDOW,wc.lpszClassName,L"设备与屏幕",
         WS_POPUP,x,y,width,height,owner,nullptr,wc.hInstance,&e);
     if(!dialog)return;
-    if(HMODULE dw=LoadLibraryW(L"dwmapi.dll")){
-        auto set=(PFN_DwmSet2)GetProcAddress(dw,"DwmSetWindowAttribute");
-        DWORD corner=2;
-        if(set)set(dialog,DWMWA_WINDOW_CORNER_PREFERENCE,&corner,sizeof(corner));
-        FreeLibrary(dw);
-    }
+    applySettingsFrame(dialog,e.dark);
     EnableWindow(owner,FALSE);
     SetTimer(dialog,1,300,nullptr);
     ShowWindow(dialog,SW_SHOW);SetForegroundWindow(dialog);SetFocus(dialog);

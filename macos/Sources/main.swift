@@ -1784,6 +1784,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if mi_valid(Store.code) == 0 { Store.renewCode() }
 
         Autostart.repair()
+        AgentVoice.shared.start()
         scanDisplays()
         Log.w("启动 v\(Link.version)，扫到 \(displays.count) 块外接屏，本机端口 0x\(String(format: "%02X", Int(Link.selfPort)))")
         for (i, d) in displays.enumerated() {
@@ -2199,7 +2200,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func showAbout() {
         let ver = Update.currentVersion
-        let alert = NSAlert()
+        let alert = SettingsTheme.alert()
         alert.messageText = "OrbitHub \(ver)"
         var info = "桌面工具台 · 文件暂存、显示器切换和跨设备剪贴板。\n"
         if let cur = lastKnownInput {
@@ -2220,10 +2221,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         discoveryTimer?.invalidate()
+        AgentVoice.shared.stop()
         hub.stop()
         ClipboardSync.stop()
     }
 }
+
+// Hook invocations finish without opening any application UI, even when
+// OrbitHub is not running. The native preview must never invoke real hooks.
+#if !HUB_PREVIEW
+if let code = AgentVoiceCommand.run(CommandLine.arguments) { exit(code) }
+#endif
 
 let app = NSApplication.shared
 // Finder may allow both bundles to launch during a manual migration.
@@ -2236,7 +2244,7 @@ if let identifier = Bundle.main.bundleIdentifier,
        return name == "OrbitHub" || Autostart.legacyExecutables.contains(name)
    }) {
     app.setActivationPolicy(.accessory)
-    let notice = NSAlert()
+    let notice = SettingsTheme.alert()
     notice.messageText = "已有 OrbitHub 正在运行"
     notice.informativeText = "请右键点按菜单栏图标，或前往「设置 → 通用」退出正在运行的应用，再打开新安装的 OrbitHub。"
     notice.addButton(withTitle: "好")
@@ -2253,7 +2261,7 @@ do {
     if try Update.migrateLegacyUpdate() != nil { exit(EXIT_SUCCESS) }
 } catch {
     app.setActivationPolicy(.accessory)
-    let notice = NSAlert()
+    let notice = SettingsTheme.alert()
     notice.messageText = "未完成 OrbitHub 更新"
     notice.informativeText = error.localizedDescription
     notice.addButton(withTitle: "继续使用当前版本")

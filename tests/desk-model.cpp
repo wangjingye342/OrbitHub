@@ -357,9 +357,27 @@ void clipboard(){
     }
 }
 
+void localVoice() {
+    assert(Document{}.values[Order][0]==0x321);
+    assert(sharedOrder(MI_HUB_DEFAULT_ORDER)==0x321);
+    assert(!valid(Order,{0x6321}) && !valid(Order,{0x661}) && valid(Order,{0x54321}));
+    assert(sharedOrder(0x661)==-1 && sharedOrder(0x6)==0);
+    assert(localOrder(0x321,0x321)==0x321);      // hidden stays hidden
+    assert(localOrder(0x54321,0x6321)==0x654321); // pinned to the end
+    assert(localOrder(0x435,0x3261)==0x4365);    // middle position
+    assert(localOrder(0x12,0x3216)==0x126);      // first
+    assert(localOrder(0x1,0x56321)==0x61);       // clamped on shrink
+    assert(localOrder(0,0x6321)==0x6 && localOrder(0,0)==0);
+    assert(localOrder(0x123,0x6)==0x6123);
+    for(int slot=0;slot<=5;slot++){
+        uint32_t shown=mi_hub_move(0x654321,MI_HUB_VOICE,slot-5);
+        assert(sharedOrder(shown)==0x54321 && localOrder(0x54321,shown)==shown);
+    }
+}
 } // namespace
 
 int main() {
+    localVoice();
     clipboard();
     routing();
     waitingSlots();

@@ -22,12 +22,13 @@
 #include "update.h"
 #include "settings.h"
 #include "hub_settings.h"
+#include "agent_settings.h"
 #include "handoff.h"
 #include "../shared/desk.h"
 #include "../shared/handoff.h"
 
 #define APP_TITLE       L"OrbitHub"
-#define APP_VERSION     "3.2.1"  // 联动报文里互报，方便确认对面装的是哪版
+#define APP_VERSION     "3.3.0"  // 联动报文里互报，方便确认对面装的是哪版
 #define APP_REG_NAME    L"MonitorInputSwitcher"
 #define WM_TRAY         (WM_APP + 1)
 #define WM_DONE         (WM_APP + 2)
@@ -2476,6 +2477,8 @@ static void buildSettingsRows(SetRow *rows, int *pn) {
     rows[n-1].enabled = g_onlineState != 3 && !(g_onlineState == 1 && g_onlineManual);
     setRow(&rows[n++], STAB_GENERAL, SR_ROW, SID_ABOUT, 0, L"关于 OrbitHub", L"v" APP_VERSION);
 
+    n+=buildVoiceRows(rows+n,VoiceFlags(),VoiceNotifications(),VoiceMetadata(),VoiceState());
+
     setRow(&rows[n++], STAB_GENERAL, SR_GROUP, 0, 0, L"配置与日志", NULL);
     setRow(&rows[n++], STAB_GENERAL, SR_ROW, SID_EDITCFG, 0, L"编辑配置文件", L"inputs.ini");
     setRow(&rows[n++], STAB_GENERAL, SR_ROW, SID_LOG, 0, L"调试日志", L"点击打开");
@@ -2563,6 +2566,19 @@ static void applySettingsClick(int id,int index,const WCHAR *expectedKey) {
     }
 
     switch (id) {
+    case SID_VOICE: VoiceConfigure(VoiceFlags()^OH_VOICE_ON);break;
+    case SID_VOICE_TOAST: VoiceConfigure(VoiceFlags()^OH_VOICE_TOAST);break;
+    case SID_VOICE_AUTO: VoiceConfigure(VoiceFlags()^OH_VOICE_AUTO);break;
+    case SID_VOICE_ATTENTION: VoiceConfigure(VoiceFlags()^OH_VOICE_ATTENTION);break;
+    case SID_VOICE_TEST: VoiceTest();break;
+    case SID_VOICE_GUIDE: VoiceGuide(dialogOwner);break;
+    case SID_VOICE_CONTENT: {
+        const WCHAR *items[]={L"智能体和对话名",L"仅智能体"};
+        int choice=PickBox(dialogOwner,L"播报内容",items,2,(VoiceFlags()&OH_VOICE_TITLES)?0:1);
+        if(choice==0)VoiceConfigure(VoiceFlags()|OH_VOICE_TITLES);
+        if(choice==1)VoiceConfigure(VoiceFlags()&~OH_VOICE_TITLES);
+        break;
+    }
     case SID_LAYOUT:
         Hub_EditLayout(SettingsHandle());
         refreshSettings();
@@ -2922,6 +2938,7 @@ static void handleCommand(int id) {
         // Clipboard and hardware handoff consent require an explicit UI action.
         if(clipOption(id) || id==SID_CLIP_LIMIT)return;
         if(id>=SID_HANDOFF && id<SID_HANDOFF_END)return;
+        if(id>=SID_VOICE && id<SID_VOICE_END)return;
         // 设置窗口里的动作（SID_*）。正常走 setProc 的点击回调，
         // 这里只是让 --cmd 也能触发，方便自动化验证。
         onSettingsAction(id, g_monSel < 0 ? 0 : g_monSel);
@@ -2955,6 +2972,7 @@ static BOOL readHub(HubSnapshot *view,BOOL showClipType) {
         return FALSE;
     }
     ZeroMemory(view,sizeof(*view));
+    view->voiceEnabled=!!(VoiceFlags()&OH_VOICE_ON);
     view->displayCount=g_monTotal;
     view->selected=g_monSel;
     view->online=g_linkOn && Link_Online();
@@ -3030,6 +3048,16 @@ static void hubAction(int action,DWORD value,const HubSnapshot *view) {
     case HUB_LINK:
     case HUB_SETTINGS: openSettings(STAB_LINK);return;
     case HUB_CLIP_SETTINGS: openSettings(STAB_CLIP);return;
+    case HUB_VOICE_SETTINGS: openSettings(STAB_GENERAL);return;
+    case HUB_VOICE: {
+        DWORD flags=VoiceFlags();
+        // A state change during the press already fulfilled this action.
+        if(view && view->voiceEnabled==!!(flags&OH_VOICE_ON)) {
+            VoiceConfigure(flags^OH_VOICE_ON);
+            refreshSettings();
+        }
+        return;
+    }
     case HUB_DISPLAY_SETTINGS: openSettings(STAB_DISPLAY);return;
     case HUB_CLIP: {
         char binding[33];
@@ -3095,6 +3123,11 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
 
     switch (msg) {
+    case WM_COPYDATA:
+        return VoiceReceive((const COPYDATASTRUCT*)lp);
+    case OH_VOICE_UPDATE:
+        refreshSettings();
+        return 0;
     case WM_HANDOFF_STATUS:
         // Includes desk revision notifications, even with the hub hidden.
         syncNativePreferences();
@@ -3294,6 +3327,7 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_DESTROY: {
+        VoiceStop();
         HandoffShutdown();
         Hub_Shutdown();
         pauseClipboard();
@@ -3336,6 +3370,16 @@ static BOOL loadDdc(void) {
 int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow) {
     (void)hPrev; (void)cmdLine; (void)nShow;
     g_hinst = hInst;
+    // A callback must never open the hub, overwrite a log or enumerate hardware.
+    {
+        int ac=0;
+        LPWSTR *av=CommandLineToArgvW(GetCommandLineW(),&ac);
+        if(av){
+            int rc=VoiceCommand(ac,av);
+            LocalFree(av);
+            if(rc>=0)return rc;
+        }
+    }
     GetModuleFileNameW(NULL, g_exePath, MAX_PATH);
 
     // 调试日志：同目录存在 debug.on 文件时启用，写入 debug.log
@@ -3475,6 +3519,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow) {
     g_hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, L"MonitorInputSwitcherWnd", APP_TITLE,
                              WS_POPUP, 0, 0, 0, 0, NULL, NULL, hInst, NULL);
     if (!g_hwnd) return 1;
+    VoiceStart(g_hwnd);
     ClipHud_Init(g_hwnd,hudMonitor);
     HandoffInit(g_hwnd,WM_HANDOFF_STATUS);
     hubAvailable=Hub_Init(g_hwnd,readHub,hubAction,hudMonitor);

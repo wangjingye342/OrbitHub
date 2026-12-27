@@ -97,6 +97,7 @@ static void preview(const WCHAR *path,float scale,float progress=1) {
     ui.progress=progress;
     assert(ui.bodyHeight()==height);
     for(int i=0;i<3;i++)ui.keyLight[i]=float((ui.model.enabled>>i)&1);
+    ui.voiceLight=ui.model.voiceEnabled?1.f:0.f;
     float width=ui.width();
     ui.pos.anchor=Top;ui.pos.scale=scale;ui.pos.originX=width/2;
     Bitmap canvas(int(ceil((width+pad*2)*scale)),int(ceil((ui.bodyHeight()+2*pad+(headerHint().empty()?0:hintSpace))*scale)),PixelFormat32bppPARGB);
@@ -236,14 +237,16 @@ static void testTriggerAndDock() {
         for(int count:{3,4,2,1,4,0,5}) {
             const auto oldWidth=ui.width();
             ui.model.count=count;fitInputs();
-            const auto target=float(MI_HUB_FIXED_WIDTH+320+160+mi_hub_display_width(count));
+            const auto target=float(MI_HUB_FIXED_WIDTH+320+160+MI_HUB_VOICE_WIDTH+mi_hub_display_width(count));
             if(oldWidth!=target)assert(ui.dockProgress==0 && ui.width()==oldWidth);
             for(int frame=1;frame<=30;frame++) {
                 const float last=ui.width();
                 layoutInputs(ui.dockProgress=frame/30.f);
                 assert(target>=oldWidth?ui.width()>=last:ui.width()<=last);
                 assert(ui.rect(ClipBase).Width==MI_HUB_PITCH);
-                const auto lastKey=ui.rect(ClipBase+2);
+                const auto lastKey=ui.rect(VoiceKey);
+                assert(lastKey.Width==MI_HUB_PITCH && lastKey.Height==keyHeight);
+                assert(fabsf(lastKey.X-ui.rect(ClipBase+2).GetRight()-2*keyMargin)<.001f);
                 assert(fabsf(ui.width()-lastKey.GetRight()-MI_HUB_MARGIN)<.001f);
                 assert(lastKey.Y==MI_HUB_MARGIN && height-lastKey.GetBottom()==MI_HUB_MARGIN);
                 if(edge==Left)assert(ui.pos.area.left==initial.left);
@@ -498,6 +501,26 @@ static void testControls() {
         assert(ui.rect(PortBase+i).Height==ui.rect(ClipBase).Height);
         if(i<3)assert(ui.hit(point(ui.rect(PortBase+i).GetRight()+2,center))==PortBase+i+1);
     }
+    // The voice key is a local toggle. It never opens pairing or changes clipboard consent.
+    const auto oldModel=ui.model;
+    ui.model.online=ui.model.ready=ui.model.clipShared=FALSE;
+    ui.model.voiceEnabled=FALSE;
+    invoked=0;ui.focus=ClipBase+2;
+    navigate(VK_RIGHT);
+    assert(ui.focus==VoiceKey && !invoked && ui.hit(middle(VoiceKey))==VoiceKey);
+    assert(headerHint()==L"开启智能体语音播报" && ui.rect(VoiceKey).Width==ui.rect(ClipBase).Width);
+    navigate(VK_SPACE);
+    assert(invoked==HUB_VOICE && chosen==1 && ui.model.enabled==oldModel.enabled);
+    ui.model.voiceEnabled=TRUE;
+    assert(headerHint()==L"关闭智能体语音播报");
+    auto voicePoint=middle(VoiceKey);
+    invoked=0;ui.down=VoiceKey;ui.pressedModel=ui.model;
+    panelProc(ui.hwnd,WM_LBUTTONUP,0,MAKELPARAM(voicePoint.x,voicePoint.y));
+    assert(invoked==HUB_VOICE && chosen==0);
+    auto voiceMenu=actionsFor(VoiceKey,ui.model);
+    assert(voiceMenu.items[0].command==VoiceSettings);
+    menuCommand(VoiceSettings,ui.model);assert(invoked==HUB_VOICE_SETTINGS);
+    ui.model=oldModel;ui.focus=Nothing;
     const auto hintArea=point(ui.rect(ClipBase).X+MI_HUB_PITCH/2,keyTop-2);
     assert(ui.hit(hintArea,true)==ClipHint && ui.hit(hintArea)==Nothing);
     // Simulate release with the original target snapshot, without capturing
@@ -788,6 +811,37 @@ static void testSourceLamps() {
     ui.model=saved;ui.portChange=progress;ui.previousPort=previous;
 }
 
+// Sample the same vector at editor and strip sizes. Changing state must
+// animate the two eyes in place, never the outer shell or the antenna.
+static void testAgentIcon() {
+    for(float s:{.75f,1.f,1.08f,1.25f,1.5f,2.f}) {
+        constexpr int extent=56,mid=extent/2;
+        auto render=[&](float level){
+            vector<ARGB> pixels(extent*extent);
+            Bitmap b(extent,extent,4*extent,PixelFormat32bppPARGB,reinterpret_cast<BYTE*>(pixels.data()));
+            Graphics g(&b);textMode(g);g.Clear(rgb(0));
+            HubModules::agentIcon(g,mid,mid,rgb(0xffffff),level,s);
+            g.Flush(FlushIntentionSync);
+            return pixels;
+        };
+        auto open=render(1),shut=render(0),half=render(.5f);
+        int changed[2]={},tip=0,edges[2]={};
+        for(int y=0;y<extent;y++)for(int x=0;x<extent;x++){
+            const int p=y*extent+x;
+            float dx=(x-mid)/s,dy=(y-mid)/s;
+            if(open[p]!=shut[p] || half[p]!=open[p]){
+                assert(fabsf(dx)<6.6f && fabsf(dy-1)<3.6f);
+                changed[dx>0]++;
+            }
+            if(Color(open[p]).GetR()<110)continue;
+            if(dy<-7 && fabsf(dx)<2)tip++;
+            if(fabsf(dx)>7.75f && fabsf(dy-1)<2.5f)edges[dx>0]++;
+        }
+        assert(tip && edges[0] && edges[1] && changed[0] && changed[1]);
+        assert(open!=shut && half!=open && half!=shut);
+    }
+}
+
 static void testKeys() {
     // Use the actual face rendering to verify that the icon and key
     // brightness depend only on permissions, across all eight masks.
@@ -873,6 +927,14 @@ static void testLayout() {
     MONITORINFO monitor={};
     monitor.rcWork=monitor.rcMonitor={0,0,1512,982};
     assert(place(monitor,Top,96,0x54321,3).layout.visible==6);
+    LayoutPrefs migrated;
+    settings.erase(L"HubVoiceLayout");
+    assert(save(L"HubOrder",MI_HUB_LEGACY_ORDER));
+    migrated.load();
+    assert(migrated.order==MI_HUB_DEFAULT_ORDER);
+    assert(migrated.persist({MI_HUB_LEGACY_ORDER,2}));
+    migrated.load();
+    assert(migrated.order==MI_HUB_LEGACY_ORDER); // Explicitly hidden, never re-added on restart.
     LayoutPrefs custom={0x24513,3};
     assert(ui.prefs.persist(custom));
     LayoutPrefs saved;saved.load();
@@ -894,7 +956,7 @@ static void testLayout() {
     auto hit=[](float x,float y) {return ui.hit(point(x,y));};
     for(int n:{1,2,3}) {
         setup(defaultOrder,n,1920);
-        assert(ui.width()==minWidth+MI_HUB_PITCH+unit*(n-1) && ui.capacity()==3*n-1 && ui.slots()==3*n-2);
+        assert(ui.width()==minWidth+MI_HUB_PITCH+MI_HUB_VOICE_WIDTH+unit*(n-1) && ui.capacity()==3*n-1 && ui.slots()==3*n-2);
         std::set<string> found;
         do {
             for(int i=0;i<ui.slots();i++) {
@@ -1044,7 +1106,7 @@ int main() {
         {15,L"USB-C",L"USB-C"},{1,L"VGA",L"VGA"},{2,L"DVI",L"DVI"},{3,L"自定义",L"自定义"},{4,L"会议室",L"会议室"}};
     memcpy(ui.model.ports,ports,sizeof ports);
     ui.model.count=4;
-    testFrameClock();testTriggerAndDock();testMotion();testMembership();testControls();testMaterial();testSourceLamps();testKeys();testOle();
+    testFrameClock();testTriggerAndDock();testMotion();testMembership();testControls();testMaterial();testSourceLamps();testAgentIcon();testKeys();testOle();
     ui.focus=Nothing; // A fresh reveal has no keyboard selection.
     ui.model.count=4;
     preview(L"hub-empty.png",1);
@@ -1057,10 +1119,14 @@ int main() {
     Clock deadline=GetTickCount64()+2000;
     for(auto &f:sample)while(!HubIcons::ready(f.name) && GetTickCount64()<deadline)Sleep(10);
     ui.model.clipKind=MI_CLIP_IMAGE;
+    ui.model.voiceEnabled=TRUE;
     preview(L"hub-preview.png",2);
     ui.model.current=15;preview(L"hub-peer-active.png",2);
     ui.model.current=16;
     previewMenu();previewTrayMenu();
+    ui.model.voiceEnabled=FALSE;
+    preview(L"hub-voice-muted.png",1);
+    ui.model.voiceEnabled=TRUE;
     preview(L"hub-default.png",1);
     ui.model.count=3;ui.pos.layout=mi_hub_layout_for_inputs(defaultOrder,2,1920,3);
     preview(L"hub-three.png",1);

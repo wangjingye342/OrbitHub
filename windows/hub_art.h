@@ -100,7 +100,7 @@ inline Color opacity(Color color,float a) {
 // their indicator lamps; no per-cell fill, including on hover and press.
 constexpr float keyRadius=MI_HUB_KEY_RADIUS, lampInset=MI_HUB_LAMP_INSET;
 inline Color housing(Graphics &g,RectF box) {
-    const auto face=rgb(0x292c32);
+    const auto face=rgb(OrbitPalette::card);
     flat(g,box,keyRadius,face);
     GraphicsPath outlinePath;outline(outlinePath,box,keyRadius);
     Pen rim(rgb(0xffffff,22),.8f);

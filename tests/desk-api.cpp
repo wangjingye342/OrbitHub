@@ -27,6 +27,29 @@ int main(){
     MIDeskPrefs p{MI_HUB_DEFAULT_ORDER,2,1,0,1};
     assert(!mi_desk_prefs(&p));
     assert(mi_desk_set_role(MI_DESK_LOCAL) && mi_desk_set_count(3));
+    // Layout-only changes for the local voice key must not dirty a shared
+    // profile. Its native position survives receiving an older saved order.
+    assert(!mi_desk_prefs(&p));
+    auto cleanRevision=mi_desk_revision();
+    for(uint32_t order:{0x321u,0x3261u,0x6321u}){
+        p.order=order;
+        assert(!mi_desk_prefs(&p) && p.order==order && mi_desk_revision()==cleanRevision);
+    }
+    p.order=0x2163;
+    assert(!mi_desk_prefs(&p));
+    mi_desk_stop();configure("");
+    p.order=MI_HUB_DEFAULT_ORDER;
+    assert(mi_desk_prefs(&p) && p.order==0x6213);
+    mi_desk_ack_prefs(&p);
+    // Immediate undo after applying a remote order must not get lost.
+    p.order=MI_HUB_DEFAULT_ORDER;
+    assert(!mi_desk_prefs(&p));
+    mi_desk_stop();configure("");
+    p.order=0x213;
+    assert(mi_desk_prefs(&p) && p.order==0x321);
+    mi_desk_ack_prefs(&p);
+    p.order=MI_HUB_DEFAULT_ORDER;
+    assert(!mi_desk_prefs(&p));
     {
         // Simulate a destination the app cannot replace, without changing
         // platform permissions. No failed edit may alter the live route.

@@ -30,9 +30,10 @@ typedef struct {
     WCHAR monitorKeys[HUB_MAX_MONITORS][32], monitorDevices[HUB_MAX_MONITORS][64];
     HMONITOR monitorHandles[HUB_MAX_MONITORS];
     BOOL monitorHidden[HUB_MAX_MONITORS];
+    BOOL voiceEnabled; // Local speech preference, independent of the LAN connection.
 } HubSnapshot;
 enum { HUB_SETTINGS=1, HUB_LINK, HUB_INPUT=4, HUB_CYCLE, HUB_CLIP, HUB_RESTORE,
-       HUB_DISPLAY_SETTINGS, HUB_SELECT_MONITOR, HUB_CLIP_SETTINGS }; // select by zero-based index, no input switch
+       HUB_DISPLAY_SETTINGS, HUB_SELECT_MONITOR, HUB_CLIP_SETTINGS, HUB_VOICE, HUB_VOICE_SETTINGS }; // select by zero-based index, no input switch
 
 typedef BOOL (*HubRead)(HubSnapshot *, BOOL showClipType);
 typedef void (*HubAction)(int action, DWORD value, const HubSnapshot *target);

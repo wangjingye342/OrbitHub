@@ -72,7 +72,14 @@ do {
     precondition(prefs.hover == .automatic && prefs.shortcut == .space && prefs.showMenu)
     precondition(HubShortcut(rawValue:4) == .shiftSpace && HubShortcut.menu.last == .off)
     precondition(HubShortcut.shiftSpace.binding == HandoffBinding(key:49,modifiers:[.control,.shift]))
-    precondition(prefs.modules == HubModules() && prefs.modules.visible == [.shelf,.display,.clipboard])
+    precondition(prefs.modules == HubModules() && prefs.modules.visible == [.shelf,.display,.clipboard,.voice])
+    precondition(HubModule.voice.rawValue == Int32(MI_HUB_VOICE))
+    ephemeral.set(0x321,forKey:"Hub.ModuleOrder")
+    precondition(prefs.modules == HubModules())
+    ephemeral.set(0x123,forKey:"Hub.ModuleOrder")
+    precondition(prefs.modules.visible == [.clipboard,.display,.shelf])
+    prefs.modules = HubModules(order:0x321,shelfUnits:2)
+    precondition(HubPreferences(UserDefaults(suiteName:suite)!).modules.visible == [.shelf,.display,.clipboard])
     let custom = HubModules(order:0x54321,shelfUnits:3)
     prefs.modules = custom
     precondition(HubPreferences(UserDefaults(suiteName:suite)!).modules == custom)
@@ -81,7 +88,18 @@ do {
     ephemeral.set(0x33,forKey:"Hub.ModuleOrder")
     ephemeral.set(9,forKey:"Hub.ShelfUnits")
     precondition(prefs.modules == HubModules())
+    app.appearance = NSAppearance(named:.aqua)
     let editor = HubLayoutEditor(prefs.modules)
+    checkSettingsWindow(editor.panel,cards:false)
+    let background = editor.panel.contentView!.subviews.compactMap { $0 as? NSBox }.first!
+    checkSettingsColor(background.fillColor,0x292c32)
+    app.appearance = NSAppearance(named:.darkAqua)
+    checkSettingsWindow(editor.panel,cards:false)
+    app.appearance = originalAppearance
+    editor.move(HubModule.voice.rawValue,by:-3)
+    precondition(editor.draft.visible == [.voice,.shelf,.display,.clipboard])
+    editor.toggle(.voice)
+    precondition(editor.draft.visible == [.shelf,.display,.clipboard])
     editor.toggle(.device)
     editor.move(HubModule.device.rawValue, by:-1)
     precondition(editor.draft.visible == [.shelf,.display,.device,.clipboard] && prefs.modules == HubModules())
@@ -493,9 +511,9 @@ do {
         precondition(saved.triggerScreens.isEmpty)
     }
     precondition(external.window.midX == -1280 && external.window.maxY == 970)
-    precondition(external.window.width == 816 && external.canvas.width == 756)
+    precondition(external.window.width == 886 && external.canvas.width == 820)
     let retina = HubAnchor(frame: external.frame, camera: nil, backingScale: 2)
-    precondition(retina.window.width == 756 && builtIn.window.width == 756)
+    precondition(retina.window.width == 820 && builtIn.window.width == 820)
     let tallCamera = HubAnchor(frame: builtIn.frame, camera:NSRect(x:662,y:944,width:188,height:38))
     precondition(tallCamera.moduleInset == 38 && tallCamera.window.height == 116)
     precondition(tallCamera.moduleInset >= tallCamera.camera!.height)
@@ -503,7 +521,7 @@ do {
     let wideCutout = HubAnchor(frame: builtIn.frame, camera: NSRect(x: 537,y: 948,width: 438,height: 34))
     precondition(wideCutout.moduleInset == 34 && wideCutout.window.height == 112)
     let small = HubAnchor(frame: NSRect(x: 0,y: 0,width: 640,height: 480),camera: nil)
-    precondition(small.window.width == 596 && small.window.minX == 22 && small.layout.maxScroll == 160)
+    precondition(small.window.width == 596 && small.window.minX == 22 && small.layout.maxScroll == 224)
     let tiny = HubAnchor(frame: NSRect(x:0,y:0,width:500,height:450),camera:nil)
     precondition(tiny.window.width == 500 && tiny.canvas.width == 596)
     precondition(builtIn.window.height == 110 && builtIn.canvas.height == 110)
@@ -535,7 +553,26 @@ do {
         }
     }
     precondition(HubFrameClock.interval(for:0) == HubFrameClock.interval(for:60))
-    for rate in [60, 75, 90, 120, 144, 165] {
+    // Early/late display-link delivery should not make the toolbar bob
+    // backwards. Simulate a real 160 Hz refresh train with uneven callbacks.
+    let interval160 = HubFrameClock.interval(for:160)
+    precondition(abs(interval160 - 0.00625) < 1e-10)
+    let firstFrame = HubMotion.travel(HubMotion.fraction(elapsed:interval160,duration:HubMotion.openDuration))
+    precondition(HubMotion.spread(firstFrame) > 0 && HubMotion.spread(firstFrame) < 0.04)
+    precondition(abs(HubMotion.depth(firstFrame)) < 0.000001)
+    var shownAt = 1.0
+    for i in 1...34 {
+        let next = 1 + Double(i) * interval160
+        let now = next - (i.isMultiple(of:2) ? 0.001 : 0.005)
+        let sample = HubFrameClock.frameTime(now:now,target:next,previous:shownAt)
+        precondition(abs(sample - shownAt - interval160) < 1e-10)
+        shownAt = sample
+    }
+    precondition(HubFrameClock.frameTime(now:2,target:.nan,previous:1) == 2)
+    precondition(HubFrameClock.frameTime(now:2,target:100,previous:1) == 2)
+    precondition(HubFrameClock.frameTime(now:2,target:1.5,previous:1) == 2)
+    precondition(HubFrameClock.frameTime(now:2,target:2.003,previous:2.005) == 2.005)
+    for rate in [60, 75, 90, 120, 144, 160, 165, 240] {
         let period = HubFrameClock.interval(for:rate)
         precondition(abs(period*Double(rate)-1) < 0.000001)
         for ending in [CGFloat(0),CGFloat(1)] {
@@ -590,19 +627,22 @@ do {
     precondition(HubRail.margin == 12 && HubRail.markSize == 32.5 && HubRail.leading/2 - 14 == HubRail.margin)
     precondition(HubRail.height == 68 && HubRail.moduleTop == 6 && HubRail.moduleHeight == 56)
     precondition(HubRail.trackTop == 61 && HubRail.trackTop > HubRail.margin+HubRail.keyHeight)
-    precondition(builtIn.layout.width == 744 && HubRail.shoulder == 6)
+    precondition(builtIn.layout.width == 808 && HubRail.shoulder == 6)
     precondition(HubRail.clipScale == 0.90 && HubRail.clipTint == 0.22)
     for count in 0...8 {
         let sized = builtIn.configured(HubModules(),inputCount:count)
         let columns = count == 0 ? 3 : min(count,4)
         let width = 16 + 48*columns
-        precondition(sized.window.width == CGFloat(548+width))
+        precondition(sized.window.width == CGFloat(612+width))
         precondition(sized.window.midX == builtIn.window.midX && sized.window.maxY == builtIn.window.maxY)
         precondition(mi_hub_width(sized.layout,1) == Double(width))
         precondition(mi_hub_width(sized.layout,2) == 160)
         precondition(mi_hub_x(sized.layout,2,0) == Double(372+width))
-        let lastSlot = NSRect(x:HubRail.shoulder+CGFloat(mi_hub_x(sized.layout,2,0)),y:HubRail.moduleTop,width:160,height:HubRail.moduleHeight)
+        precondition(mi_hub_width(sized.layout,3) == 64)
+        precondition(mi_hub_x(sized.layout,3,0) == Double(532+width))
+        let lastSlot = NSRect(x:HubRail.shoulder+CGFloat(mi_hub_x(sized.layout,3,0)),y:HubRail.moduleTop,width:64,height:HubRail.moduleHeight)
         let lastBoard = HubRail.board(lastSlot)
+        precondition(lastBoard.size == NSSize(width:48,height:44) && lastBoard.midY == HubRail.center)
         precondition(lastBoard.minY == HubRail.margin && HubRail.height-lastBoard.maxY == HubRail.margin)
         precondition(sized.canvas.maxX-HubRail.shoulder-lastBoard.maxX == HubRail.margin)
         let unit = NSRect(x:0,y:0,width:CGFloat(width),height:HubRail.height)
@@ -680,6 +720,34 @@ do {
             }
         }
     }
+    // Check the compact template independently from the toolbar lamp.
+    // A template drawn under either display scale must retain a clear outer
+    // edge and a centred silhouette, including the antenna.
+    do {
+        let icon = HubVoiceGlyph.template
+        precondition(icon.isTemplate && icon.size == NSSize(width:16,height:16))
+        for scale in [1,2] {
+            let n = 16*scale
+            let bitmap = NSBitmapImageRep(bitmapDataPlanes:nil,pixelsWide:n,pixelsHigh:n,bitsPerSample:8,
+                samplesPerPixel:4,hasAlpha:true,isPlanar:false,colorSpaceName:.deviceRGB,
+                bytesPerRow:0,bitsPerPixel:0)!
+            bitmap.size = icon.size
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep:bitmap)!
+            icon.draw(in:NSRect(origin:.zero,size:icon.size),from:.zero,operation:.copy,fraction:1)
+            NSGraphicsContext.restoreGraphicsState()
+            var ink = NSRect.null
+            for y in 0..<n {
+                for x in 0..<n where bitmap.colorAt(x:x,y:y)!.alphaComponent > 0.5 {
+                    ink = ink.union(NSRect(x:CGFloat(x),y:CGFloat(y),width:1,height:1))
+                }
+            }
+            let s = CGFloat(scale)
+            precondition(!ink.isNull && ink.width >= 11*s && ink.height >= 9*s)
+            precondition(abs(ink.midX/s-8) <= 1 && abs(ink.midY/s-8) <= 1)
+            precondition(ink.minX >= 1 && ink.minY >= 1 && ink.maxX < CGFloat(n) && ink.maxY < CGFloat(n))
+        }
+    }
     let hubView = HubSurface(anchor: builtIn)
     var data = HubSnapshot()
     data.online = true
@@ -703,8 +771,8 @@ do {
     screen.contentView = hubView
     let clock = HubFrameClock()
     precondition(!clock.isRunning)
-    clock.start(on:hubView) {}
-    clock.start(on:hubView) {}
+    clock.start(on:hubView) { _ in }
+    clock.start(on:hubView) { _ in }
     precondition(clock.isRunning)
     clock.stop()
     clock.stop()
@@ -721,7 +789,8 @@ do {
     let displayCenters = (0..<4).map { displayStart + 24 + 48*$0 }
     let clipCenters = (0..<3).map { clipStart + 24 + 48*$0 }
     let keyCenters = displayCenters + clipCenters
-    let samples = keyCenters + [displayCenters[3]-4,displayCenters[3]+4,displayCenters[0]+4]
+    let voiceCenter = clipStart + 3*48 + 16 + 24
+    let samples = keyCenters + [displayCenters[3]-4,displayCenters[3]+4,displayCenters[0]+4,voiceCenter]
     func renderHub(_ state: String) throws {
         hubView.layoutSubtreeIfNeeded()
         let capture = hubView.bitmapImageRepForCachingDisplay(in: hubView.bounds)!
@@ -804,7 +873,12 @@ do {
     precondition(hubView.action(at:NSPoint(x:54,y:keyY)) == nil)
     precondition(hubView.action(at:NSPoint(x:737,y:keyY)) == .toggle(.files))
     precondition(hubView.action(at:NSPoint(x:738,y:keyY)) == nil)
-    precondition(hubView.contextActions(at:NSPoint(x:746,y:keyY)).isEmpty)
+    precondition(hubView.contextActions(at:NSPoint(x:810,y:keyY)).isEmpty)
+    precondition(hubView.contextActions(at:NSPoint(x:778,y:keyY)).contains { $0.action == .preferences(.general) })
+    precondition(hubView.action(at:NSPoint(x:753,y:keyY)) == nil)
+    precondition(hubView.action(at:NSPoint(x:754,y:keyY)) == .voice)
+    precondition(hubView.action(at:NSPoint(x:801,y:keyY)) == .voice)
+    precondition(hubView.action(at:NSPoint(x:802,y:keyY)) == nil)
     precondition(hubView.action(at:NSPoint(x:702,y:24)) == nil)
     precondition(hubView.action(at:NSPoint(x:338,y:keyY)) == .add)
     precondition(hubView.action(at:NSPoint(x:83,y:keyY)) == .export(data.files[0]))
@@ -818,6 +892,26 @@ do {
     precondition(lamps[9].greenComponent > 0.66 && lamps[8].blueComponent > 0.66)
     precondition(lamps[1].greenComponent < 0.4 && lamps[2].greenComponent < 0.4)
     precondition(lamps[4].blueComponent > 0.7 && lamps[5].greenComponent < 0.4 && lamps[6].redComponent > 0.7)
+    precondition(lamps[10].greenComponent < 0.4)
+    hover(hubView,CGFloat(voiceCenter),keyY)
+    try renderHub("voice-off")
+    precondition(hubView.hoverHint == "开启智能体语音播报")
+    let voiceClicks = picked.count
+    click(hubView,CGFloat(voiceCenter),keyY)
+    precondition(picked.count == voiceClicks + 1 && picked.last == .voice)
+    hubView.snapshot.voiceEnabled = true
+    try renderHub("voice-on")
+    precondition(hubView.hoverHint == "关闭智能体语音播报")
+    precondition(lamps[10].greenComponent > 0.65 && lamps[10].greenComponent > lamps[10].blueComponent)
+    precondition(zip(keyShades,initialShades).allSatisfy { abs($0.0-$0.1) < 0.02 })
+    mouseButton(hubView,.leftMouseDown,CGFloat(voiceCenter),keyY)
+    mouseButton(hubView,.leftMouseUp,711,keyY)
+    precondition(picked.count == voiceClicks + 1)
+    hover(hubView,22,0)
+    mouseButton(hubView,.leftMouseDown,CGFloat(voiceCenter),keyY)
+    hubView.snapshot.voiceEnabled = false // Settings changed during the press.
+    mouseButton(hubView,.leftMouseUp,CGFloat(voiceCenter),keyY)
+    precondition(picked.count == voiceClicks + 1)
     hubView.snapshot.model.peerCode = 15
     try renderHub("peer-current")
     // USB-C must be a continuous amber light, including its centre.
@@ -902,16 +996,23 @@ do {
     try renderHub("source-hint")
     precondition(hubView.toolTip == nil && hubView.hoverHint?.contains("DisplayPort") == true)
     hover(hubView,22,0)
+    hubView.progress = 0
+    hubView.prepareReveal()
     hubView.progress = 0.41
     try renderHub("expanding")
     precondition(hubView.action(at:NSPoint(x:430,y:keyY)) == nil)
     hubView.progress = HubMotion.travel(0.68)
     try renderHub("opening-late")
+    let openingImages = hubView.previewRevealImages
+    precondition(openingImages.count == 2)
     precondition(hubView.action(at:NSPoint(x:430,y:keyY)) == nil)
     hubView.progress *= 1-HubMotion.travel(0.38,opening:false)
     try renderHub("reversing")
     precondition(hubView.action(at:NSPoint(x:430,y:keyY)) == nil)
+    precondition(hubView.previewRevealImages.count == 2)
+    precondition(zip(openingImages,hubView.previewRevealImages).allSatisfy { $0.0 === $0.1 })
     hubView.progress = 1
+    precondition(hubView.previewRevealImages.isEmpty)
     try renderHub("inline")
     click(hubView,92,keyY)
     click(hubView,143,keyY,modifiers:.command)
@@ -1015,7 +1116,8 @@ do {
         let tail = CGFloat(displayStart + 48*columns)
         precondition(hubView.action(at:NSPoint(x:tail,y:keyY)) == nil)
         precondition(hubView.action(at:NSPoint(x:tail+16,y:keyY)) == .toggle(.image))
-        precondition(hubView.action(at:NSPoint(x:CGFloat(totalWidth-40),y:keyY)) == .toggle(.files))
+        precondition(hubView.action(at:NSPoint(x:CGFloat(totalWidth-104),y:keyY)) == .toggle(.files))
+        precondition(hubView.action(at:NSPoint(x:CGFloat(totalWidth-40),y:keyY)) == .voice)
     }
     precondition(hubView.action(at:NSPoint(x:421,y:keyY)) == nil)
     precondition(hubView.contextActions(at:NSPoint(x:421,y:keyY)).contains { $0.action == .monitor(1) })
@@ -1070,6 +1172,10 @@ do {
         try render("small-clipboard")
         precondition(view.showsClipboard)
         precondition(view.action(at:NSPoint(x:541,y:HubRail.center)) == .toggle(.files))
+        view.scroll(horizontal:0,vertical:-1,precise:false)
+        try render("small-voice")
+        precondition(view.offset == 224)
+        precondition(view.action(at:NSPoint(x:554,y:HubRail.center)) == .voice)
     }
     // One-port and four-port displays have different wheel stops. At rest
     // a clipped shelf exposes only complete file cells and reachable arrows.
@@ -1101,6 +1207,21 @@ do {
         precondition(view.action(at:NSPoint(x:90,y:keyY)) == .source(16))
         precondition(view.action(at:NSPoint(x:186,y:keyY)) == .editLayout)
         precondition(view.action(at:NSPoint(x:391,y:keyY)) == .editLayout)
+    }
+    try inspect(builtIn.configured(HubModules(order:0x6,shelfUnits:1))) { view, render in
+        view.snapshot.online = false
+        view.snapshot.canEnable = false
+        try render("voice-only")
+        precondition(view.action(at:NSPoint(x:90,y:keyY)) == .voice)
+        precondition(view.action(at:NSPoint(x:154,y:keyY)) == .editLayout)
+        var events = [HubAction]()
+        view.onAction = { events.append($0) }
+        key(view,124)
+        key(view,125)
+        try render("voice-keyboard-focus")
+        precondition(events.isEmpty && view.hoverHint == "开启智能体语音播报")
+        key(view,36)
+        precondition(events == [.voice])
     }
     try inspect(retina) { view, render in
         try render("external")
@@ -1219,4 +1340,4 @@ do {
         precondition(view.bounds.height == builtIn.canvas.height)
     }
 }
-print("OrbitHub 48-point key pitch, display resizing, variable-rate notch animation and reversal, hidden icon recovery, layout editing, scrolling, inline switching, file selection, paging, keyboard, joined backplates, single lamps, monitor menu and fixed Orbit control tests passed.")
+print("OrbitHub 48-point key pitch, display resizing, variable-rate notch animation and reversal, hidden icon recovery, layout editing, scrolling, inline switching, file selection, paging, keyboard, joined backplates, single lamps, local voice switch, monitor menu and fixed Orbit control tests passed.")

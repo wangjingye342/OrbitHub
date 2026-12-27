@@ -462,9 +462,9 @@ MIDeskRoute mi_desk_probe_route(){Guard g;return g.m.route(0,0,0,true);}
 int mi_desk_prefs(MIDeskPrefs* p){
     if(!p)return 0;
     Guard g;
-    int order=int(p->order);
+    int order=sharedOrder(p->order);
     bool changed=g.e.poll(Order,order);
-    p->order=uint32_t(order);
+    if(changed)p->order=localOrder(uint32_t(order),p->order);
     changed|=g.e.poll(Units,p->units);changed|=g.e.poll(Size,p->size);
     changed|=g.e.poll(Shortcut,p->shortcut);changed|=g.e.poll(Dwell,p->dwell);
     return changed;
@@ -497,7 +497,7 @@ int mi_desk_triggers(MIDeskTriggers* p){
 void mi_desk_ack_prefs(const MIDeskPrefs *p){
     if(!p)return;
     Guard g;auto& mirrors=g.e.mirrors;
-    mirrors[Order].ack({int(p->order)});mirrors[Units].ack({p->units});
+    mirrors[Order].ack({sharedOrder(p->order)});mirrors[Units].ack({p->units});
     mirrors[Size].ack({p->size});mirrors[Shortcut].ack({p->shortcut});mirrors[Dwell].ack({p->dwell});
 }
 void mi_desk_ack_triggers(const MIDeskTriggers *p){

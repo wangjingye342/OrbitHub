@@ -390,7 +390,7 @@ enum Permissions {
         @objc private func restartApp() {
             #if !HUB_PREVIEW
             guard Permissions.installed, !restart.isHidden, attachedSheet == nil else { return }
-            let alert = NSAlert()
+            let alert = SettingsTheme.alert()
             alert.messageText = "重启 OrbitHub 并检查权限？"
             alert.informativeText = "正在进行的传输可能中断。请等传输完成后再重启。应用会自动回到此页。"
             alert.addButton(withTitle: "重启 OrbitHub")
@@ -431,6 +431,7 @@ enum Permissions {
         @objc private func dismissGuide() { close() }
 
         private func build() {
+            SettingsTheme.apply(to:self)
             title = "OrbitHub · 权限检查"
             titleVisibility = .hidden
             titlebarAppearsTransparent = true
@@ -438,6 +439,8 @@ enum Permissions {
             isReleasedWhenClosed = false
             let width: CGFloat = 510
             let stack = NSStackView()
+            stack.wantsLayer = true
+            stack.layer?.backgroundColor = SettingsTheme.background.cgColor
             stack.orientation = .vertical
             stack.alignment = .leading
             stack.edgeInsets = NSEdgeInsets(top: 4, left: 22, bottom: 20, right: 22)
@@ -513,7 +516,7 @@ enum Permissions {
             let icon = NSImageView()
             icon.image = NSImage(systemSymbolName: pane.symbol, accessibilityDescription: nil)
             icon.symbolConfiguration = .init(pointSize: 16, weight: .regular)
-            icon.contentTintColor = pane == .disk ? .secondaryLabelColor : .controlAccentColor
+            icon.contentTintColor = pane == .disk ? .secondaryLabelColor : SettingsTheme.accent
             let title = NSTextField(labelWithString: pane.title)
             title.font = .systemFont(ofSize: 13, weight: .medium)
             let detail = NSTextField(labelWithString: pane.detail)

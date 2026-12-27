@@ -30,13 +30,14 @@ xcrun clang -O2 -target "$ARCH-apple-macos12.0" -c ../shared/clipboard.c -o "$ob
 xcrun clang -O2 -target "$ARCH-apple-macos12.0" -c ../shared/pair.c -o "$obj/pair.o"
 xcrun clang -O2 -target "$ARCH-apple-macos12.0" -c ../shared/monocypher/monocypher.c -o "$obj/monocypher.o"
 xcrun clang -O2 -fobjc-arc -target "$ARCH-apple-macos12.0" -c Sources/HDR.m -o "$obj/HDR.o"
-for file in shelf shelf_sync shelf_store desk; do
+for file in shelf shelf_sync shelf_store desk agent_events; do
     xcrun clang++ -std=c++17 -O2 -target "$ARCH-apple-macos12.0" -c "../shared/$file.cpp" -o "$obj/$file.o"
 done
 swiftc -O -import-objc-header ../shared/wire.h "$obj"/*.o \
     -target "${ARCH}-apple-macos12.0" \
     -o "$APP/Contents/MacOS/OrbitHub" \
     Sources/Permissions.swift \
+    Sources/AgentVoice.swift \
     Sources/DisplayMemory.swift \
     Sources/ImageClipboard.swift \
     Sources/ClipboardItems.swift \
@@ -47,7 +48,7 @@ swiftc -O -import-objc-header ../shared/wire.h "$obj"/*.o \
     Sources/main.swift \
     Sources/Settings.swift \
     Sources/Update.swift \
-    -lc++ -framework Carbon -framework ImageIO -framework Cocoa -framework IOKit -framework CoreGraphics -lz
+    -lc++ -lsqlite3 -framework AVFoundation -framework Carbon -framework ImageIO -framework Cocoa -framework IOKit -framework CoreGraphics -lz
 
 # 临时签名只提供完整性检查，不代表开发者身份或 Apple 公证。
 codesign --force --sign - "$APP"

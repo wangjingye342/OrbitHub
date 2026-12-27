@@ -1,5 +1,6 @@
 // Offscreen test for LAN and clipboard preferences, using sample data only.
 #include "../windows/settings.cpp"
+#include "../windows/agent_settings.h"
 #include "../windows/hub_settings.h"
 #include <cassert>
 // Keep the renderer independent of the network, real displays and Logitech HID.
@@ -65,14 +66,20 @@ int mi_desk_preview_layout(int slot,int x,int y,MIDeskRect* out,int capacity){
 int mi_desk_move(int slot,int x,int y){desktop[slot].x=x;desktop[slot].y=y;return 1;}
 int mi_desk_reset_layout(){return 1;}
 uint64_t mi_desk_revision(){return 1;}
+static void checkPixel(Bitmap &image,int x,int y,unsigned rgb){
+    Color pixel;
+    assert(image.GetPixel(x,y,&pixel)==Ok && pixel.GetValue()==Glass::rgb(rgb).GetValue());
+}
+
 static void testDesk(const CLSID &png){
     using namespace OrbitDesk;
     Editor e;
     e.load();
-    auto render=[&](const WCHAR *file,bool dark,float scale){
-        e.dark=dark;e.scale=scale;
+    auto render=[&](const WCHAR *file,float scale){
+        e.dark=g_set.th.dark;e.scale=scale;
         Bitmap view(int(e.width*scale),int(e.height*scale),PixelFormat32bppPARGB);
         {Graphics g(&view);e.paint(g);}
+        checkPixel(view,4,4,0x202228);
         assert(view.Save(file,&png,NULL)==Ok);
         if(e.dragging())return;
         e.focus=-1;
@@ -87,8 +94,8 @@ static void testDesk(const CLSID &png){
         }
         e.focus=-1;e.advanceFocus(-1);assert(e.focus==Done);e.focus=-1;
     };
-    render(L"settings-desk.png",true,1);
-    render(L"settings-desk-light.png",false,1.5f);
+    render(L"settings-desk.png",1);
+    render(L"settings-desk-150.png",1.5f);
     auto r=e.region(Group+1);
     e.pressed=Group+1;e.origin={r.X,r.Y};
     e.finish({r.X+1,r.Y+1});assert(desktop[1].x==4480);
@@ -96,7 +103,7 @@ static void testDesk(const CLSID &png){
     MIDeskRect pending[3]{};
     e.offset={-1920*e.zoom,1080*e.zoom};
     assert(e.preview(pending) && pending[1].x==2560 && desktop[1].x==4480);
-    render(L"settings-desk-preview.png",true,1);
+    render(L"settings-desk-preview.png",1);
     e.finish({r.X-1920*e.zoom,r.Y+1080*e.zoom});
     assert(desktop[1].x==2560 && desktop[1].y==1080);
     e.pressed=Group+1;desktop[0].x=40;
@@ -106,7 +113,7 @@ static void testDesk(const CLSID &png){
     assert(channels[2][0]==3); // Hidden controls cannot change a binding.
     e.perform(KeysPage);assert(!e.visible(Group));
     e.perform(Mapping);assert(spatial);
-    render(L"settings-desk-channels.png",true,1);
+    render(L"settings-desk-channels.png",1);
     e.perform(e.channelId(2,MI_DESK_MOUSE,2));
     assert(channels[2][0]==2 && channels[0][0]==3 && channels[2][1]==3);
     e.perform(e.channelId(1,MI_DESK_KEYBOARD,3));
@@ -119,14 +126,14 @@ static void testDesk(const CLSID &png){
     e.load();
     auto mac=e.region(Group+1);
     assert(e.hit({mac.X+1,mac.GetBottom()-4})==-1);
-    render(L"settings-desk-two.png",false,1);
-    render(L"settings-desk-stack.png",true,1.5f);
+    render(L"settings-desk-two.png",1);
+    render(L"settings-desk-stack.png",1.5f);
     role=MI_DESK_LOCAL;e.load();
     assert(!wcscmp(e.mapName(1),L"对端") && !wcscmp(e.state(1),L"对端"));
     role=MI_DESK_FOLLOW;me=0;e.load();
     assert(!wcscmp(e.mapName(1),L"电脑 B") && !wcscmp(e.state(1),L"待加入"));
     me=-1;e.load();e.perform(Three);assert(members==2);
-    render(L"settings-desk-waiting.png",true,1);
+    render(L"settings-desk-waiting.png",1);
     e.advanceFocus(1);assert(e.focus==Done);
     e.advanceFocus(-1);assert(e.focus==Done);
     e.perform(Mapping);assert(!spatial);
@@ -147,7 +154,8 @@ static void runSettingsTests() {
     }
     UiGetTheme(&g_set.th);
     g_set.hover=g_set.hoverTab=g_set.focusRow=-1;
-    g_set.th.dark=TRUE;
+    assert(g_set.th.dark && g_set.th.panel==RGB(32,34,40));
+    assert(g_set.th.card==RGB(41,44,50) && g_set.th.field==RGB(25,27,32));
     g_set.scale=1.5f;
     g_set.tab=STAB_LINK;
     g_set.tabPosition=STAB_LINK;
@@ -239,8 +247,19 @@ static void runSettingsTests() {
         {STAB_GENERAL,SR_ROW,406,0,L"调试日志",L"点击打开",FALSE,TRUE}
     };
     assert(g_set.n + sizeof other / sizeof other[0] <= MAX_ROWS);
-    memcpy(g_set.rows+g_set.n,other,sizeof other);
-    g_set.n += sizeof other / sizeof other[0];
+    int head=int(_countof(other))-3;
+    memcpy(g_set.rows+g_set.n,other,head*sizeof(SetRow));
+    g_set.n+=head;
+    SetRow disabledVoice[8]{};
+    assert(buildVoiceRows(disabledVoice,OH_VOICE_TITLES|OH_VOICE_TOAST,L"",L"",L"未开启")==8);
+    assert(!disabledVoice[2].enabled && !disabledVoice[3].enabled && !disabledVoice[5].enabled);
+    assert(disabledVoice[1].enabled && disabledVoice[4].enabled && disabledVoice[6].enabled);
+    int voice=buildVoiceRows(g_set.rows+g_set.n,OH_VOICE_ON|OH_VOICE_TITLES|OH_VOICE_TOAST|OH_VOICE_ATTENTION,L"已接入",L"正在连接",L"等待新任务");
+    assert(voice==8 && g_set.rows[g_set.n+1].on && !g_set.rows[g_set.n+3].on);
+    g_set.n+=voice;
+    assert(g_set.n+3<=MAX_ROWS);
+    memcpy(g_set.rows+g_set.n,other+head,3*sizeof(SetRow));
+    g_set.n+=3;
     computeSize();
     int h=g_set.h;
     for (int t=0;t<TAB_COUNT;t++) {
@@ -268,12 +287,11 @@ static void runSettingsTests() {
     for(float scale:{1.f,1.25f,1.5f,2.f}){
         g_set.scale=scale;
         g_set.maxHeight=0;
-        for(BOOL dark:{TRUE,FALSE})for(int tab=0;tab<TAB_COUNT;tab++){
+        for(int tab=0;tab<TAB_COUNT;tab++){
             g_set.tab=tab;g_set.tabPosition=float(tab);g_set.offset=g_set.targetOffset=0;
-            g_set.th.dark=dark;
             computeSize();
             assert(g_set.w==S(SET_W) && g_set.h<=S(PAGE_H)+1);
-            if(tab==STAB_HANDOFF)assert(g_set.maxOffset>0);
+            if(tab==STAB_HANDOFF || tab==STAB_GENERAL)assert(g_set.maxOffset>0);
             else if(tab!=STAB_LINK)assert(!g_set.maxOffset);
             assert(hitRow(NULL,S(500),S(TITLE_H-1))==-1);
             int last=-1;
@@ -284,11 +302,18 @@ static void runSettingsTests() {
             }
             assert(last!=-1 && nextFocus(g_set.n,-1)==last);
             auto paintPage=[&](const WCHAR* suffix){
-                if(scale>1 && !dark)return;
                 Bitmap b(g_set.w,g_set.h,PixelFormat32bppPARGB);
                 {Graphics g(&b);drawSettings(g,g_set.w,g_set.h,scOf(NULL));}
+                checkPixel(b,4,4,0x191b20);
+                checkPixel(b,S(RAIL_W+4),4,0x202228);
+                if(!g_set.offset){
+                    for(int i=0;i<g_set.n;++i)if(g_set.rowVis[i] && g_set.rows[i].kind==SR_SWITCH){
+                        checkPixel(b,S(CARD_X+24),S(g_set.rowDip[i].top+5),0x292c32);
+                        break;
+                    }
+                }
                 WCHAR file[96];
-                swprintf(file,96,L"settings-%ls-%ls-%d%ls.png",slugs[tab],dark?L"dark":L"light",int(scale*100),suffix);
+                swprintf(file,96,L"settings-%ls-dark-%d%ls.png",slugs[tab],int(scale*100),suffix);
                 assert(b.Save(file,&png,NULL)==Ok);
             };
             paintPage(L"");
@@ -357,13 +382,12 @@ static void runSettingsTests() {
             }
             if(!entry.enabled)assert(!OrbitDevice::apply(entry,0));
         }
-        for(int page:{0,1})for(bool dark:{true,false}){
-            g_set.th.dark=dark;
+        for(int page:{0,1}){
             g_set.offset=page?g_set.maxOffset:0;
             Bitmap bitmap(g_set.w,g_set.h,PixelFormat32bppPARGB);
             {Graphics g(&bitmap);drawSettings(g,g_set.w,g_set.h,1);}
             WCHAR out[96];
-            swprintf(out,96,L"device-%d-%ls-%d.png",slot,dark?L"dark":L"light",page);
+            swprintf(out,96,L"device-%d-dark-%d.png",slot,page);
             assert(bitmap.Save(out,&png,NULL)==Ok);
         }
     }
@@ -392,7 +416,8 @@ static void runSettingsTests() {
     g_pick.items=choices;
     g_pick.sel=1;
     g_pick.hover=-1;
-    g_pick.th.dark=TRUE;
+    UiGetTheme(&g_pick.th);
+    assert(g_pick.th.dark && g_pick.th.panel==g_set.th.panel);
     wcscpy(g_pick.title,L"单张图片上限");
     assert(pickRow(45,1)==-1 && pickRow(46,1)==0);
     assert(pickTarget(0,49,1)==-1 && pickTarget(297,72,1)==-1);
@@ -418,11 +443,12 @@ static void runSettingsTests() {
         Graphics g(&picker);
         drawPicker(g,2.f);
     }
+    checkPixel(picker,4,4,0x202228);
     assert(picker.Save(L"settings-choices.png",&png,NULL)==Ok);
     for(bool direct:{false,true}) {
         OrbitHandoff::Recorder recorder;
         recorder.direct=direct;
-        recorder.dark=direct;
+        recorder.dark=g_set.th.dark;
         recorder.input(VK_CONTROL,MOD_CONTROL);
         assert(!!recorder.warning==direct);
         recorder.input('C',0);
@@ -435,6 +461,7 @@ static void runSettingsTests() {
         assert(recorder.hit(MAKELPARAM(300,173))==2);
         Bitmap shot(recorder.width,recorder.height,PixelFormat32bppPARGB);
         {Graphics g(&shot);recorder.paint(g);}
+        checkPixel(shot,4,4,0x202228);
         assert(shot.Save(direct?L"settings-record-direct.png":L"settings-record-chord.png",&png,NULL)==Ok);
     }
     g_pick.items=handoffEdges;

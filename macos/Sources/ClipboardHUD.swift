@@ -1,4 +1,5 @@
 import Cocoa
+import QuartzCore
 
 // The only text shown by the overlay comes from these fixed labels. No
 // clipboard data, file names or peer addresses cross the UI callback.
@@ -137,8 +138,49 @@ final class ClipboardPill: NSView {
     }
     static let size = canvasSize(enlarged: false)
     override var isOpaque: Bool { false }
-    var notice: ClipboardNotice? { didSet { needsDisplay = true } }
-    var angle: CGFloat = 0 { didSet { needsDisplay = true } }
+    var notice: ClipboardNotice? {
+        didSet {
+            if notice?.icon != .progress || notice?.percent != -1 {
+                spinner?.removeFromSuperlayer()
+                spinner = nil
+            }
+            needsDisplay = true
+        }
+    }
+    private var spinner: CAShapeLayer?
+    var angle: CGFloat = 0 {
+        didSet {
+            guard let spinner, oldValue != angle else { return }
+            // Rotate only the arc. The text, bevel and blurred shadow never
+            // need to be measured or rasterised again on a progress tick.
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            spinner.setAffineTransform(CGAffineTransform(rotationAngle:-angle * .pi / 180))
+            CATransaction.commit()
+        }
+    }
+
+    private func placeSpinner(on layer: CALayer, center: NSPoint, radius: CGFloat,
+                              width: CGFloat, color: NSColor) {
+        let arc = spinner ?? CAShapeLayer()
+        let path = CGMutablePath()
+        path.addArc(center:CGPoint(x:10,y:10), radius:radius, startAngle:.pi/2,
+                    endAngle:-CGFloat.pi/12, clockwise:true)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        arc.bounds = CGRect(x:0,y:0,width:20,height:20)
+        arc.position = center
+        arc.strokeColor = color.cgColor
+        arc.fillColor = nil
+        arc.lineWidth = width
+        arc.lineCap = .round
+        arc.path = path
+        arc.contentsScale = window?.backingScaleFactor ?? 1
+        arc.setAffineTransform(CGAffineTransform(rotationAngle:-angle * .pi / 180))
+        if arc.superlayer !== layer { layer.addSublayer(arc) }
+        spinner = arc
+        CATransaction.commit()
+    }
 
     func choices(_ answer: ((Bool) -> Void)?) {
         for case let button as ClipboardChoice in subviews {
@@ -209,9 +251,13 @@ final class ClipboardPill: NSView {
             glass.color(0x65b2ff, 0.28).setStroke()
             circle.stroke()
             glass.color(0x65b2ff).setStroke()
-            let start = item.percent < 0 ? 90 - angle : 90
-            let sweep: CGFloat = item.percent < 0 ? 105 : max(1, CGFloat(item.percent) * 3.6)
-            mark.appendArc(withCenter: center, radius: radius, startAngle: start, endAngle: start - sweep, clockwise: true)
+            if item.percent < 0, let layer, wantsLayer {
+                placeSpinner(on:layer, center:center, radius:radius, width:mark.lineWidth, color:glass.color(0x65b2ff))
+            } else {
+                let start = item.percent < 0 ? 90 - angle : 90
+                let sweep: CGFloat = item.percent < 0 ? 105 : max(1, CGFloat(item.percent) * 3.6)
+                mark.appendArc(withCenter:center, radius:radius, startAngle:start, endAngle:start-sweep, clockwise:true)
+            }
         case .success:
             glass.color(0x5fde9c).setStroke()
             circle.stroke()
@@ -231,6 +277,43 @@ final class ClipboardPill: NSView {
     }
 }
 
+// A fixed window reserves the entire travel below the resting position.
+// Moving the native window per frame snapped a 12pt rise to 12 steps at 1x,
+// regardless of how many refreshes the monitor could show.
+final class ClipboardStage: NSView {
+    let pill: ClipboardPill
+
+    static func size(for pill: NSSize) -> NSSize {
+        NSSize(width:pill.width, height:pill.height + ClipboardPose.travel)
+    }
+
+    init(_ pill: ClipboardPill) {
+        self.pill = pill
+        super.init(frame:NSRect(origin:.zero, size:Self.size(for:pill.frame.size)))
+        wantsLayer = true
+        pill.wantsLayer = true
+        pill.layerContentsRedrawPolicy = .onSetNeedsDisplay
+        addSubview(pill)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    func apply(_ pose: ClipboardPose, interactive: Bool) {
+        // Move consent buttons in AppKit coordinates so normal hit testing
+        // follows the visible controls. Passive pills use subpixel translation.
+        let y = interactive ? ClipboardPose.travel - pose.drop : ClipboardPose.travel
+        let translation = interactive ? 0 : -pose.drop
+        let alpha = max(0.01,pose.opacity)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if pill.frame.minY != y { pill.setFrameOrigin(NSPoint(x:0,y:y)) }
+        if let layer, layer.sublayerTransform.m42 != translation {
+            layer.sublayerTransform = CATransform3DMakeTranslation(0,translation,0)
+        }
+        if alphaValue != alpha { alphaValue = alpha }
+        CATransaction.commit()
+    }
+}
+
 private final class ClipboardPanel: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
@@ -239,7 +322,8 @@ private final class ClipboardPanel: NSPanel {
 struct ClipboardPose {
     static let enter: TimeInterval = 0.160, exit: TimeInterval = 0.130
     var opacity: CGFloat = 0
-    var drop: CGFloat = 12
+    static let travel: CGFloat = 12
+    var drop: CGFloat = ClipboardPose.travel
 
     func sample(elapsed: TimeInterval, remaining: TimeInterval, motion: Bool) -> ClipboardPose {
         guard motion else { return ClipboardPose(opacity: 1, drop: 0) }
@@ -255,8 +339,9 @@ final class ClipboardHUD {
     static let shared = ClipboardHUD()
     var unavailableDisplay: (() -> CGDirectDisplayID?)?
     private let pill = ClipboardPill(frame: NSRect(origin: .zero, size: ClipboardPill.size))
+    private lazy var stage = ClipboardStage(pill)
     private lazy var panel: NSPanel = {
-        let view = ClipboardPanel(contentRect: pill.bounds, styleMask: [.borderless, .nonactivatingPanel],
+        let view = ClipboardPanel(contentRect: stage.bounds, styleMask: [.borderless, .nonactivatingPanel],
                                   backing: .buffered, defer: false)
         view.isOpaque = false
         view.backgroundColor = .clear
@@ -267,14 +352,14 @@ final class ClipboardHUD {
         view.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .stationary]
         view.level = .statusBar
         view.animationBehavior = .none
-        view.contentView = pill
+        view.contentView = stage
         return view
     }()
     private var latest: UInt64 = 0, retired: UInt64 = 0, answered: UInt64 = 0
     private var prompt: UInt64?
     private var firstEvent: TimeInterval = 0, shown: TimeInterval = 0, hideAt: TimeInterval = 0
-    private var destination = NSPoint.zero
     private var animate = true
+    private var displayedAt: CFTimeInterval = 0
     private var delay: Timer?, wake: Timer?
     private var origin = ClipboardPose()
     private let clock = HubFrameClock()
@@ -315,7 +400,7 @@ final class ClipboardHUD {
         delay?.invalidate()
         delay = nil
         latest = token
-        firstEvent = ProcessInfo.processInfo.systemUptime
+        firstEvent = CACurrentMediaTime()
         prompt = token
         let notice = ClipboardNotice(count: count, bytes: bytes)
         present(notice) { [weak self] allow in
@@ -334,7 +419,7 @@ final class ClipboardHUD {
         } else { answered = max(answered, token) }
         if prompt != nil { dismiss() }
         guard let notice = ClipboardNotice(phase: phase, kind: kind, percent: percent, result: result) else { return }
-        let now = ProcessInfo.processInfo.systemUptime
+        let now = CACurrentMediaTime()
         if token != latest { latest = token; firstEvent = now }
         delay?.invalidate()
         delay = nil
@@ -358,7 +443,6 @@ final class ClipboardHUD {
     }
 
     private func present(_ item: ClipboardNotice, answer: ((Bool) -> Void)? = nil) {
-        let now = ProcessInfo.processInfo.systemUptime
         // The shared display can remain in the extended desktop while its
         // input is on the other computer. Prefer a screen we can still see.
         let screens = NSScreen.screens
@@ -374,23 +458,33 @@ final class ClipboardHUD {
         let frame = screen.visibleFrame
         let size = ClipboardPill.canvasSize(enlarged: PopupSizing.compactUltrawide(screen),
                                            confirming: answer != nil)
-        if pill.frame.size != size { panel.setContentSize(size) }
+        let destination = NSPoint(x:(frame.midX - size.width / 2).rounded(),
+            y:(frame.minY + frame.height * 0.10 - PopupSizing.gutter - ClipboardPose.travel).rounded())
+        let area = NSRect(origin:destination,size:ClipboardStage.size(for:size))
+        if panel.frame != area {
+            // A transfer may continue on a second display at a different rate.
+            clock.stop()
+            panel.setFrame(area,display:false)
+        }
+        if pill.frame.size != size { pill.setFrameSize(size) }
         if let answer { pill.choices(answer) }
         panel.ignoresMouseEvents = answer == nil
-        destination = NSPoint(x: (frame.midX - pill.bounds.width / 2).rounded(),
-                              y: (frame.minY + frame.height * 0.10 - PopupSizing.gutter).rounded())
-        animate = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        if !panel.isVisible {
-            origin = ClipboardPose()
-            shown = now
-            panel.alphaValue = animate ? 0.01 : 1
-            panel.setFrameOrigin(destination)
-            panel.orderFrontRegardless()
-        } else if now > hideAt - ClipboardPose.exit {
-            origin = origin.sample(elapsed: now - shown, remaining: hideAt - now, motion: animate)
-            shown = now
-        }
         pill.notice = item
+        animate = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let now = CACurrentMediaTime()
+        if !panel.isVisible {
+            origin = animate ? ClipboardPose() : ClipboardPose(opacity:1,drop:0)
+            displayedAt = now
+            stage.apply(origin,interactive:answer != nil)
+            panel.orderFrontRegardless()
+            shown = CACurrentMediaTime()
+        } else if max(now,displayedAt) > hideAt - ClipboardPose.exit {
+            // Continue from the last rendered pose, even when a new result
+            // arrives between the display-link callback and presentation.
+            let resume = max(now,displayedAt)
+            origin = origin.sample(elapsed: resume - shown, remaining: hideAt - resume, motion: animate)
+            shown = resume
+        }
         // Also retire a missing terminal event after the transport timeout.
         hideAt = now + (answer != nil ? 30 : item.icon == .progress ? 45 : item.icon == .success ? 1.05 : 2.1)
         scheduleWake(at: animate ? hideAt - ClipboardPose.exit : hideAt)
@@ -401,7 +495,7 @@ final class ClipboardHUD {
     // suspended (for example while the panel is covered by another Space).
     private func scheduleWake(at time: TimeInterval) {
         wake?.invalidate()
-        let wait = max(0, time - ProcessInfo.processInfo.systemUptime)
+        let wait = max(0, time - CACurrentMediaTime())
         let timer = Timer(fire: Date(timeIntervalSinceNow: wait), interval: 0, repeats: false) { [weak self] _ in
             guard let self else { return }
             if time < self.hideAt { self.scheduleWake(at: self.hideAt) }
@@ -411,21 +505,20 @@ final class ClipboardHUD {
         RunLoop.main.add(timer, forMode: .common)
     }
 
-    private func refresh() {
-        let now = ProcessInfo.processInfo.systemUptime
+    private func refresh(at target: CFTimeInterval = 0) {
+        let now = CACurrentMediaTime()
         guard now < hideAt else { dismiss(); return }
-        let elapsed = now - shown, remaining = hideAt - now
+        displayedAt = max(now,max(displayedAt,target))
+        let elapsed = displayedAt - shown, remaining = hideAt - displayedAt
+        if animate && NSWorkspace.shared.accessibilityDisplayShouldReduceMotion { animate = false }
         let pose = origin.sample(elapsed: elapsed, remaining: remaining, motion: animate)
-        let alpha = max(0.01, pose.opacity)
-        if panel.alphaValue != alpha { panel.alphaValue = alpha }
-        let scale = panel.backingScaleFactor
-        let y = ((destination.y - pose.drop) * scale).rounded() / scale
-        let point = NSPoint(x: destination.x, y: y)
-        if panel.frame.origin != point { panel.setFrameOrigin(point) }
+        stage.apply(pose,interactive:prompt != nil)
         let spin = pill.notice?.icon == .progress && (pill.notice?.percent ?? 0) < 0
         if animate && spin { pill.angle = CGFloat(elapsed * 400) }
         if animate && (spin || elapsed < ClipboardPose.enter || remaining <= ClipboardPose.exit) {
-            clock.start(on: pill) { [weak self] in self?.refresh() }
+            if !clock.isRunning {
+                clock.start(on:pill) { [weak self] time in self?.refresh(at:time) }
+            }
         } else {
             clock.stop()
         }
