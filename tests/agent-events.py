@@ -329,6 +329,7 @@ def test_antigravity_sources(api, home):
             write("late-history", 1, db=app)
             assert poll() == 0
             # The same summary can be mirrored in more than one data root.
+            now = int(time.time())
             write("shared", 3, db=ide)
             write("shared", 3, db=app)
             assert poll() == ("antigravity", "complete", "IDE", "shared:3")
@@ -339,11 +340,19 @@ def test_antigravity_sources(api, home):
                 assert poll() == 0
         with closing(connect("antigravity-cli", "")) as cli:
             assert poll() == 0
-            cli.execute("INSERT INTO conversation_summaries VALUES('shared',?,0,0,?,?,'')",
+            # The CLI starts after an IPC/locking test and has its own
+            # baseline. Never timestamp a new CLI task before that baseline.
+            now = int(time.time())
+            cli.execute("INSERT INTO conversation_summaries VALUES('old-cli',?,0,0,?,?,'')",
+                        (IDLE, now, now-3600))
+            assert poll() == 0
+            write("ide-first", 3)
+            assert poll() == ("antigravity", "complete", "IDE", "ide-first:3")
+            cli.execute("INSERT INTO conversation_summaries VALUES('ide-first',?,0,0,?,?,'')",
                         (IDLE, now, now))
             assert poll() == 0
-            write("shared", 4)
-            assert poll() == ("antigravity", "complete", "IDE", "shared:4")
+            write("ide-first", 4)
+            assert poll() == ("antigravity", "complete", "IDE", "ide-first:4")
             cli.execute("INSERT INTO conversation_summaries VALUES('cli-first',?,0,0,?,?,'')",
                         (IDLE, now, now))
             assert poll() == ("antigravity", "complete", "", f"cli-first:t{now*1000}")
