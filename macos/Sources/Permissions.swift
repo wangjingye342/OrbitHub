@@ -56,11 +56,20 @@ enum Permissions {
             return false
         }
 
-        func open(modern: Bool = Pane.modern, using launch: (URL) -> Bool) -> Bool {
+        // macOS 27.3 retired the old security?Privacy_AllFiles link.
+        static var legacyDiskLink: Bool {
+            if #available(macOS 27.3, *) { return false }
+            return true
+        }
+
+        func open(modern: Bool = Pane.modern, legacyDisk: Bool = Pane.legacyDiskLink,
+                  using launch: (URL) -> Bool) -> Bool {
             let current = "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension"
             let old = "x-apple.systempreferences:com.apple.preference.security"
-            let addresses = modern ? [current + "?" + rawValue, old + "?" + rawValue, current + "?Privacy", old]
-                                   : [old + "?" + rawValue, old]
+            var addresses = modern ? [current + "?" + rawValue] : []
+            if self != .disk || legacyDisk { addresses.append(old + "?" + rawValue) }
+            if modern { addresses.append(current + "?Privacy") }
+            addresses.append(old)
             for address in addresses + ["x-apple.systempreferences:"] {
                 if let url = URL(string: address), launch(url) { return true }
             }
@@ -212,7 +221,27 @@ enum Permissions {
                       legacy: Bundle.main.object(forInfoDictionaryKey: "OrbitHubLegacyUpdate") != nil)
     }
 
+    // A second copy may have replaced the bundle while a permission prompt
+    // or a restart confirmation was open. In that case keep this app running.
+    struct RunningFile: Equatable {
+        let url: URL
+        let volume, inode: UInt64
+
+        init?(_ executable: URL?) {
+            let fm = FileManager.default
+            guard let executable, fm.isExecutableFile(atPath: executable.path),
+                  let info = try? fm.attributesOfItem(atPath: executable.path),
+                  let volume = info[.systemNumber] as? NSNumber,
+                  let inode = info[.systemFileNumber] as? NSNumber else { return nil }
+            self.url = executable
+            self.volume = volume.uint64Value
+            self.inode = inode.uint64Value
+        }
+    }
+    private static var launchFile: RunningFile?
+
     static func firstLaunch() {
+        launchFile = RunningFile(Bundle.main.executableURL)
         relaunched = CommandLine.arguments.contains(recheckArgument)
         if installed && relaunched {
             showGuide()
@@ -301,6 +330,7 @@ enum Permissions {
         }
 
         override func close() {
+            Permissions.relaunched = false
             blocked.removeAll()
             caption.stringValue = "返回 OrbitHub 时会自动复查可检测的权限。"
             super.close()
@@ -324,6 +354,7 @@ enum Permissions {
 
         func refresh() {
             let input = Permissions.inputAccess
+            if input.canListen { Permissions.relaunched = false }
             Permissions.inputChecked?(input.canListen)
             let policy = Permissions.clipboardStatus
             for pane in Pane.allCases {
@@ -366,6 +397,11 @@ enum Permissions {
             alert.addButton(withTitle: "取消")
             alert.beginSheetModal(for: self) { [weak self] response in
                 guard response == .alertFirstButtonReturn, let self else { return }
+                guard let original = Permissions.launchFile,
+                      original == Permissions.RunningFile(Bundle.main.executableURL) else {
+                    self.hint.stringValue = "无法核对应用位置，已取消重启。请在访达中确认 OrbitHub 的位置。"
+                    return
+                }
                 do {
                     let task = Permissions.relaunchTask(app: Bundle.main.bundleURL, pid: ProcessInfo.processInfo.processIdentifier)
                     try task.run()

@@ -77,15 +77,20 @@ do {
     let current = "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension"
     for (pane, query) in routes {
         var attempts = [String]()
-        precondition(pane.open(modern: true) { attempts.append($0.absoluteString); return attempts.count == 2 })
+        precondition(pane.open(modern: true, legacyDisk: true) { attempts.append($0.absoluteString); return attempts.count == 2 })
         precondition(attempts == [current + "?" + query, legacy + "?" + query])
         attempts.removeAll()
-        precondition(pane.open(modern: false) { attempts.append($0.absoluteString); return true })
+        precondition(pane.open(modern: false, legacyDisk: true) { attempts.append($0.absoluteString); return true })
         precondition(attempts == [legacy + "?" + query])
         attempts.removeAll()
-        precondition(!pane.open(modern: true) { attempts.append($0.absoluteString); return false })
+        precondition(!pane.open(modern: true, legacyDisk: true) { attempts.append($0.absoluteString); return false })
         precondition(attempts.suffix(3) == [current + "?Privacy", legacy, "x-apple.systempreferences:"])
     }
+    var diskAttempts = [String]()
+    precondition(!Permissions.Pane.disk.open(modern: true, legacyDisk: false) {
+        diskAttempts.append($0.absoluteString); return false
+    })
+    precondition(!diskAttempts.contains(legacy + "?Privacy_AllFiles") && diskAttempts.contains(current + "?Privacy"))
     func status(_ pane: Permissions.Pane, online: Bool = false, allowed: Bool = false,
                 clip: Permissions.Status = .system, failed: Bool = false,
                 supported: Bool = true) -> Permissions.Status {
@@ -117,6 +122,11 @@ do {
     for path in ["/Volumes/Test/OrbitHub.app","/private/x/AppTranslocation/y/OrbitHub.app"] {
         precondition(!Permissions.installedCopy(URL(fileURLWithPath: path), legacy: false))
     }
+    let sampleFile = URL(fileURLWithPath: "/bin/echo")
+    guard let running = Permissions.RunningFile(sampleFile) else { fatalError("Missing test opener") }
+    precondition(running == Permissions.RunningFile(sampleFile))
+    precondition(running != Permissions.RunningFile(URL(fileURLWithPath: "/bin/cat")))
+    precondition(Permissions.RunningFile(nil) == nil)
     let child = Process()
     child.executableURL = URL(fileURLWithPath: "/bin/cat")
     let gate = Pipe()
