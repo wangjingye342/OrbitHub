@@ -45,4 +45,4 @@ Windows 安装程序未签名，Mac 应用使用临时签名，未经 Apple 公�
 
 ## 开发与许可
 
-[界面与模块设计规范](docs/design/OrbitHub.md) · [构建与测试](docs/OrbitHub.md#构建与测试) · [MIT 许可证](LICENSE) · [Monocypher 许可](shared/monocypher/LICENCE.md)
+[Mac 真机测试与开发交接](docs/MacHandoff.md) · [界面与模块设计规范](docs/design/OrbitHub.md) · [构建与测试](docs/OrbitHub.md#构建与测试) · [MIT 许可证](LICENSE) · [Monocypher 许可](shared/monocypher/LICENCE.md)
