@@ -1340,4 +1340,5 @@ do {
         precondition(view.bounds.height == builtIn.canvas.height)
     }
 }
+precondition(settingsColorFailures.isEmpty,settingsColorFailures.sorted().joined(separator:"\n"))
 print("OrbitHub 48-point key pitch, display resizing, variable-rate notch animation and reversal, hidden icon recovery, layout editing, scrolling, inline switching, file selection, paging, keyboard, joined backplates, single lamps, local voice switch, monitor menu and fixed Orbit control tests passed.")

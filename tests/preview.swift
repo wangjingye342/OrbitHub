@@ -276,12 +276,19 @@ func findControls<T:NSView>(_ view:NSView,_ type:T.Type) -> [T] {
 func checkDarkAppearance(_ appearance:NSAppearance?) {
     precondition(appearance?.bestMatch(from:[.aqua,.darkAqua]) == .darkAqua)
 }
-func checkSettingsColor(_ color:NSColor?,_ hex:Int) {
-    guard let rgb = color?.usingColorSpace(.sRGB) else { preconditionFailure("Missing settings color") }
-    precondition(rgb.alphaComponent > 0.99 &&
-        abs(rgb.redComponent*255-CGFloat(hex >> 16)) < 3 &&
-        abs(rgb.greenComponent*255-CGFloat((hex >> 8)&255)) < 3 &&
-        abs(rgb.blueComponent*255-CGFloat(hex&255)) < 3)
+// Keep rendering the remaining pages on a color mismatch. Collect the source
+// and measured value so CI preserves screenshots for the failing appearance.
+var settingsColorFailures = Set<String>()
+func checkSettingsColor(_ color:NSColor?,_ hex:Int,line:Int = #line) {
+    guard let rgb = color?.usingColorSpace(.sRGB) else { preconditionFailure("Missing settings color at \(line)") }
+    let expected = [hex >> 16, (hex >> 8) & 255, hex & 255].map { CGFloat($0) }
+    let sample = [rgb.redComponent,rgb.greenComponent,rgb.blueComponent].map { $0*255 }
+    if rgb.alphaComponent <= 0.99 || Swift.zip(expected,sample).contains(where:{ abs($0.0-$0.1) >= 3 }) {
+        let detail = "Settings line \(line) expected \(expected), got \(sample) alpha \(rgb.alphaComponent)"
+        if settingsColorFailures.insert(detail).inserted {
+            FileHandle.standardError.write(Data((detail+"\n").utf8))
+        }
+    }
 }
 func checkSettingsWindow(_ window:NSWindow, cards:Bool = true) {
     checkDarkAppearance(window.appearance)
@@ -301,6 +308,8 @@ func checkSettingsWindow(_ window:NSWindow, cards:Bool = true) {
         checkDarkAppearance(picker.menu?.appearance)
     }
 }
+checkSettingsColor(SettingsTheme.background,0x222429)
+checkSettingsColor(SettingsTheme.sidebar,0x191b20)
 checkSettingsColor(SettingsTheme.selection,0x29384e)
 checkSettingsColor(SettingsTheme.accent,0x8ec6ff)
 checkDarkAppearance(SettingsTheme.alert().window.appearance)

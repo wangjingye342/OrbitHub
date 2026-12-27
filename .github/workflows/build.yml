@@ -28,6 +28,31 @@ jobs:
         with:
           fetch-depth: 0
 
+      # Catch AppKit regressions early and keep the rendered previews on failure.
+      - name: Render AppKit settings and toolbar with sample data
+        run: |
+          tmp=$(mktemp -d)
+          sed '/^let app = NSApplication.shared/,$d' macos/Sources/main.swift > "$tmp/main.swift"
+          cat tests/preview.swift tests/mac-hub.swift >> "$tmp/main.swift"
+          clang -c shared/clipboard.c -o "$tmp/clipboard.o"
+          clang -c shared/wire.c -o "$tmp/wire.o"
+          clang -c shared/handoff.c -o "$tmp/handoff.o"
+          clang -c macos/handoff_hid.c -o "$tmp/handoff-hid.o"
+          clang -fobjc-arc -c macos/Sources/HDR.m -o "$tmp/HDR.o"
+          clang -c shared/pair.c -o "$tmp/pair.o"
+          clang -c shared/monocypher/monocypher.c -o "$tmp/monocypher.o"
+          for file in shelf shelf_sync shelf_store desk agent_events; do
+            clang++ -std=c++17 -c "shared/$file.cpp" -o "$tmp/$file.o"
+          done
+          swiftc -D HUB_PREVIEW -import-objc-header shared/wire.h "$tmp"/*.o "$tmp/main.swift" \
+            macos/Sources/{DisplayMemory,Permissions,AgentVoice,ClipboardItems,ImageClipboard,ClipboardHUD,Glass,Hub,Handoff,Settings,Update}.swift -lc++ -lsqlite3 -framework AVFoundation -framework Carbon -framework ImageIO -framework Cocoa -framework IOKit -framework CoreGraphics -lz -o "$tmp/render"
+          "$tmp/render"
+      - uses: actions/upload-artifact@v4
+        if: always() && !cancelled()
+        with:
+          name: AppKit-preview
+          path: mac-*.png
+
       - name: Test shared protocol
         run: |
           clang tests/wire.c shared/wire.c -o wire-test
@@ -80,31 +105,6 @@ jobs:
           cd macos
           chmod +x build.sh
           ./build.sh
-
-      - name: Render AppKit settings and toolbar with sample data
-        if: always() && !cancelled()
-        run: |
-          tmp=$(mktemp -d)
-          sed '/^let app = NSApplication.shared/,$d' macos/Sources/main.swift > "$tmp/main.swift"
-          cat tests/preview.swift tests/mac-hub.swift >> "$tmp/main.swift"
-          clang -c shared/clipboard.c -o "$tmp/clipboard.o"
-          clang -c shared/wire.c -o "$tmp/wire.o"
-          clang -c shared/handoff.c -o "$tmp/handoff.o"
-          clang -c macos/handoff_hid.c -o "$tmp/handoff-hid.o"
-          clang -fobjc-arc -c macos/Sources/HDR.m -o "$tmp/HDR.o"
-          clang -c shared/pair.c -o "$tmp/pair.o"
-          clang -c shared/monocypher/monocypher.c -o "$tmp/monocypher.o"
-          for file in shelf shelf_sync shelf_store desk agent_events; do
-            clang++ -std=c++17 -c "shared/$file.cpp" -o "$tmp/$file.o"
-          done
-          swiftc -D HUB_PREVIEW -import-objc-header shared/wire.h "$tmp"/*.o "$tmp/main.swift" \
-            macos/Sources/{DisplayMemory,Permissions,AgentVoice,ClipboardItems,ImageClipboard,ClipboardHUD,Glass,Hub,Handoff,Settings,Update}.swift -lc++ -lsqlite3 -framework AVFoundation -framework Carbon -framework ImageIO -framework Cocoa -framework IOKit -framework CoreGraphics -lz -o "$tmp/render"
-          "$tmp/render"
-      - uses: actions/upload-artifact@v4
-        if: always() && !cancelled()
-        with:
-          name: AppKit-preview
-          path: mac-*.png
 
       - name: Package (dmg)
         run: |
