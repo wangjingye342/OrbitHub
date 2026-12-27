@@ -281,6 +281,9 @@ func checkDarkAppearance(_ appearance:NSAppearance?) {
 var settingsColorFailures = Set<String>()
 func checkSettingsColor(_ color:NSColor?,_ hex:Int,line:Int = #line) {
     guard let rgb = color?.usingColorSpace(.sRGB) else { preconditionFailure("Missing settings color at \(line)") }
+    checkSettingsRGB(rgb,hex,line:line)
+}
+func checkSettingsRGB(_ rgb:NSColor,_ hex:Int,line:Int = #line) {
     let expected = [hex >> 16, (hex >> 8) & 255, hex & 255].map { CGFloat($0) }
     let sample = [rgb.redComponent,rgb.greenComponent,rgb.blueComponent].map { $0*255 }
     if rgb.alphaComponent <= 0.99 || Swift.zip(expected,sample).contains(where:{ abs($0.0-$0.1) >= 3 }) {
@@ -437,7 +440,12 @@ for dark in [false,true] {
         }
         content.cacheDisplay(in:content.bounds,to:bitmap)
         let rail = findControls(content,SettingsTabs.self).first!
-        checkSettingsColor(bitmap.colorAt(x:3,y:bitmap.pixelsHigh/2),rail.sidebar ? 0x191b20 : 0x222429)
+        // Compare the same RGB samples as the exported PNG. AppKit can wrap
+        // these bytes in a calibrated NSColor. Converting that wrapper to
+        // sRGB again turns the sidebar's (25,27,32) into (33,36,43).
+        let sidebarPixel = bitmap.colorAt(x:3,y:bitmap.pixelsHigh/2)!
+        checkSettingsRGB(sidebarPixel,rail.sidebar ? 0x191b20 : 0x222429)
+        checkSettingsRGB(bitmap.colorAt(x:bitmap.pixelsWide-6,y:5)!,0x222429)
         let suffix = dark ? "-dark" : ""
         try bitmap.representation(using:.png,properties:[:])!.write(to:URL(fileURLWithPath:"mac-\(filename)\(suffix).png"))
     }
