@@ -16,6 +16,11 @@ static void saveSelected(void) {saves++;}
 static int toggles, lastCommand;
 void Hub_Toggle(void){toggles++;}
 static void openSettings(int tab){requestedTab=tab;}
+static DWORD voiceFlags=OH_VOICE_TITLES;
+static int refreshes;
+DWORD VoiceFlags(void){return voiceFlags;}
+void VoiceConfigure(DWORD value){voiceFlags=value;}
+static void refreshSettings(void){refreshes++;}
 static void onSettingsAction(int id,int idx){assert(0);}
 static void doSet(DWORD value){writes++;}
 static void dbglog(const char *fmt,...){}
@@ -174,6 +179,17 @@ int main(void) {
     g_monTotal=0;g_monSel=0;
     assert(readHub(&v,FALSE) && !v.current && !v.peer && !v.displayCount && !*v.monitorNames[7]);
     rejected(&v,0);
+    // Voice works with no display, preserves other flags and ignores a stale click.
+    assert(!v.voiceEnabled);
+    hubAction(HUB_VOICE_SETTINGS,0,&v);
+    assert(requestedTab==STAB_GENERAL && !refreshes);
+    hubAction(HUB_VOICE,1,&v);
+    assert(VoiceFlags()==(OH_VOICE_TITLES|OH_VOICE_ON) && refreshes==1);
+    hubAction(HUB_VOICE,1,&v);
+    assert(VoiceFlags()==(OH_VOICE_TITLES|OH_VOICE_ON) && refreshes==1);
+    assert(readHub(&v,FALSE) && v.voiceEnabled);
+    hubAction(HUB_VOICE,0,&v);
+    assert(VoiceFlags()==OH_VOICE_TITLES && refreshes==2 && !writes && saves==3);
     CloseHandle(g_evtWork);
     DeleteCriticalSection(&g_cs);
     puts("Offline monitor picker: private/shared, local/peer priority, hidden, stale and duplicate outputs, 0/2/8 displays, label fallback, no writes passed.");
