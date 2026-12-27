@@ -65,6 +65,12 @@ struct Engine {
     std::atomic<uint64_t> generation{0};
     bool stopping=false,prompted=false,bound=false,saveError=false;
     string key,hint,peer,peerScope;
+    // A third member without a clipboard pairing may edit the same three
+    // preferences. It never gets a transfer mask, a listener or a binding.
+    bool controlsOnly(const char* binding)const{
+        return binding && !*binding && peer.empty() && m.sharing() && m.editable()
+            && !m.trust.empty() && !m.cfg.ids[1].empty();
+    }
     bool clipShared(const char* binding)const{
         return binding && !peer.empty() && peer==binding && m.sharing() && m.editable()
             && !m.trust.empty() && m.clipScope==peerScope;
@@ -513,11 +519,11 @@ int mi_desk_limit(int n){return scalarPref(Limit,n);}
 int mi_desk_hover(int n){return mi_device_sync(MI_DEVICE_HOVER,n,"");}
 int mi_desk_collapse(int n){return scalarPref(Collapse,n);}
 int mi_desk_clip_shared(const char *binding){
-    Guard g;return g.e.clipShared(binding);
+    Guard g;return g.e.clipShared(binding) || g.e.controlsOnly(binding);
 }
 int mi_desk_clip(int local,const char *binding){
     Guard g;
-    if(!binding || !*binding)return 0;
+    if(!binding || !*binding)return g.e.controlsOnly(binding)?g.m.clipMask(0):0;
     return g.e.clipShared(binding)?g.m.clipMask(local):local&7;
 }
 int mi_desk_clip_sync(int local,const char *binding){
@@ -531,11 +537,11 @@ int mi_desk_clip_sync(int local,const char *binding){
 }
 int mi_desk_clip_toggle(int kind,int on,const char *binding){
     Guard g;
-    if(!binding || !*binding || !range(on,0,1) || (kind!=1 && kind!=2 && kind!=4))return 0;
+    if(!binding || (!*binding && !g.e.controlsOnly(binding)) || !range(on,0,1) || (kind!=1 && kind!=2 && kind!=4))return 0;
     // The native clipboard is also usable if the optional hub failed to start.
     if(!g.m.initialized)return 1;
     if(g.e.peer!=binding)return 0;
-    if(!g.e.clipShared(binding))return 1; // standalone, no change to the profile
+    if(!g.e.clipShared(binding) && !g.e.controlsOnly(binding))return 1; // standalone
     auto f=kind==1?ClipImage:kind==2?ClipText:ClipFiles;
     return g.e.edit([&]{return g.m.set(f,{on});});
 }
@@ -565,7 +571,7 @@ static DeviceRow* localRow(Model& m){
     return &row;
 }
 static const DeviceRow* device(const Model& m,int slot){
-    if(!m.initialized || !range(slot,0,2) || m.cfg.ids[slot].empty())return nullptr;
+    if(!m.initialized || !range(slot,0,2) || m.cfg.ids[slot].empty() || m.legacy[slot])return nullptr;
     auto& row=m.data.devices.rows[slot];
     return row.os?&row:nullptr;
 }

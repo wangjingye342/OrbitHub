@@ -1933,7 +1933,7 @@ static int clipLocalMask(const char *binding) {
 }
 
 static int clipMask(const char *binding) {
-    return *binding ? mi_desk_clip(clipLocalMask(binding),binding) : 0;
+    return mi_desk_clip(clipLocalMask(binding),binding);
 }
 
 static void saveClipBindings(HKEY k) {
@@ -2041,6 +2041,7 @@ static void clipChanged(void) {
 static const WCHAR *clipStatus(BOOL ready,int enabled,BOOL shared) {
     if(!g_linkOn)return L"请先启用局域网联动";
     if(!enabled)return ready || shared ? L"已关闭" : L"请先连接另一台电脑";
+    if(!ready && shared && !*peerPin)return L"仅同步设置 · 本机未配对";
     if(!ready)return L"等待对端上线";
     if(clipListenerFailed)return L"无法监听剪贴板，正在重试";
     if(!clipActive)return L"正在连接剪贴板";

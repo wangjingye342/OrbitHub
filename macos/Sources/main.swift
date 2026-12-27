@@ -651,8 +651,8 @@ enum ClipboardSync {
     static func isEnabled(_ kind: ClipboardKind) -> Bool { mask & kind.rawValue != 0 }
     static var sharesSettings: Bool { mi_desk_clip_shared(binding) != 0 }
     private static func canEnable(for peer: String) -> Bool {
-        !peer.isEmpty && Store.linkEnabled &&
-            (mi_desk_clip_shared(peer) != 0 || (Link.online && !Link.peerIp.isEmpty))
+        Store.linkEnabled &&
+            (mi_desk_clip_shared(peer) != 0 || (!peer.isEmpty && Link.online && !Link.peerIp.isEmpty))
     }
     static var canEnable: Bool { canEnable(for: binding) }
     static var limitMB: Int {
@@ -663,18 +663,19 @@ enum ClipboardSync {
     static func enable(_ on: Bool, for kind: ClipboardKind) {
         let peer = binding
         let allowed = canEnable(for: peer)
-        guard !peer.isEmpty, !on || allowed else { return }
+        guard !peer.isEmpty || mi_desk_clip_shared(peer) != 0, !on || allowed else { return }
         guard mi_desk_clip_toggle(kind.rawValue, on ? 1 : 0, peer) != 0 else {
             ClipboardHUD.shared.showHandoff("剪贴板设置未保存，请重试", warning: true)
             return
         }
-        preferences.setEnabled(on, binding: peer, canEnable: allowed, for: kind)
+        if !peer.isEmpty { preferences.setEnabled(on, binding: peer, canEnable: allowed, for: kind) }
         tick()
     }
 
     static var status: String {
         if !Store.linkEnabled { return "请先启用局域网联动" }
         if !enabled { return canEnable ? "已关闭" : "请先连接另一台电脑" }
+        if binding.isEmpty && sharesSettings { return "仅同步设置 · 本机未配对" }
         guard Link.online else { return "等待对端上线" }
         if clipboard?.readFailed == true { return "无法读取图片，请重新复制" }
         if Permissions.clipboardStatus == .denied { return "请允许从其他 App 粘贴" }

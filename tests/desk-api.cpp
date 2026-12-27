@@ -223,6 +223,11 @@ int main(){
     configure(key);
     assert(mi_desk_clip_shared(binding) && mi_desk_clip_sync(4,binding)==1);
     assert(mi_desk_clip_sync(6,binding)==3);
+    // Shared controls on an unpaired member do not grant content access.
+    binding="";configure(key);
+    assert(mi_desk_clip_shared(binding) && mi_desk_clip(0,binding)==1);
+    assert(mi_desk_clip_toggle(2,1,binding) && mi_desk_clip(0,binding)==3);
+    assert(mi_desk_clip_sync(7,binding)==0 && !mi_desk_clip_shared(nullptr));
     mi_desk_stop();configure("");
     assert(mi_desk_role()==MI_DESK_FOLLOW && mi_desk_self()==1);
     configure(""); // a regular tick does not request a seed

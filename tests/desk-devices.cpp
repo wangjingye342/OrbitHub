@@ -73,7 +73,8 @@ static void replicas(){
     Message msg;
     assert(msg.decode(wire) && msg.extended);
     auto bare=wire.substr(0,wire.find('\n'));
-    assert(msg.decode(bare) && !msg.extended && c.receive(bare));
+    assert(msg.decode(bare) && !msg.extended && c.receive(bare) && c.legacy[0]);
+    assert(c.receive(wire) && !c.legacy[0]);
     assert(!msg.decode(wire+" junk") && !msg.decode(bare+"\nP2 2 00 -1"));
     // Make sure the maximum geometry, node label, settings and display
     // names fit even for a three-member profile using Chinese labels.

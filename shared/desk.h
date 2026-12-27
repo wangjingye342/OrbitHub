@@ -66,7 +66,8 @@ int mi_desk_label_set(const char *model,int code,const char *title,const char *s
 const char *mi_desk_label_get(const char *model,int code,int shortName);
 // Bits 1/2/4 = images/text/files. binding is the local mi_clip_binding for
 // the current peer, never carried by a profile message. Read-only queries
-// do not seed defaults. Sync returns the mask to persist for this peer only.
+// do not seed defaults. A group editor with no paired peer sees the common
+// switch values, but sync returns an empty mask and never starts a transfer.
 int mi_desk_clip_shared(const char *binding);
 int mi_desk_clip(int local,const char *binding);
 int mi_desk_clip_sync(int local,const char *binding);

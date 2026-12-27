@@ -196,6 +196,7 @@ struct Model {
     Extension data;
     std::array<Node,3> peers{};
     std::array<Clock::time_point,3> seen{};
+    std::array<bool,3> legacy{}; // A downgraded peer can still exchange base settings.
     int role=MI_DESK_UNSET;
     string trust,clipScope; // Local fingerprints only, never included in Message.
     std::set<string> rivals;
@@ -268,7 +269,7 @@ struct Model {
         cfg.clock=0;
         for(auto& s:cfg.stamps)if(s.first)s={++cfg.clock,own.id};
         role=mode;trust=sharing()?fingerprint:"";
-        conflict=false;peers={};seen={};touch();
+        conflict=false;peers={};seen={};legacy={};touch();
     }
     const Node& node(int i)const{return i==self()?own:peers[i];}
     bool online(int i)const{
@@ -330,6 +331,10 @@ struct Model {
         seen[from]=Clock::now();
         if(!(peers[from]==msg.sender)){peers[from]=msg.sender;touch();}
         if(!msg.full)return true;
+        if(legacy[from]==msg.extended){
+            legacy[from]=!msg.extended;
+            ++revision;
+        }
         if(msg.extended){
             if(data.devices.merge(msg.data.devices,from))touch();
             if(data.labels.merge(msg.data.labels))touch();
