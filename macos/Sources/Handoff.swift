@@ -494,7 +494,7 @@ struct HandoffPlan {
                 warnings.append("触边按键与工具台快捷键相同。")
             } else if chord.key != nil && !canCheckKey {
                 chordEdge = .off
-                warnings.append("按键触边需开启「输入监控」，也可改用修饰键或鼠标。")
+                warnings.append("按键触边暂不可用，请在「权限检查」中核对输入监控。")
             }
         }
         if options.allowExchanged && chordEdge != .off, let extra = chord.exchanged {
@@ -570,9 +570,10 @@ final class HubHandoff {
     // System Settings. Leave other shortcuts and HID devices untouched.
     func refreshInputAccess(_ checked: Bool? = nil) {
         guard running, !recording, let previous = inputAccess else { return }
-        if (checked ?? CGPreflightListenEventAccess()) != previous { configure() }
+        let available = checked ?? Permissions.inputAccess.canListen
+        if available != previous { configure(inputAvailable: available) }
     }
-    func configure() {
+    func configure(inputAvailable: Bool? = nil) {
         guard running else { return }
         shortcut.stop()
         alternate.stop()
@@ -583,7 +584,7 @@ final class HubHandoff {
         if options.enabled && !recording {
             // A status check never opens the system permission prompt.
             if options.chordEdge != .off && options.chord.key != nil {
-                inputAccess = CGPreflightListenEventAccess()
+                inputAccess = inputAvailable ?? Permissions.inputAccess.canListen
             }
             plan = HandoffPlan(options,toolbar:toolbar,canCheckKey:inputAccess ?? true)
             if let binding = plan.direct, binding.key != nil {
@@ -857,11 +858,11 @@ final class HubHandoff {
                      Int32(MI_HANDOFF_KEYBOARD_REPLY):
                     self.status = Self.keyboardDetail(result, summary:summary)
                 case Int32(MI_HANDOFF_PERMISSION):
-                    if CGPreflightListenEventAccess() {
+                    if Permissions.inputAccess.canListen {
                         summary = "键鼠访问受限"
-                        self.status = "请退出密码输入框后重试。仍受限时，请重新授权输入监控并重启 OrbitHub。"
+                        self.status = "按键监听可用。请先离开密码输入框，再点「检测设备」。"
                     } else {
-                        self.status = "请在「权限检查」中开启输入监控，重启 OrbitHub 后再检测。"
+                        self.status = "请在「权限检查」中核对输入监控。若已允许，请点「重启复查」。"
                         Permissions.inputAccessDenied()
                     }
                 default: self.status = summary

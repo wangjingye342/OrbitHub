@@ -1878,7 +1878,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
-        hub.handoff.refreshInputAccess()
+        if !Permissions.refreshIfVisible() { hub.handoff.refreshInputAccess() }
     }
 
     // MARK: 菜单栏与工具台

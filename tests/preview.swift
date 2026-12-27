@@ -89,14 +89,50 @@ do {
     func status(_ pane: Permissions.Pane, online: Bool = false, allowed: Bool = false,
                 clip: Permissions.Status = .system, failed: Bool = false,
                 supported: Bool = true) -> Permissions.Status {
-        Permissions.status(pane, online: online, listening: allowed, clipboard: clip,
+        Permissions.status(pane, online: online, input: .init(policy: allowed ? .granted : .unknown, canListen: allowed), clipboard: clip,
                            restricted: failed, supported: supported)
     }
     precondition(status(.network) == .review && status(.network, online: true) == .connected)
     precondition(status(.network, failed: true) == .restricted && status(.network, supported: false) == .unavailable)
     precondition(status(.files) == .perFolder && status(.files, failed: true) == .restricted)
-    precondition(status(.disk, allowed: true) == .optional && status(.input, allowed: true) == .allowed)
-    precondition(status(.input) == .off && status(.clipboard, supported: false) == .unavailable)
+    precondition(status(.disk, allowed: true) == .systemOnly && status(.input, allowed: true) == .allowed)
+    precondition(status(.input) == .unknown && status(.clipboard, supported: false) == .unavailable)
+    let states: [(Permissions.InputAccess.Policy, Bool, Permissions.Status)] = [
+        (.granted, false, .pending), (.granted, true, .allowed),
+        (.denied, false, .inactive), (.denied, true, .usable),
+        (.unknown, false, .unknown), (.unknown, true, .usable)
+    ]
+    for (policy, usable, expected) in states {
+        let probe = Permissions.InputAccess(policy: policy, canListen: usable)
+        precondition(probe.state == expected)
+        precondition(probe.shouldRequest == (!usable && policy == .unknown))
+        precondition(probe.guidance(relaunched: true).contains("在访达中显示") == !usable)
+        precondition(probe.guidance(relaunched: false).contains("重启复查") == !usable)
+    }
+    // Exercise the restart helper with a stand-in opener. It must wait for
+    // a real child process to exit and preserve the exact application path.
+    let bundle = URL(fileURLWithPath: "/Applications/我的 OrbitHub '$HOME'.app")
+    precondition(Permissions.installedCopy(bundle, legacy: false))
+    precondition(!Permissions.installedCopy(bundle, legacy: true))
+    for path in ["/Volumes/Test/OrbitHub.app","/private/x/AppTranslocation/y/OrbitHub.app"] {
+        precondition(!Permissions.installedCopy(URL(fileURLWithPath: path), legacy: false))
+    }
+    let child = Process()
+    child.executableURL = URL(fileURLWithPath: "/bin/cat")
+    let gate = Pipe()
+    child.standardInput = gate
+    try child.run()
+    let task = Permissions.relaunchTask(app: bundle, pid: child.processIdentifier, opener: "/bin/echo")
+    let output = Pipe()
+    task.standardOutput = output
+    try task.run()
+    Thread.sleep(forTimeInterval: 0.15)
+    precondition(task.isRunning)
+    gate.fileHandleForWriting.closeFile()
+    child.waitUntilExit()
+    task.waitUntilExit()
+    let result = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+    precondition(task.terminationStatus == 0 && result == bundle.path + " --args --orbit-check-permissions\n")
     for policy in [Permissions.Status.ask, .system, .allowed, .denied, .review] {
         precondition(status(.clipboard, clip: policy) == policy)
     }
@@ -433,7 +469,22 @@ func allButtons(_ view: NSView) -> [NSButton] {
 }
 let guideButtons = allButtons(privacy)
 precondition(guideButtons.filter { $0.title == "打开设置" }.count == Permissions.Pane.allCases.count)
-guideButtons.first { $0.title == "重新检查" }!.performClick(nil)
+let recheckButton = guideButtons.first { $0.title == "重新检查" }!
+let restartButton = guideButtons.first { $0.title == "重启复查…" }!
+precondition(guideButtons.contains { $0.title == "在访达中显示" })
+var observedAccess = [Bool]()
+Permissions.inputChecked = { observedAccess.append($0) }
+Permissions.previewAccess = .init(policy: .denied, canListen: false)
+recheckButton.performClick(nil)
+precondition(observedAccess.last == false && visibleLabels(privacy).contains("未生效"))
+precondition(visibleLabels(privacy).contains { $0.contains("复查可检测的权限") && $0.hasPrefix("已于") })
+Permissions.previewAccess = .init(policy: .granted, canListen: true)
+precondition(Permissions.refreshIfVisible() && observedAccess.last == true && restartButton.isHidden)
+precondition(visibleLabels(privacy).contains("已允许") && visibleLabels(privacy).contains("系统中查看"))
+Permissions.previewAccess = .init(policy: .granted, canListen: false)
+recheckButton.performClick(nil)
+precondition(observedAccess.last == false && !restartButton.isHidden && visibleLabels(privacy).contains("待生效"))
+Permissions.inputChecked = nil
 for dark in [false, true] {
     guide.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
     privacy.wantsLayer = true
@@ -459,7 +510,7 @@ for dark in [false, true] {
     try guidePreview.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: filename))
 }
 guideButtons.first { $0.title == "完成" }!.performClick(nil)
-precondition(!guide.isVisible && !Permissions.reopenIfVisible())
+precondition(!guide.isVisible && !Permissions.reopenIfVisible() && !Permissions.refreshIfVisible())
 do {
     let suite = "OrbitHub.WelcomeTest." + UUID().uuidString
     let defaults = UserDefaults(suiteName: suite)!
