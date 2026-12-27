@@ -156,24 +156,7 @@ let bitmap = content.bitmapImageRepForCachingDisplay(in: content.bounds)!
 // before any user has chosen to synchronize a profile.
 precondition(visibleLabels(content).contains("设置来源"))
 precondition(!ClipboardSync.enabled && !ClipboardSync.canEnable && ClipboardSync.limitMB == 30)
-do {
-    let suite = "OrbitHub.PreviewConsent." + UUID().uuidString
-    let defaults = UserDefaults(suiteName:suite)!
-    defer { defaults.removePersistentDomain(forName:suite) }
-    let consent = ClipboardPreferences(defaults:defaults)
-    let peer = "preview"
-    let image = ClipboardKind.image.rawValue, text = ClipboardKind.text.rawValue
-    let all = image | text | ClipboardKind.files.rawValue
-    consent.setEnabled(true,binding:peer,online:true,for:.image)
-    consent.setEnabled(true,binding:peer,online:true,for:.text)
-    precondition(ClipboardSync.allowed(consent.mask(peer),shared:image) == image)
-    precondition(ClipboardSync.allowed(consent.mask(peer),shared:0) == 0)
-    precondition(ClipboardSync.allowed(consent.mask(peer),shared:all) == (image | text))
-    consent.setEnabled(false,binding:peer,online:false,for:.text)
-    precondition(ClipboardSync.allowed(consent.mask(peer),shared:all) == image)
-    precondition(ClipboardSync.allowed(consent.mask("other"),shared:all) == 0)
-    precondition(ClipboardSync.paused.isEmpty)
-}
+precondition(!ClipboardSync.sharesSettings && ClipboardSync.mask == 0)
 func visibleLabels(_ view: NSView) -> [String] {
     if let field = view as? NSTextField { return [field.stringValue] }
     return view.subviews.flatMap(visibleLabels)
@@ -198,6 +181,24 @@ for dark in [false,true] {
         window.displayIfNeeded()
         let labels = visibleLabels(content)
         precondition(required.allSatisfy(labels.contains), "Incomplete settings page \(section.title)")
+        if section == .files {
+            precondition(labels.contains("三个开关仅在本机生效。") && !labels.contains("共享暂停"))
+            precondition(!allButtons(content).contains { $0.title == "撤销本机授权" })
+            func switches(_ view: NSView) -> [NSSwitch] {
+                if let control = view as? NSSwitch { return [control] }
+                return view.subviews.flatMap(switches)
+            }
+            let controls = switches(content)
+            precondition(controls.count == 3 && controls.allSatisfy { !$0.isEnabled && $0.state == .off })
+            for mask: Int32 in [1, 7, 0, 7] {
+                settings.showClipboard(mask: mask, canEnable: true, shared: true, status: "等待对端上线")
+                precondition(controls.allSatisfy { $0.isEnabled })
+                precondition(controls.filter { $0.state == .on }.count == mask.nonzeroBitCount)
+            }
+            precondition(visibleLabels(content).contains("三个开关分别同步，可在任一端修改。"))
+            content.layoutSubtreeIfNeeded()
+            window.displayIfNeeded()
+        }
         if section == .hub { precondition(!labels.contains("设备与屏幕") && !labels.contains("剪贴板同步")) }
         if section == .general {
             // Keep a direct way to quit even with the status item hidden.

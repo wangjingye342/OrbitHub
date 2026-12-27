@@ -10,28 +10,39 @@ struct ClipboardTests {
         defer { defaults.removePersistentDomain(forName: suite) }
         let prefs = ClipboardPreferences(defaults: defaults)
         precondition(!prefs.authorized("peer") && prefs.limitMB == 30)
-        prefs.setEnabled(true, binding: "", online: true)
-        prefs.setEnabled(true, binding: "peer", online: false)
+        prefs.setEnabled(true, binding: "", canEnable: true)
+        prefs.setEnabled(true, binding: "peer", canEnable: false)
         precondition(!prefs.authorized("peer"))
-        prefs.setEnabled(true, binding: "peer", online: true)
+        prefs.setEnabled(true, binding: "peer", canEnable: true)
         prefs.limitMB = 10
         prefs.limitMB = 100
         let restart = ClipboardPreferences(defaults: defaults)
         precondition(restart.authorized("peer") && restart.limitMB == 10)
         precondition(!restart.authorized("replacement") && !restart.authorized("peer"))
-        restart.setEnabled(true, binding: "peer", online: true)
-        restart.setEnabled(false, binding: "peer", online: false)
+        restart.setEnabled(true, binding: "peer", canEnable: true)
+        restart.setEnabled(false, binding: "peer", canEnable: false)
         precondition(!restart.authorized("peer"))
         defaults.set("peer", forKey: "ImageClipboard.AuthorizedPeer")
         precondition(prefs.mask("peer") == 1)
-        prefs.setEnabled(true, binding: "peer", online: false, for: .files)
+        prefs.setEnabled(true, binding: "peer", canEnable: false, for: .files)
         precondition(prefs.mask("peer") == 1)
-        prefs.setEnabled(true, binding: "peer", online: true, for: .text)
-        prefs.setEnabled(true, binding: "peer", online: true, for: .files)
+        prefs.setEnabled(true, binding: "peer", canEnable: true, for: .text)
+        prefs.setEnabled(true, binding: "peer", canEnable: true, for: .files)
         precondition(ClipboardPreferences(defaults: defaults).mask("peer") == 7)
-        prefs.setEnabled(false, binding: "peer", online: false, for: .text)
+        prefs.setEnabled(false, binding: "peer", canEnable: false, for: .text)
         precondition(prefs.mask("peer") == 5)
         precondition(prefs.mask("other") == 0 && prefs.mask("peer") == 0)
+
+        // A shared edit can enable the first type, add others, and disable
+        // everything. Reads after relaunch must agree with the live switches.
+        for mask: Int32 in [7, 0, 1, 3, 7, 5, 4, 6, 2, 0] {
+            prefs.applyMask(mask, binding: "peer")
+            precondition(ClipboardPreferences(defaults: defaults).mask("peer") == mask)
+        }
+        prefs.applyMask(7, binding: "")
+        precondition(prefs.mask("peer") == 0)
+        prefs.applyMask(7, binding: "peer")
+        precondition(prefs.mask("replacement") == 0 && prefs.mask("peer") == 0)
 
         precondition(ImageClipboard.validSize(width: 8_000, height: 4_000))
         precondition(!ImageClipboard.validSize(width: 8_001, height: 4_000))
@@ -460,7 +471,11 @@ struct ClipboardTests {
             catch { fatalError("Clipboard test \(step) failed: \(error)") }
         }
         let plain = ImageClipboard(board, enabled: 2)
+        // Starting or expanding a session never forwards an earlier copy.
+        board.clearContents()
+        precondition(board.setString("before enabling", forType: .string))
         let all = ImageClipboard(board, enabled: 7)
+        precondition(all.poll() == nil)
         let item = NSPasteboardItem()
         precondition(item.setData(png, forType: .png) && item.setString("no fallback", forType: .string))
         board.clearContents()

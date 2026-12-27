@@ -175,7 +175,7 @@ struct Model {
     std::array<Node,3> peers{};
     std::array<Clock::time_point,3> seen{};
     int role=MI_DESK_UNSET;
-    string trust;
+    string trust,clipScope; // Local fingerprints only, never included in Message.
     std::set<string> rivals;
     bool initialized=false, conflict=false, dirty=false;
     uint64_t revision=1;
@@ -199,6 +199,24 @@ struct Model {
         }
         return true;
     }
+    // In 3.1.1 unstamped ones meant "not paused", not "enabled".
+    // Apply only explicit fields. Never feed a stale native mask back as edits.
+    int clipMask(int local)const{
+        int mask=local&7;
+        for(int i=0;i<3;i++){
+            auto f=Field(ClipImage+i);
+            if(cfg.stamps[f].first)mask=(mask&~(1<<i))|(get(f)<<i);
+        }
+        return mask;
+    }
+    bool seedClip(int local){
+        if(role!=MI_DESK_HOST || !editable())return false;
+        for(int i=0;i<3;i++){
+            auto f=Field(ClipImage+i);
+            if(!cfg.stamps[f].first && !set(f,{(local>>i)&1}))return false;
+        }
+        return true;
+    }
     void init(string id,int mouse,int ml,int kl){
         own.id=std::move(id);
         cfg.ids[0]=own.id;
@@ -219,6 +237,12 @@ struct Model {
         if(old>0)cfg.values[Positions]={};
         cfg.ids={};
         if(mode!=MI_DESK_FOLLOW)cfg.ids[0]=own.id;
+        // A new sharing decision must start from this pairing's native
+        // preferences or the new creator's seed, never a prior group's grant.
+        clipScope.clear();
+        for(auto f:{ClipImage,ClipText,ClipFiles}){
+            cfg.stamps[f]={};cfg.values[f]={1};
+        }
         cfg.clock=0;
         for(auto& s:cfg.stamps)if(s.first)s={++cfg.clock,own.id};
         role=mode;trust=sharing()?fingerprint:"";

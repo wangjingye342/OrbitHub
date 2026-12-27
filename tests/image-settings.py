@@ -1,4 +1,4 @@
-"""Exercise Windows clipboard consent with MinGW gcc and in-memory test doubles.
+"""Exercise Windows local and shared clipboard switches with in-memory doubles.
 
 Use the real tray settings, event handlers and sequence tracking. No registry,
 clipboard, display, listener or network calls are made by the test.
@@ -28,10 +28,25 @@ static DWORD limit;
 static int online, enabled, changed, choice, listenerReady, registered;
 static int cleanupCount,hudResetCount;
 static uint64_t sequence=123;
-static int desired=MI_CLIP_IMAGE|MI_CLIP_TEXT|MI_CLIP_FILES;
-int mi_desk_clip(int authorized){return desired & authorized;}
-void mi_desk_clip_toggle(int kind,int on){
-    if(on)desired|=kind;else desired&=~kind;
+static int shared,desired,reject,edits,warnings,bindingWrites,hubRefreshes;
+void Hub_ClipboardChanged(void){hubRefreshes++;}
+int mi_desk_clip_shared(const char *binding){
+    return shared && !strcmp(binding,"device1-code1");
+}
+int mi_desk_clip(int local,const char *binding){
+    return mi_desk_clip_shared(binding) ? desired : local;
+}
+int mi_desk_clip_sync(int local,const char *binding){
+    return mi_desk_clip(local,binding);
+}
+int mi_desk_clip_toggle(int kind,int on,const char *binding){
+    assert(*binding);
+    if(reject)return 0;
+    if(mi_desk_clip_shared(binding)){
+        if(on)desired|=kind;else desired&=~kind;
+        edits++;
+    }
+    return 1;
 }
 
 // Only clipboard preferences survive a simulated restart. The current
@@ -49,9 +64,9 @@ static int grants(void){
 #define RegCloseKey(k) ((void)0)
 #define RegGetValueA(h,sub,key,t,r,v,sz) do{if(value(key))strcpy(v,value(key));}while(0)
 #define RegGetValueW(h,sub,key,t,r,v,sz) do{if(!wcscmp(key,L"ImageLimitMB"))memcpy(v,&limit,sizeof limit);}while(0)
-#define RegSetValueExA(k,key,z,t,v,sz) do{if(value(key))memcpy(value(key),v,sz);}while(0)
+#define RegSetValueExA(k,key,z,t,v,sz) do{if(value(key)){memcpy(value(key),v,sz);bindingWrites++;}}while(0)
 #define RegSetValueExW(k,key,z,t,v,sz) do{if(!wcscmp(key,L"ImageLimitMB"))memcpy(&limit,v,sz);}while(0)
-#define RegDeleteValueA(k,key) do{assert(value(key));*value(key)=0;}while(0)
+#define RegDeleteValueA(k,key) do{assert(value(key));*value(key)=0;bindingWrites++;}while(0)
 
 // tests/clipboard.py tests the production binding function separately.
 int mi_valid(const char *s){return 1;}
@@ -72,10 +87,11 @@ int ImageClip_WriteAny(uint64_t s,int kind,const unsigned char *p,size_t n){asse
 int mi_clip_status(void){return enabled ? MI_CLIP_READY : MI_CLIP_OFF;}
 void mi_clip_disable(void){enabled=0;}
 void ClipHud_Reset(void){assert(!enabled);hudResetCount++;}
+void ClipHud_Handoff(const WCHAR *text,BOOL warning){assert(warning && *text);warnings++;}
 void mi_clip_changed(uint64_t s){assert(enabled && s==sequence);changed++;}
 void mi_clip_configure_content(const char *code,const char *peer,int port,int mb,int mask,
                                MIClipSequence seq,MIClipReadAny read,MIClipWriteAny write){
-    assert(g_linkOn && online && registered && mask && mask==(grants()&desired));
+    assert(g_linkOn && online && registered && mask && mask==grants());
     assert(!strcmp(code,pairingCode) && !strcmp(peer,ip) && port==g_linkPort && mb==(int)limit);
     assert(seq==ImageClip_Sequence && read==ImageClip_ReadAny && write==ImageClip_WriteAny);
     enabled=mask;
@@ -92,16 +108,19 @@ tests = r'''
 static void checkRows(int mask,int ready){
     SetRow rows[8];
     assert(buildClipboardRows(rows)==6 && rows[0].value[0]);
+    char binding[33];
+    mi_clip_binding(binding,peerPin,pairingCode);
+    int synced=mi_desk_clip_shared(binding);
+    assert(wcsstr(rows[0].value,synced ? L"共享" : L"本机"));
     for(int i=0;i<6;i++)assert(rows[i].tab==STAB_CLIP);
     const int ids[]={SID_IMAGE_SYNC,SID_TEXT_SYNC,SID_FILES_SYNC};
     for(int i=0;i<3;i++){
         SetRow *r=rows+i+1;
         assert(r->id==ids[i] && r->kind==SR_SWITCH && r->value[0]);
-        assert(r->on==!!(mask&(1<<i)) && r->enabled==(r->on || ready));
+        assert(r->on==!!(mask&(1<<i)) && r->enabled==(r->on || ready || (g_linkOn && synced)));
     }
     assert(rows[4].id==SID_CLIP_LIMIT && !rows[5].enabled && rows[5].value[0]);
-    if((grants()&~mask)&MI_CLIP_FILES)assert(wcsstr(rows[3].value,L"暂停"));
-    else assert(wcsstr(rows[3].value,L"合计 50 MB 以内自动发送，超出需确认"));
+    assert(wcsstr(rows[3].value,L"合计 50 MB 以内自动发送，超出需确认"));
     assert(!wcscmp(rows[4].label,L"单张图片上限"));
 }
 static void restart(void){
@@ -142,18 +161,43 @@ int main(void){
     click(SID_TEXT_SYNC);restart();assert(enabled==MI_CLIP_TEXT);
     click(SID_IMAGE_SYNC);click(SID_FILES_SYNC);restart();checkRows(all,1);
 
-    // A remote pause arriving just before a local copy must stop the old
-    // transport immediately. The local consent survives and one click resumes.
-    desired&=~MI_CLIP_FILES;sequence++;clipChanged();
+    // A shared edit can turn any type off or on, including a Windows device
+    // with no local grants. A queued event must never send pre-change data.
+    shared=1;desired=0;sequence++;clipChanged();
     assert(!enabled && grants()==all && changed==1);
-    clipTick();checkRows(all&~MI_CLIP_FILES,1);
-    click(SID_FILES_SYNC);assert(desired==all && enabled==all);
-    desired&=~MI_CLIP_TEXT;clipTick();checkRows(all&~MI_CLIP_TEXT,1);
-    desired|=MI_CLIP_TEXT;clipTick();checkRows(all,1);
-    // An explicit local disable revokes consent even across a restart.
-    click(SID_TEXT_SYNC);assert(!(grants()&MI_CLIP_TEXT));
-    desired|=MI_CLIP_TEXT;restart();assert(enabled==(all&~MI_CLIP_TEXT));
-    click(SID_TEXT_SYNC);assert(enabled==all);
+    assert(clipTick() && !grants());checkRows(0,1);
+    for(int mask=1;mask<=all;mask++){
+        desired=mask;sequence++;
+        int refreshes=hubRefreshes;
+        assert(clipMask("device1-code1")==mask); // Read before the timer.
+        assert(clipTick()); // A type change refreshes even READY -> READY.
+        assert(mi_clip_status()==MI_CLIP_READY && enabled==mask && grants()==mask);
+        for(int i=0;i<3;i++)if(mask&(1<<i))assert(!strcmp(stored[i],"device1-code1"));
+        int writes=bindingWrites;
+        assert(!clipTick() && bindingWrites==writes && !edits && hubRefreshes==refreshes+1);
+        clipChanged();assert(changed==1);
+        checkRows(mask,1);
+    }
+    restart();checkRows(all,1);assert(enabled==all && !edits && changed==1);
+    // One click edits just one field. Rejecting a shared edit must leave
+    // the active transport, stored preferences and UI unchanged.
+    click(SID_TEXT_SYNC);assert(desired==(all&~MI_CLIP_TEXT) && edits==1);
+    assert(enabled==desired && grants()==desired);
+    reject=1;click(SID_TEXT_SYNC);assert(warnings==1 && grants()==desired && enabled==desired);
+    click(SID_FILES_SYNC);assert(warnings==2 && grants()==desired && enabled==desired);
+    reject=0;checkRows(desired,1);
+    desired=all;restart();assert(grants()==all && enabled==all && edits==1);
+
+    // A paired shared profile remains editable offline, but cannot transfer.
+    online=0;clipTick();assert(!enabled && !registered);
+    click(SID_FILES_SYNC);checkRows(all&~MI_CLIP_FILES,0);
+    click(SID_FILES_SYNC);checkRows(all,0);assert(!enabled && !registered && edits==3);
+    desired=MI_CLIP_IMAGE;sequence++;assert(clipTick() && grants()==MI_CLIP_IMAGE && !enabled);
+    g_linkOn=FALSE;click(SID_FILES_SYNC);checkRows(MI_CLIP_IMAGE,0);
+    assert(!enabled && edits==3 && grants()==MI_CLIP_IMAGE);g_linkOn=TRUE;
+    desired=0;assert(clipTick() && !wcscmp(clipStatus(FALSE,0,TRUE),L"已关闭"));
+    desired=all;restart();assert(grants()==all && !enabled && edits==3);
+    shared=0;online=1;clipTick();clipChanged();assert(enabled==all && changed==1);
 
     // Dormant or preexisting contents must not be replayed on connection.
     online=0;sequence++;clipChanged();assert(!enabled && !registered && grants()==all);
@@ -181,7 +225,9 @@ int main(void){
     limit=100;loadOptions();assert(limit==30);
 
     // Changing peer, replacing credentials and forgetting invalidate all grants.
+    shared=1;desired=all;
     strcpy(peerPin,"device2");saveOptions();assert(!enabled && !grants());
+    clipTick();checkRows(0,1);assert(!enabled && !grants());
     click(SID_FILES_SYNC);click(SID_TEXT_SYNC);click(SID_IMAGE_SYNC);assert(enabled==all);
     strcpy(pairingCode,"code2");restart();assert(!enabled && !grants());
     click(SID_TEXT_SYNC);click(SID_FILES_SYNC);click(SID_IMAGE_SYNC);assert(enabled==all);
@@ -189,7 +235,7 @@ int main(void){
     strcpy(peerPin,"device2");clipTick();sequence++;clipChanged();assert(!enabled && changed==2);
     click(SID_IMAGE_SYNC);assert(enabled==MI_CLIP_IMAGE);
     online=0;click(SID_IMAGE_SYNC);assert(!enabled && !grants() && !registered);
-    puts("Windows clipboard settings, consent and reconnect checks passed.");
+    puts("Windows shared and standalone clipboard, binding and reconnect checks passed.");
 }
 '''
 

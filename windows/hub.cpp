@@ -358,7 +358,7 @@ struct Panel {
     }
     const File &file(int id) const {return files[fileIndex(id)];}
     bool canToggle(int id) const {
-        return model.ready || (model.enabled & (1<<(id-ClipBase)));
+        return model.ready || model.clipShared || (model.enabled & (1<<(id-ClipBase)));
     }
     bool clipIssue() const {
         if(!model.ready)return true;
@@ -481,7 +481,8 @@ void configureShelf() {
     DWORD n=DWORD(std::size(name));
     GetComputerNameW(name,&n);
     mi_desk_configure(s.root.c_str(),trust,s.mode==Group?"":s.ip.c_str(),
-                      clipitems::utf8(name).c_str(),HandoffMouse(),HandoffLocal(),HandoffKeyboardLocal());
+                      clipitems::utf8(name).c_str(),HandoffMouse(),HandoffLocal(),HandoffKeyboardLocal(),
+                      s.peer.c_str());
 }
 void refreshFiles() {
     uint64_t stamp=mi_shelf_revision();
@@ -1520,7 +1521,7 @@ void choose(int id) {
     if(!ui.action)return;
     if(id>=ClipBase && id<ClipBase+3) {
         DWORD mask=1u<<(id-ClipBase);
-        if(!(mask&ui.pressedModel.enabled) && !ui.pressedModel.ready) {
+        if(!(mask&ui.pressedModel.enabled) && !ui.pressedModel.ready && !ui.pressedModel.clipShared) {
             dismiss(true);ui.action(HUB_LINK,0,&ui.pressedModel);return;
         }
         ui.action(HUB_CLIP,mask,&ui.pressedModel);
@@ -2016,6 +2017,8 @@ extern "C" void Hub_UpdatePeer(BOOL enabled,const char *pin,const char *code,con
     configureShelf();
 }
 extern "C" void Hub_Dismiss(void) {dismiss(true);}
+// Use the next safe frame rather than interrupting a press or a drag.
+extern "C" void Hub_ClipboardChanged(void) {if(ui.visible)ui.updated=0;}
 extern "C" int Hub_TrayMenu(HWND owner,POINT at,BOOL keyboard) {
     if(ui.busy || ui.dragging || ui.dropping || !IsWindowEnabled(owner))return 0;
     ui.busy=true;

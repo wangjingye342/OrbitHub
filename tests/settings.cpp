@@ -132,7 +132,7 @@ static void runSettingsTests() {
         {STAB_LINK,SR_GROUP,0,0,L"局域网联动"},
         {STAB_LINK,SR_SWITCH,401,0,L"连接另一台电脑",L"在线 · 192.0.2.11",TRUE,TRUE},
         {STAB_LINK,SR_ROW,410,0,L"共享显示器",L"泰坦军团 · LHC907D",FALSE,TRUE},
-        {STAB_CLIP,SR_GROUP,0,0,L"剪贴板同步",L"在两台电脑上分别开启"},
+        {STAB_CLIP,SR_GROUP,0,0,L"剪贴板同步",L"开关随共享设置同步"},
         {STAB_CLIP,SR_SWITCH,415,0,L"同步图片",L"仅同步开启后新复制的图片",TRUE,TRUE},
         {STAB_CLIP,SR_SWITCH,417,0,L"同步文本",L"仅纯文本，最多 1 MB，可能包含密码和验证码",FALSE,TRUE},
         {STAB_CLIP,SR_SWITCH,418,0,L"同步文件",L"合计 50 MB 以内自动发送，超出需确认。暂存 24 小时。",FALSE,TRUE},

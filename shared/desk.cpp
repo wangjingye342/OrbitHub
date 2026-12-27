@@ -46,7 +46,11 @@ struct Engine {
     std::thread worker;
     std::atomic<uint64_t> generation{0};
     bool stopping=false,prompted=false,bound=false,saveError=false;
-    string key,hint;
+    string key,hint,peer,peerScope;
+    bool clipShared(const char* binding)const{
+        return binding && !peer.empty() && peer==binding && m.sharing() && m.editable()
+            && !m.trust.empty() && m.clipScope==peerScope;
+    }
     fs::path file;
     Model m;
     std::array<Mirror,Fields> mirrors{};
@@ -57,6 +61,7 @@ struct Engine {
         {Lock l(lock);stopping=true;++generation;cv.notify_all();}
         if(worker.joinable())worker.join();
         Lock l(lock);flush(true);key.clear();hint.clear();m=Model{};mirrors={};retrySave={};
+        peer.clear();peerScope.clear();
         stopping=false;bound=false;prompted=false;onlineMask=0;saveError=false;
     }
     // Only validated preferences and display geometry go to this file.
@@ -86,6 +91,7 @@ struct Engine {
             out<<" R1 "<<m.rivals.size();
             for(const auto& id:m.rivals)out<<' '<<id;
         }
+        if(!m.clipScope.empty())out<<" C1 "<<m.clipScope;
         out.close();
         if(out.good()){
 #ifdef _WIN32
@@ -143,10 +149,16 @@ struct Engine {
         }
         // Older snapshots end at the peer list. New conflicts also remember
         // which creator(s) must withdraw, so a restart cannot clear the guard.
-        if(in.peek()!=std::char_traits<char>::eof()){
+        while(in.peek()!=std::char_traits<char>::eof()){
+            if(!next.sharing() || !(in>>version))return false;
+            if(version=="C1"){
+                if(!next.clipScope.empty() || !(in>>next.clipScope) ||
+                   (next.clipScope!="-" && !shelf::hexId(next.clipScope)))return false;
+                continue;
+            }
             int count;
-            if(!next.conflict || !next.sharing() || !(in>>version>>count) ||
-               version!="R1" || !range(count,1,3))return false;
+            if(version!="R1" || !next.rivals.empty() || !next.conflict ||
+               !(in>>count) || !range(count,1,3))return false;
             for(int i=0;i<count;i++){
                 string id;
                 if(!(in>>id) || !shelf::hexId(id) || id==next.own.id ||
@@ -211,7 +223,7 @@ struct Engine {
         return result;
     }
     void configure(const char* root,const char* secret,const char* addr,const char* label,
-                   int mouse,int ml,int kl){
+                   int mouse,int ml,int kl,const char* binding){
         if(!root || !*root)return;
         if(!m.initialized){
             auto dir=fs::u8path(root).lexically_normal();
@@ -226,6 +238,12 @@ struct Engine {
         hint=addr?addr:"";
         string next=secret?secret:"";
         if(!shelf::hexId(next))next.clear();
+        string paired=binding?binding:"";
+        if(paired.size()!=32 || paired.find_first_not_of("0123456789ABCDEFabcdef")!=string::npos)paired.clear();
+        if(peer!=paired){
+            peer=paired;
+            peerScope=peer.empty()?"":shelf::derive(peer,"OrbitHub/desk/clipboard/v1");
+        }
         if(key!=next){
             key=next;
             if(!key.empty()){
@@ -236,6 +254,16 @@ struct Engine {
                 }else if(m.sharing() && m.trust.empty()){m.trust=id;m.touch();}
             }
             session();
+        }
+        if(m.sharing() && !m.trust.empty()){
+            // Migrate a 3.1.1 profile once its trust source is available.
+            // An invitation group can outlive a pairing. Forgetting or
+            // replacing that pairing must not silently enroll the next one.
+            if(m.clipScope.empty() && !key.empty()){
+                m.clipScope=peerScope.empty()?"-":peerScope;m.touch();
+            }else if(!m.clipScope.empty() && m.clipScope!="-" && m.clipScope!=peerScope){
+                m.clipScope="-";m.touch();
+            }
         }
     }
 };
@@ -250,9 +278,9 @@ static const char* copyText(const string& s){static thread_local string buffer;b
 }
 
 using namespace desk;
-void mi_desk_configure(const char *root,const char *key,const char *hint,const char *name,int mouse,int ml,int kl) {
+void mi_desk_configure(const char *root,const char *key,const char *hint,const char *name,int mouse,int ml,int kl,const char *binding) {
     Guard g;
-    try{g.e.configure(root,key,hint,name,mouse,ml,kl);}catch(...){g.e.saveError=true;}
+    try{g.e.configure(root,key,hint,name,mouse,ml,kl,binding);}catch(...){g.e.saveError=true;}
 }
 void mi_desk_stop(){engine().stop();}
 void mi_desk_screens(const MIDeskRect* rects,int count){
@@ -270,11 +298,17 @@ int mi_desk_set_role(int role){
     if(!g.m.initialized||!range(role,1,3))return 0;
     // This setter runs only on an explicit role choice. Choosing Join again
     // requests a new seed even when the former owner lost its roster.
-    if(g.m.role==role && !g.m.conflict && role!=MI_DESK_FOLLOW)return 1;
+    if(g.m.role==role && !g.m.conflict && role!=MI_DESK_FOLLOW &&
+       (role==MI_DESK_LOCAL || g.e.peerScope.empty() || g.m.clipScope==g.e.peerScope))return 1;
     // Reconfirming a role while the link is offline must not discard the
     // previous group binding or transfer that decision to a future new key.
     string id=g.e.key.empty()?g.m.trust:shelf::derive(g.e.key,"OrbitHub/desk/trust/v1");
-    if(!g.e.edit([&]{g.m.changeRole(role,id);return true;}))return 0;
+    if(!g.e.edit([&]{
+        g.m.changeRole(role,id);
+        if(g.m.sharing() && !id.empty())
+            g.m.clipScope=g.e.peerScope.empty()?"-":g.e.peerScope;
+        return true;
+    }))return 0;
     g.e.mirrors={};g.e.session();
     return 1;
 }
@@ -405,16 +439,30 @@ int mi_desk_hover(int n){
     return n;
 }
 int mi_desk_collapse(int n){Guard g;g.e.poll(Collapse,n);return n;}
-int mi_desk_clip(int authorized){
-    Guard g;
-    if(!g.m.sharing() || g.m.waiting())return authorized;
-    for(int i=0;i<3;i++)
-        if(!g.m.get(Field(ClipImage+i)))authorized&=~(1<<i);
-    return authorized;
+int mi_desk_clip_shared(const char *binding){
+    Guard g;return g.e.clipShared(binding);
 }
-void mi_desk_clip_toggle(int kind,int on){
+int mi_desk_clip(int local,const char *binding){
     Guard g;
-    if(!g.m.sharing())return;
-    for(int i=0;i<3;i++)
-        if(kind==(1<<i))g.m.set(Field(ClipImage+i),{on});
+    if(!binding || !*binding)return 0;
+    return g.e.clipShared(binding)?g.m.clipMask(local):local&7;
+}
+int mi_desk_clip_sync(int local,const char *binding){
+    Guard g;
+    if(!binding || !*binding)return 0;
+    if(!g.e.clipShared(binding))return local&7;
+    if(g.m.role==MI_DESK_HOST && (!g.m.cfg.stamps[ClipImage].first ||
+        !g.m.cfg.stamps[ClipText].first || !g.m.cfg.stamps[ClipFiles].first))
+        g.e.edit([&]{return g.m.seedClip(local);});
+    return g.m.clipMask(local);
+}
+int mi_desk_clip_toggle(int kind,int on,const char *binding){
+    Guard g;
+    if(!binding || !*binding || !range(on,0,1) || (kind!=1 && kind!=2 && kind!=4))return 0;
+    // The native clipboard is also usable if the optional hub failed to start.
+    if(!g.m.initialized)return 1;
+    if(g.e.peer!=binding)return 0;
+    if(!g.e.clipShared(binding))return 1; // standalone, no change to the profile
+    auto f=kind==1?ClipImage:kind==2?ClipText:ClipFiles;
+    return g.e.edit([&]{return g.m.set(f,{on});});
 }

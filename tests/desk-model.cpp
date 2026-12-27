@@ -336,9 +336,31 @@ void rejection() {
     assert(!g.a.conflict && g.a.editable() && g.a.payload().empty());
 }
 
+void clipboard(){
+    Group group;
+    for(int from=0;from<8;++from)for(int to=0;to<8;++to){
+        auto g=group;
+        assert(g.a.seedClip(from) && !g.b.seedClip(to));
+        g.converge();
+        auto stale=g.a.payload();
+        for(int i=0;i<3;i++)assert(g.b.set(Field(ClipImage+i),{(to>>i)&1}));
+        g.converge();
+        assert(g.c.receive(stale));
+        for(int local=0;local<8;local++)
+            assert(g.a.clipMask(local)==to && g.b.clipMask(local)==to && g.c.clipMask(local)==to);
+        assert(g.a.set(ClipImage,{1}) && g.b.set(ClipText,{0}) && g.c.set(ClipFiles,{1}));
+        g.converge();
+        assert(g.a.clipMask(to)==5 && g.b.clipMask(from)==5 && g.c.clipMask(0)==5);
+        g.a.changeRole(MI_DESK_LOCAL,"");
+        g.a.changeRole(MI_DESK_HOST,trust);
+        assert(g.a.seedClip(0) && g.a.clipMask(7)==0);
+    }
+}
+
 } // namespace
 
 int main() {
+    clipboard();
     routing();
     waitingSlots();
     placement();

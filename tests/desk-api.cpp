@@ -17,8 +17,10 @@ int main(){
     namespace fs=std::filesystem;
     auto folder=fs::temp_directory_path()/("Orbit-test-"+shelf::randomId());
     auto root=(folder/"Shelf").u8string();
+    const std::string firstPeer(32,'A'),secondPeer(32,'B');
+    const char* binding=firstPeer.c_str();
     auto configure=[&](const std::string& secret){
-        mi_desk_configure(root.c_str(),secret.c_str(),"","MacBook",MI_VERTICAL,1,2);
+        mi_desk_configure(root.c_str(),secret.c_str(),"","MacBook",MI_VERTICAL,1,2,binding);
     };
     configure("");
     assert(mi_desk_self()==0 && !mi_desk_prompt() && mi_desk_count()==2);
@@ -103,14 +105,50 @@ int main(){
     assert(mi_desk_set_model(MI_DESK_KEYBOARD,MI_MX_KEYS) && mi_desk_channel(0,MI_DESK_KEYBOARD)==3);
     auto key=shelf::randomId();
     configure(key);
+    assert(!mi_desk_clip_shared(binding) && mi_desk_clip_sync(5,binding)==5);
+    assert(mi_desk_clip_toggle(2,1,binding) && mi_desk_clip(0,binding)==0);
     assert(mi_desk_set_role(MI_DESK_HOST));
     assert(mi_desk_route(0,0,0).slot==-1 && mi_desk_probe_route().slot==1);
-    mi_desk_clip_toggle(2,0);
-    assert(mi_desk_clip(7)==5 && mi_desk_clip(2)==0);
-    mi_desk_clip_toggle(2,1);
-    assert(mi_desk_clip(0)==0 && mi_desk_clip(5)==5);
+    assert(mi_desk_clip_shared(binding));
+    assert(!mi_desk_clip_shared(nullptr) && !mi_desk_clip_shared("") && mi_desk_clip(7,"")==0);
+    assert(!mi_desk_clip_toggle(3,1,binding) && !mi_desk_clip_toggle(4,-1,binding));
+    assert(!mi_desk_clip_toggle(2,1,secondPeer.c_str()));
+    assert(mi_desk_clip(0,binding)==0 && mi_desk_clip(7,binding)==7);
+    assert(mi_desk_clip_toggle(2,0,binding));
+    assert(mi_desk_clip(7,binding)==5 && mi_desk_clip(2,binding)==0);
+    assert(mi_desk_clip_toggle(2,1,binding));
+    assert(mi_desk_clip(0,binding)==2 && mi_desk_clip_sync(1,binding)==3);
+    assert(mi_desk_clip_sync(7,binding)==3 && mi_desk_clip(0,binding)==3);
+    configure(""); // offline edits survive restarts, stale native values never undo them
+    assert(mi_desk_clip_shared(binding) && mi_desk_clip_toggle(4,1,binding));
+    mi_desk_stop();
+    configure(key);
+    assert(mi_desk_clip_sync(0,binding)==7);
+    {
+        auto path=folder/"OrbitDesk.v1",backup=folder/"saved";
+        std::ifstream saved(path);
+        std::string data;
+        assert(std::getline(saved,data) && data.find(" C1 ")!=std::string::npos);
+        assert(data.find(firstPeer)==std::string::npos && data.find(key)==std::string::npos);
+        saved.close();
+        fs::rename(path,backup);fs::create_directory(path);
+        assert(!mi_desk_clip_toggle(1,0,binding) && mi_desk_clip(0,binding)==7);
+        fs::remove(path);fs::rename(backup,path);
+        assert(mi_desk_clip_toggle(1,0,binding) && mi_desk_clip(7,binding)==6);
+    }
+    // A replaced clipboard peer cannot inherit the persistent invitation group's grants.
+    binding=secondPeer.c_str();
+    configure(key);
+    assert(!mi_desk_clip_shared(binding) && mi_desk_clip_sync(0,binding)==0);
+    assert(!mi_desk_clip_toggle(4,0,firstPeer.c_str()));
+    mi_desk_stop();configure(key);
+    assert(!mi_desk_clip_shared(binding) && mi_desk_clip_sync(1,binding)==1);
+    assert(mi_desk_set_role(MI_DESK_HOST) && mi_desk_clip_shared(binding));
+    assert(mi_desk_clip(0,binding)==6);
     configure(shelf::randomId());
     assert(mi_desk_role()==MI_DESK_UNSET && mi_desk_prompt() && !mi_desk_prompt());
+    assert(!mi_desk_clip_shared(binding) && mi_desk_clip_sync(0,binding)==0);
+    assert(mi_desk_set_role(MI_DESK_HOST) && mi_desk_clip_sync(0,binding)==0);
     assert(mi_desk_set_role(MI_DESK_FOLLOW) && mi_desk_self()==-1);
     mi_desk_stop();
     configure("");
@@ -127,7 +165,7 @@ int main(){
     owner.init(std::string(32,'a'),MI_VERTICAL,1,2);
     peer.init(std::string(32,'b'),MI_MASTER3,3,1);
     rival.init(std::string(32,'c'),MI_VERTICAL,2,1);
-    const std::string trust(32,'e');
+    const auto trust=shelf::derive(key,"OrbitHub/desk/trust/v1");
     owner.changeRole(MI_DESK_HOST,trust);peer.changeRole(MI_DESK_FOLLOW,trust);
     rival.changeRole(MI_DESK_HOST,trust);
     assert(owner.receive(peer.payload()) && peer.receive(owner.payload()));
@@ -142,7 +180,8 @@ int main(){
         assert(out.good());
     };
     seed(owner,true);
-    configure("");
+    configure(key);
+    assert(!mi_desk_clip_shared(binding));
     assert(mi_desk_role()==MI_DESK_HOST && mi_desk_route(0,0,0).slot==-1);
     mi_desk_screens(screens,2);
     mi_desk_stop();
@@ -159,8 +198,13 @@ int main(){
     assert(mi_desk_role()==MI_DESK_HOST && mi_desk_route(0,0,0).slot==-1);
     assert(mi_desk_set_role(MI_DESK_HOST));
     mi_desk_stop();
+    // 3.1.1 follower: explicit image ON and file OFF win, text was never edited.
+    assert(peer.set(desk::ClipImage,{1}) && peer.set(desk::ClipFiles,{0}));
     seed(peer,false);
-    configure("");
+    configure(key);
+    assert(mi_desk_clip_shared(binding) && mi_desk_clip_sync(4,binding)==1);
+    assert(mi_desk_clip_sync(6,binding)==3);
+    mi_desk_stop();configure("");
     assert(mi_desk_role()==MI_DESK_FOLLOW && mi_desk_self()==1);
     configure(""); // a regular tick does not request a seed
     assert(mi_desk_self()==1);

@@ -5,7 +5,7 @@
 extern "C" {
 #endif
 
-// Only the tray owns display routing and clipboard consent. The hub renders
+// Only the tray owns display routing and clipboard settings. The hub renders
 // snapshots and returns user actions with their original target identity.
 enum { HUB_MAX_MONITORS = 8 };
 typedef struct {
@@ -13,7 +13,7 @@ typedef struct {
     WCHAR label[48], shortName[24];
 } HubPort;
 typedef struct {
-    BOOL online, ready, restore;
+    BOOL online, ready, restore, clipShared;
     int enabled, displayCount, selected, count;
     int clipKind; // Declared MI_CLIP_* format, or 0. Independent of sync consent.
     WCHAR clipStatus[96], name[64], key[32], peerAddress[32];
@@ -39,6 +39,7 @@ typedef void (*HubAction)(int action, DWORD value, const HubSnapshot *target);
 
 BOOL Hub_Init(HWND owner, HubRead read, HubAction action, HMONITOR (*visibleMonitor)(void));
 void Hub_UpdatePeer(BOOL linkOn, const char *pin, const char *code, const char *onlineIP);
+void Hub_ClipboardChanged(void);
 void Hub_Shutdown(void);
 void Hub_Toggle(void);
 enum { HUB_TRAY_OPEN=1, HUB_TRAY_SETTINGS, HUB_TRAY_RESCAN, HUB_TRAY_EXIT };

@@ -2,8 +2,8 @@ import Cocoa
 import ImageIO
 import CryptoKit
 
-// Consent belongs to one relationship. Forgetting the peer or rotating the
-// link credential requires explicit opt-in again, even on the same IP.
+// Local and shared switches use the existing per-pair keys. Never carry a
+// saved choice over to a different peer or a rotated link credential.
 final class ClipboardPreferences {
     static let sizes = [10, 30, 50]
     private let defaults: UserDefaults
@@ -44,12 +44,20 @@ final class ClipboardPreferences {
         }
     }
 
-    func setEnabled(_ on: Bool, binding: String, online: Bool, for kind: ClipboardKind = .image) {
+    func setEnabled(_ on: Bool, binding: String, canEnable: Bool, for kind: ClipboardKind = .image) {
         let consent = consentKey(kind)
         if !on {
             defaults.removeObject(forKey: consent)
-        } else if online && !binding.isEmpty {
+        } else if canEnable && !binding.isEmpty {
             defaults.set(binding, forKey: consent)
+        }
+    }
+
+    func applyMask(_ bits: Int32, binding: String) {
+        guard !binding.isEmpty, (0...7).contains(bits) else { return }
+        let changed = mask(binding) ^ bits
+        for kind in ClipboardKind.allCases where changed & kind.rawValue != 0 {
+            setEnabled(bits & kind.rawValue != 0, binding: binding, canEnable: true, for: kind)
         }
     }
 }

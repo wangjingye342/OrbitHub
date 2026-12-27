@@ -14,7 +14,7 @@ typedef struct { int mouse,keyboard,ml,kl,mt,kt,slot; } MIDeskRoute;
 // root = same absolute UTF8 root as mi_shelf_configure. secret = group key
 // when an invitation group is selected, else paired key if link is enabled.
 void mi_desk_configure(const char *root,const char *secret,const char *hint,const char *name,
-                       int mouse,int ml,int kl);
+                       int mouse,int ml,int kl,const char *binding);
 void mi_desk_stop(void);
 void mi_desk_screens(const MIDeskRect *rects,int count); // top-left coordinates, y grows down
 int mi_desk_role(void);
@@ -56,10 +56,13 @@ int mi_desk_prefs(MIDeskPrefs *prefs); // in/out, 1 if local values need updatin
 // (middle = 2). Modifiers: Ctrl 1, Alt/Option 2, Shift 4, Win/Command 8.
 typedef struct { int edge,chordEdge,direct,chordKey,chordMods,directKey,directMods; } MIDeskTriggers;
 int mi_desk_triggers(MIDeskTriggers *state);
-// The shared preference can pause locally consented types but cannot
-// authorize a new type, bind a new peer or read any clipboard data.
-int mi_desk_clip(int authorized);
-void mi_desk_clip_toggle(int kind,int on);
+// Bits 1/2/4 = images/text/files. binding is the local mi_clip_binding for
+// the current peer, never carried by a profile message. Read-only queries
+// do not seed defaults. Sync returns the mask to persist for this peer only.
+int mi_desk_clip_shared(const char *binding);
+int mi_desk_clip(int local,const char *binding);
+int mi_desk_clip_sync(int local,const char *binding);
+int mi_desk_clip_toggle(int kind,int on,const char *binding);
 int mi_desk_collapse(int on);
 int mi_desk_limit(int megabytes); // 10, 30 or 50. Returns the merged value.
 int mi_desk_hover(int mode); // 0 default/top,1 off,2 notch,3..7 Windows edges

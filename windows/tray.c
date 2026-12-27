@@ -27,7 +27,7 @@
 #include "../shared/handoff.h"
 
 #define APP_TITLE       L"OrbitHub"
-#define APP_VERSION     "3.1.1"  // 联动报文里互报，方便确认对面装的是哪版
+#define APP_VERSION     "3.1.2"  // 联动报文里互报，方便确认对面装的是哪版
 #define APP_REG_NAME    L"MonitorInputSwitcher"
 #define WM_TRAY         (WM_APP + 1)
 #define WM_DONE         (WM_APP + 2)
@@ -1891,7 +1891,8 @@ static void promptOnlineUpdate(void) {
     else PostMessageW(g_hwnd, WM_ONLINE_DL_DONE, FALSE, 0);
 }
 
-// ---------------- 剪贴板同步（仅主线程维护授权与剪贴板序号） ----------------
+// ---------------- 剪贴板同步（仅主线程维护配对绑定与剪贴板序号） ----------------
+static const WCHAR *optionsPath=L"Software\\MonitorInputSwitcher";
 typedef struct {
     int id,kind;
     const char *key;
@@ -1919,7 +1920,7 @@ static ClipOption *clipOption(int id) {
     return NULL;
 }
 
-static int clipAuthorized(const char *binding) {
+static int clipLocalMask(const char *binding) {
     int mask=0;
     for(size_t i=0;i<CLIP_OPTION_COUNT;i++)
         if(*clipOptions[i].binding && !strcmp(clipOptions[i].binding,binding))
@@ -1928,10 +1929,33 @@ static int clipAuthorized(const char *binding) {
 }
 
 static int clipMask(const char *binding) {
-    int granted=clipAuthorized(binding);
-    // A desk preference can pause existing grants, never create a grant for
-    // a different paired computer or authorize a new clipboard type.
-    return granted & mi_desk_clip(granted);
+    return *binding ? mi_desk_clip(clipLocalMask(binding),binding) : 0;
+}
+
+static void saveClipBindings(HKEY k) {
+    for(size_t i=0;i<CLIP_OPTION_COUNT;i++) {
+        ClipOption *option=&clipOptions[i];
+        if(*option->binding)
+            RegSetValueExA(k,option->key,0,REG_SZ,(BYTE*)option->binding,strlen(option->binding)+1);
+        else RegDeleteValueA(k,option->key);
+    }
+}
+
+// Keep a per-pair local copy. Applying a remote edit must never publish it
+// back as a new edit or overwrite unrelated settings.
+static BOOL applyClipMask(const char *binding,int enabled) {
+    if(!*binding || enabled==clipLocalMask(binding))return FALSE;
+    for(size_t i=0;i<CLIP_OPTION_COUNT;i++) {
+        ClipOption *option=&clipOptions[i];
+        strcpy(option->binding,(enabled & option->kind) ? binding : "");
+    }
+    HKEY k;
+    if(!RegCreateKeyExW(HKEY_CURRENT_USER,optionsPath,0,NULL,0,KEY_WRITE,NULL,&k,NULL)) {
+        saveClipBindings(k);
+        RegCloseKey(k);
+    }
+    Hub_ClipboardChanged();
+    return TRUE;
 }
 
 static void pauseClipboard(void) {
@@ -1956,9 +1980,7 @@ static BOOL clipPeerReady(char binding[33]) {
     return *binding && g_linkOn && *sharedKey && Link_Online() && *Link_PeerIp();
 }
 
-static void clipTick(void) {
-    char binding[33];
-    int enabled=clipPeerReady(binding) ? clipMask(binding) : 0;
+static void clipListen(int enabled) {
     if(!enabled) {
         pauseClipboard();
         return;
@@ -1987,6 +2009,16 @@ static void clipTick(void) {
                               ImageClip_Sequence,ImageClip_ReadAny,ImageClip_WriteAny);
 }
 
+static BOOL clipTick(void) {
+    char binding[33];
+    BOOL ready=clipPeerReady(binding);
+    int enabled=*binding ? mi_desk_clip_sync(clipLocalMask(binding),binding) : 0;
+    BOOL changed=applyClipMask(binding,enabled);
+    // Preferences survive temporary disconnects. The transport never does.
+    clipListen(ready ? enabled : 0);
+    return changed;
+}
+
 static void clipChanged(void) {
     if(!clipActive)return;
     char binding[33];
@@ -2002,10 +2034,10 @@ static void clipChanged(void) {
     mi_clip_changed(seq);
 }
 
-static const WCHAR *clipStatus(BOOL ready,int enabled) {
+static const WCHAR *clipStatus(BOOL ready,int enabled,BOOL shared) {
     if(!g_linkOn)return L"请先启用局域网联动";
-    if(!ready)return enabled ? L"等待对端上线" : L"请先连接另一台电脑";
-    if(!enabled)return L"已关闭";
+    if(!enabled)return ready || shared ? L"已关闭" : L"请先连接另一台电脑";
+    if(!ready)return L"等待对端上线";
     if(clipListenerFailed)return L"无法监听剪贴板，正在重试";
     if(!clipActive)return L"正在连接剪贴板";
     switch(mi_clip_status()) {
@@ -2034,7 +2066,6 @@ static const WCHAR *clipStatus(BOOL ready,int enabled) {
 }
 
 // ---------------- 配对信息（注册表） ----------------
-static const WCHAR *optionsPath=L"Software\\MonitorInputSwitcher";
 static void saveOptions(void) {
     // Forgetting, rebinding, or replacing a credential revokes consent.
     // Temporarily disabling the LAN link only pauses the existing grant.
@@ -2052,12 +2083,7 @@ static void saveOptions(void) {
     RegSetValueExW(k,L"LinkEnabled",0,REG_DWORD,(BYTE*)&g_linkOn,sizeof(BOOL));
     RegSetValueExW(k,L"AutoHide",0,REG_DWORD,(BYTE*)&g_autoHide,sizeof(BOOL));
     RegSetValueExW(k,L"ImageLimitMB",0,REG_DWORD,(BYTE*)&clipLimitMB,sizeof clipLimitMB);
-    for(size_t i=0;i<CLIP_OPTION_COUNT;i++) {
-        ClipOption *option=&clipOptions[i];
-        if(*option->binding)
-            RegSetValueExA(k,option->key,0,REG_SZ,(BYTE*)option->binding,strlen(option->binding)+1);
-        else RegDeleteValueA(k,option->key);
-    }
+    saveClipBindings(k);
     RegCloseKey(k);
 }
 static void loadOptions(void) {
@@ -2205,21 +2231,20 @@ static void setRow(SetRow *r, int tab, int kind, int id, int index, const WCHAR 
 static int buildClipboardRows(SetRow *rows) {
     char binding[33];
     BOOL ready=clipPeerReady(binding);
-    int enabled=clipMask(binding),paused=clipAuthorized(binding)&~enabled,n=0;
-    setRow(&rows[n++],STAB_CLIP,SR_GROUP,0,0,L"剪贴板同步",L"在两台电脑上分别开启");
+    BOOL shared=mi_desk_clip_shared(binding);
+    int enabled=clipMask(binding),n=0;
+    setRow(&rows[n++],STAB_CLIP,SR_GROUP,0,0,L"剪贴板同步",shared ? L"开关随共享设置同步" : L"开关仅在本机生效");
     for(size_t i=0;i<CLIP_OPTION_COUNT;i++) {
         ClipOption *option=&clipOptions[i];
-        const WCHAR *hint=(paused&option->kind) ?
-            (ready ? L"已在其他电脑暂停，点击恢复同步" : L"同步已暂停，请先连接另一台电脑") : option->hint;
-        setRow(&rows[n],STAB_CLIP,SR_SWITCH,option->id,0,option->label,hint);
+        setRow(&rows[n],STAB_CLIP,SR_SWITCH,option->id,0,option->label,option->hint);
         rows[n].on=(enabled & option->kind)!=0;
-        rows[n].enabled=rows[n].on || ready;
+        rows[n].enabled=rows[n].on || ready || (g_linkOn && shared);
         n++;
     }
     WCHAR limit[32];
     swprintf(limit,32,L"%lu MB",clipLimitMB);
     setRow(&rows[n++],STAB_CLIP,SR_ROW,SID_CLIP_LIMIT,0,L"单张图片上限",limit);
-    setRow(&rows[n],STAB_CLIP,SR_ROW,0,0,L"同步状态",clipStatus(ready,enabled));
+    setRow(&rows[n],STAB_CLIP,SR_ROW,0,0,L"同步状态",clipStatus(ready,enabled,shared));
     rows[n++].enabled=FALSE;
     return n;
 }
@@ -2595,12 +2620,15 @@ static void onSettingsClick(int id,int index,const WCHAR *expectedKey) {
         ClipOption *option=clipOption(id);
         char binding[33];
         BOOL ready=clipPeerReady(binding);
-        BOOL enable=!(clipMask(binding)&option->kind);
-        if(!enable)*option->binding=0;
-        else if(ready)strcpy(option->binding,binding);
-        else return;
-        mi_desk_clip_toggle(option->kind,enable);
-        saveOptions();
+        int mask=clipMask(binding);
+        BOOL enable=!(mask&option->kind);
+        if(enable && !ready && !(g_linkOn && mi_desk_clip_shared(binding)))return;
+        if(!mi_desk_clip_toggle(option->kind,enable,binding)) {
+            ClipHud_Handoff(L"剪贴板设置未保存，请重试",TRUE);
+            refreshSettings();
+            return;
+        }
+        applyClipMask(binding,mask ^ option->kind);
         clipTick();
         refreshSettings();
         break;
@@ -2862,8 +2890,9 @@ static BOOL readHub(HubSnapshot *view,BOOL showClipType) {
     }
     LeaveCriticalSection(&g_cs);
     if(showClipType)view->clipKind=ImageClip_CurrentKind();
+    view->clipShared=g_linkOn && mi_desk_clip_shared(view->binding);
     view->enabled=clipMask(view->binding);
-    wcsncpy(view->clipStatus,clipStatus(view->ready,view->enabled),95);
+    wcsncpy(view->clipStatus,clipStatus(view->ready,view->enabled,view->clipShared),95);
     return TRUE;
 }
 
@@ -2889,11 +2918,12 @@ static void hubAction(int action,DWORD value,const HubSnapshot *view) {
     case HUB_DISPLAY_SETTINGS: openSettings(STAB_DISPLAY);return;
     case HUB_CLIP: {
         char binding[33];
-        BOOL ready=clipPeerReady(binding);
+        mi_clip_binding(binding,peerPin,pairingCode);
         int enabled=clipMask(binding);
         if(strcmp(binding,view->binding) || ((enabled^view->enabled)&value))return;
+        // Use the same online/paired checks as the settings switch.
         for(size_t i=0;i<CLIP_OPTION_COUNT;i++)
-            if(value==(DWORD)clipOptions[i].kind && (ready || (value&enabled))) {
+            if(value==(DWORD)clipOptions[i].kind) {
                 onSettingsAction(clipOptions[i].id,0);
                 return;
             }
@@ -2951,6 +2981,8 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     switch (msg) {
     case WM_HANDOFF_STATUS:
+        // Includes desk revision notifications, even with the hub hidden.
+        clipTick();
         refreshSettings();
         return 0;
     case WM_CLIPHUD:
@@ -2983,11 +3015,11 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 RegSetKeyValueW(HKEY_CURRENT_USER,optionsPath,L"ImageLimitMB",REG_DWORD,&clipLimitMB,sizeof clipLimitMB);
                 refreshSettings();
             }
-            clipTick();
+            BOOL clipChangedTypes=clipTick();
             int status=mi_clip_status();
             static uint64_t lastRevision;
             uint64_t revision = SettingsIsOpen() ? mi_shelf_revision() : 0;
-            if (status != lastClipStatus || revision != lastRevision) {
+            if (clipChangedTypes || status != lastClipStatus || revision != lastRevision) {
                 lastClipStatus = status;
                 lastRevision = revision;
                 refreshSettings();
@@ -3361,6 +3393,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow) {
 
     // 启动时如果同目录下已经躺着新版本，先问一句；同时后台静默联网检查新版
     configureLink();
+    clipTick();
     pairSession=mi_pair_new();
     SetTimer(g_hwnd,3,1000,NULL);
     SetTimer(g_hwnd,2,4000,NULL);

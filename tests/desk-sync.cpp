@@ -4,6 +4,7 @@
 #error Build this test and shelf_sync.cpp with -DMI_SHELF_TEST
 #endif
 #include "../shared/shelf_sync.hpp"
+#include "../shared/desk_model.hpp"
 #include <atomic>
 #include <cassert>
 #include <chrono>
@@ -138,6 +139,26 @@ int main() {
     waitFor([&]{return a.received("changed B") && c.received("changed B");},2200ms);
     c.publish("changed C");
     waitFor([&]{return a.received("changed C") && b.received("changed C");},2200ms);
+
+    // Real D1 snapshots travel through the authenticated profile transport.
+    desk::Model host,mac,other;
+    host.init(randomId(),1,1,2);mac.init(randomId(),1,2,1);other.init(randomId(),1,3,3);
+    host.changeRole(MI_DESK_HOST,key);mac.changeRole(MI_DESK_FOLLOW,key);other.changeRole(MI_DESK_FOLLOW,key);
+    assert(host.seedClip(0) && host.receive(mac.payload()) && host.receive(other.payload()));
+    const auto initial=host.payload();
+    a.publish(initial);
+    waitFor([&]{return b.received(initial) && c.received(initial);},3s);
+    assert(mac.receive(initial) && other.receive(initial) && mac.clipMask(7)==0);
+    for(auto type:{desk::ClipImage,desk::ClipText,desk::ClipFiles})assert(mac.set(type,{1}));
+    const auto all=mac.payload();
+    b.publish(all);
+    waitFor([&]{return a.received(all) && c.received(all);},3s);
+    assert(host.receive(all) && other.receive(all) && host.clipMask(0)==7 && other.clipMask(0)==7);
+    assert(host.set(desk::ClipText,{0}));
+    const auto less=host.payload();
+    a.publish(less);
+    waitFor([&]{return b.received(less) && c.received(less);},3s);
+    assert(mac.receive(less) && other.receive(less) && mac.clipMask(7)==5 && other.clipMask(7)==5);
 
     // Reject oversized snapshots without leaking a prefix or the old value.
     const string oversized(8193,'z');

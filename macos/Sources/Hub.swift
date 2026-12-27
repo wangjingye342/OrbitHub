@@ -424,11 +424,7 @@ final class HubShelf {
         guard let p else { return "" }
         return String(validatingUTF8: p) ?? ""
     }
-    private static var binding: String {
-        var value = [CChar](repeating: 0, count: 33)
-        mi_clip_binding(&value, Store.peerPin, Store.code)
-        return String(cString: value)
-    }
+    private static var binding: String { ClipboardSync.binding }
     static func cleanKey(_ value: String) -> String? {
         let text = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard text.utf8.count == 32, !text.utf8.contains(0), mi_shelf_valid_key(text) != 0 else { return nil }
@@ -485,7 +481,7 @@ final class HubShelf {
         let options = HandoffOptions()
         let legacy = options.channels
         mi_desk_configure(root,secret,mode == .group || !Link.online ? "" : Link.peerIp,
-                          computerName,options.mouse.rawValue,legacy.mouse,legacy.keyboard)
+                          computerName,options.mouse.rawValue,legacy.mouse,legacy.keyboard,Self.binding)
         #endif
         if mi_shelf_pending_imports() == 0 {
             releaseGrants()
@@ -747,6 +743,7 @@ struct HubSnapshot {
     var model = HubDisplayModel()
     var online = false
     var peerAddress = ""
+    var peerBinding = ""
     var files = [HubFile]()
     var sharing = "仅本机"
     var shelfStatus = ""
@@ -1162,7 +1159,8 @@ final class HubSurface: NSView, NSDraggingSource {
                 inputStart = page
             }
             if changed { targets.removeAll(keepingCapacity:true) }
-            if changed || oldValue.peerAddress != snapshot.peerAddress || oldValue.canEnable != snapshot.canEnable {
+            if changed || oldValue.peerAddress != snapshot.peerAddress || oldValue.peerBinding != snapshot.peerBinding ||
+                oldValue.canEnable != snapshot.canEnable {
                 pressed = nil
                 keyboardAction = nil
             }
@@ -2460,9 +2458,28 @@ final class DesktopHub {
     // The first connection chooses an initial source. Once joined, edits
     // from any member flow through the shared per-field merge.
     private var profileRevision: UInt64?
+    private var profileWatch: Timer?
     private var profileMapped: Bool?
     private(set) var profileWarning = ""
     var profileChanged: (() -> Void)?
+    private func watchSharedProfile() {
+        let role = mi_desk_role()
+        guard role == Int32(MI_DESK_HOST) || role == Int32(MI_DESK_FOLLOW) else {
+            profileWatch?.invalidate()
+            profileWatch = nil
+            return
+        }
+        guard profileWatch == nil else { return }
+        // No pasteboard reads or network discovery on this fast path.
+        // A peer may enable the first type while its listener is stopped.
+        let timer = Timer(timeInterval: 0.15, repeats: true) { [weak self] timer in
+            guard let self else { timer.invalidate(); return }
+            if self.profileRevision != mi_desk_revision() { self.syncDesk() }
+        }
+        timer.tolerance = 0.025
+        profileWatch = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
     func syncDesk(allowPrompt:Bool = false) {
         #if !HUB_PREVIEW
         guard !modal && !trackingStatusMenu && !handoff.recording && !handoff.busy && NSApp.modalWindow == nil else { return }
@@ -2470,7 +2487,7 @@ final class DesktopHub {
             modal = true
             let prompt = NSAlert()
             prompt.messageText = "选择设置来源"
-            prompt.informativeText = "首次使用请选择「创建配置」，其他电脑选择「加入并同步」。加入后，每台电脑都能调整工具台、屏幕排列、切换方式和自动收拢，也能暂停或恢复已授权的剪贴板类型。剪贴板授权和键鼠总开关由本机控制。"
+            prompt.informativeText = "首台电脑选择「创建配置」，其他电脑选择「加入并同步」。任一端都能修改共享设置，包括图片、文本和文件同步开关。剪贴板内容仅在已配对的两台电脑之间传送，系统权限和键鼠总开关由本机控制。"
             prompt.addButton(withTitle:"创建配置")
             prompt.addButton(withTitle:"加入并同步")
             prompt.addButton(withTitle:"仅本机").keyEquivalent = "\u{1b}"
@@ -2544,6 +2561,8 @@ final class DesktopHub {
         let revision = mi_desk_revision()
         if profileRevision != revision {
             profileRevision = revision
+            watchSharedProfile()
+            ClipboardSync.tick()
             handoff.invalidateGesture()
             reload = true
         }
@@ -2561,6 +2580,8 @@ final class DesktopHub {
         RunLoop.main.add(timer, forMode: .common)
     }
     func stop() {
+        profileWatch?.invalidate()
+        profileWatch = nil
         closeImmediately()
         stopTriggers()
         handoff.stop()
@@ -2810,6 +2831,7 @@ final class DesktopHub {
         data.model = initial ?? display()
         data.online = Link.online
         data.peerAddress = Link.peerIp
+        data.peerBinding = ClipboardSync.binding
         data.files = shelf.items
         data.sharing = shelf.headline
         data.shelfStatus = shelf.status
@@ -2817,7 +2839,7 @@ final class DesktopHub {
         data.canEnable = ClipboardSync.canEnable
         data.clipStatus = ClipboardSync.status
         if surface.showsClipboard { data.currentClip = ImageClipboard.currentKind(on:.general) }
-        for kind in ClipboardKind.allCases where ClipboardSync.isEnabled(kind) { data.enabled |= kind.rawValue }
+        data.enabled = ClipboardSync.mask
         surface.snapshot = data
     }
 
@@ -2879,6 +2901,7 @@ final class DesktopHub {
         case .toggle(let kind):
             let enable = !ClipboardSync.isEnabled(kind)
             guard let seen = surface?.snapshot,
+                  seen.peerBinding == ClipboardSync.binding,
                   (seen.enabled & kind.rawValue == 0) == enable,
                   !enable || (seen.canEnable && ClipboardSync.canEnable && seen.peerAddress == Link.peerIp)
             else { refresh(); return }

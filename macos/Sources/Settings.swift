@@ -791,8 +791,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     private var peerDetailLabel: NSTextField?
     private var clipboardToggles: [ClipboardKind: ClosureToggle] = [:]
     private weak var clipboardStatus: NSTextField?
-    private weak var pausedClipboard: NSTextField?
-    private weak var pausedRow: NSView?
+    private weak var clipboardScope: NSTextField?
     private weak var collapseControl: ClosureToggle?
     private var mirrorStatusLabel: NSTextField?
     private var mirrorBtn: NSButton?
@@ -1395,7 +1394,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             self?.deskChanged(mi_desk_set_role(Int32(i)))
         }
         sync.addRow(makeSettingRow(title:"设置来源",
-            subtitle:"第一台创建配置，其他电脑加入后都可修改。",control:role))
+            subtitle:"首台创建，其他电脑加入后可修改剪贴板等设置。",control:role))
         let state = NSTextField(wrappingLabelWithString:"")
         state.font = .systemFont(ofSize:11)
         state.textColor = .secondaryLabelColor
@@ -1474,7 +1473,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         addSectionHeader(stack, "剪贴板同步",action:permissionButton())
         let clipboard = CardView()
         let choicesByType: [(ClipboardKind, String, String)] = [
-            (.image, "同步图片", "两端需分别授权，关闭会撤销本机授权并同步暂停。"),
+            (.image, "同步图片", "发送新复制的截图和图片。"),
             (.text, "同步文本", "纯文本最多 1 MB，可能包含密码和验证码。"),
             (.files, "同步文件", "合计 50 MB 以内自动发送，超出需确认。暂存 24 小时。")
         ]
@@ -1501,20 +1500,13 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         summary.font = NSFont.systemFont(ofSize: 12)
         summary.textColor = .secondaryLabelColor
         clipboardStatus = summary
-        clipboard.addRow(makeSettingRow(title: "同步状态", control: summary))
+        let scope = NSTextField(wrappingLabelWithString: "")
+        scope.font = .systemFont(ofSize: 11)
+        scope.textColor = .secondaryLabelColor
+        scope.preferredMaxLayoutWidth = 280
+        clipboardScope = scope
+        clipboard.addRow(makeSettingRow(title: "同步状态", subtitleView: scope, control: summary))
         addFullWidth(stack, clipboard)
-        let hint = NSTextField(wrappingLabelWithString:"")
-        hint.font = .systemFont(ofSize:11)
-        hint.textColor = .secondaryLabelColor
-        hint.preferredMaxLayoutWidth = 280
-        let revoke = NSButton(title:"撤销本机授权",target:self,action:#selector(revokePausedClipboard))
-        revoke.bezelStyle = .rounded
-        revoke.controlSize = .small
-        revoke.toolTip = "仅撤销当前暂停类型的本机授权"
-        let notice = makeSettingRow(title:"共享暂停",subtitleView:hint,control:revoke)
-        pausedRow = notice
-        pausedClipboard = hint
-        addFullWidth(stack,notice)
         updateClipboardUI()
         guard let hub else { return stack }
         addSectionHeader(stack, "文件暂存区")
@@ -1544,29 +1536,22 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 
     @objc private func showPermissions() { Permissions.showGuide() }
 
-    @objc private func revokePausedClipboard() {
-        ClipboardSync.revokePaused()
-        updateClipboardUI()
-    }
-
     func updateClipboardUI() {
         guard selectedTab == .files else { return }
+        showClipboard(mask: ClipboardSync.mask, canEnable: ClipboardSync.canEnable,
+                      shared: ClipboardSync.sharesSettings, status: ClipboardSync.status)
+    }
+
+    func showClipboard(mask: Int32, canEnable: Bool, shared: Bool, status: String) {
         for (kind, toggle) in clipboardToggles {
-            let enabled = ClipboardSync.isEnabled(kind)
+            let enabled = mask & kind.rawValue != 0
             toggle.state = enabled ? .on : .off
-            toggle.isEnabled = enabled || ClipboardSync.canEnable
+            toggle.isEnabled = enabled || canEnable
         }
-        clipboardStatus?.stringValue = ClipboardSync.status
-        let names = ClipboardSync.paused.map { kind -> String in
-            switch kind {
-            case .image: return "图片"
-            case .text: return "文本"
-            case .files: return "文件"
-            }
-        }
-        pausedRow?.isHidden = names.isEmpty
-        pausedClipboard?.stringValue = names.isEmpty ? "" :
-            names.joined(separator:"、") + "已暂停，仍获本机授权。其他设备可以恢复这些类型。"
+        clipboardStatus?.stringValue = status
+        clipboardScope?.stringValue = shared
+            ? "三个开关分别同步，可在任一端修改。"
+            : "三个开关仅在本机生效。"
     }
 
     // MARK: 工具台

@@ -456,7 +456,7 @@ void HandoffDeskOpen(HWND owner,int kind){
     HandoffResetGesture();
     if(kind==0){
         const WCHAR *items[]={L"创建配置 · 以本机设置开始",L"加入并同步 · 先载入对端设置",L"仅本机"};
-        int selected=PickBox(owner,L"设置来源 · 加入后可双向编辑",items,3,mi_desk_role()-1);
+        int selected=PickBox(owner,L"共享设置含剪贴板开关 · 各端可改",items,3,mi_desk_role()-1);
         if(selected>=0 && selected<3 && !mi_desk_set_role(selected+1)){
             status(L"未保存设置来源，请在「设备与同步」重试");
             ClipHud_Handoff(ctl.status,TRUE);

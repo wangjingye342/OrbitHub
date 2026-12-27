@@ -21,7 +21,8 @@ static void doSet(DWORD value){writes++;}
 static void dbglog(const char *fmt,...){}
 static DWORD selfPortFor(int i){return i?0x10:0x12;}
 static int clipMask(const char *s){return 0;}
-static const WCHAR *clipStatus(BOOL ready,int enabled){return L"";}
+int mi_desk_clip_shared(const char *s){return 0;}
+static const WCHAR *clipStatus(BOOL ready,int enabled,BOOL shared){return L"";}
 static struct {int kind,id;} clipOptions[1];
 #define CLIP_OPTION_COUNT 1
 BOOL Link_Online(void){return linked;}
