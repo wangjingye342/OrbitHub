@@ -71,7 +71,8 @@ done
 - v3.3.1 已调整同一对话多轮识别、语音队列、共用接收器误判、非目标鼠标静默、设备数量变化时保留排列、快速复制和设置侧栏动效。详见 [v3.3.1 说明](releases/v3.3.1.md)。
 - v3.3.2 处理 Codex 显式根路径和 Antigravity 状态写入中断，并在 Mac 列出各可读来源。详见第 4 节。发行代码为 [`1aa4d28`](https://github.com/wangjingye342/OrbitHub/commit/1aa4d28b78177a24f354dc3bac407e4bce7177b3)。
 - v3.3.2 修复首次申请被拒后手动复查仍不显示「重新授权」的问题。只恢复入口，实际重置仍要单独确认。开发预览改用构建包版本、隔离旧的端口配置，并增加从 3.3.1 升级的回归。
-- [双端构建与测试](https://github.com/wangjingye342/OrbitHub/actions/runs/52118320952)覆盖受控样例、模拟 HID、临时目录升级和 AppKit 窗口渲染。真机 TCC、键鼠重新连接、DDC/CI、真实语音和高刷屏帧时间需要在实际环境重测。
+- [双端构建与测试](https://github.com/wangjingye342/OrbitHub/actions/runs/52118320952)已通过。Mac 测试在 Intel Mac 上运行，包含模拟 HID、合成任务、临时目录升级和 AppKit 渲染。发行应用编译为 arm64，已核对安装包架构。另一次 [Apple Silicon 原生测试](https://github.com/wangjingye342/OrbitHub/actions/runs/52118533990) 排队后未获得构建机，没有执行测试步骤。请优先在用户的 Apple Silicon Mac 验证实际进程，真机 TCC、键鼠重新连接、DDC/CI、真实语音和高刷屏帧时间仍待核对。
+- [发布后在线升级验证](https://github.com/wangjingye342/OrbitHub/actions/runs/52120120585)已通过，两端均验证了公开下载、两条通道和历史版本升级。安装包和升级包的校验值见 [SHA256SUMS.txt](https://github.com/wangjingye342/OrbitHub/releases/download/v3.3.2/SHA256SUMS.txt)。
 
 ## 2. 本地构建、验证与恢复
 
