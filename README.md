@@ -6,14 +6,14 @@
 
 ![OrbitHub 工具台，包含文件暂存区、显示器、剪贴板和智能体语音播报](docs/design/hub-voice-muted.png)
 
-**[下载 v3.3.2 正式版](https://github.com/wangjingye342/OrbitHub/releases/tag/v3.3.2)**　·　[使用指南](docs/OrbitHub.md)　·　[本版说明](docs/releases/v3.3.2.md)　·　[反馈问题](https://github.com/wangjingye342/OrbitHub/issues)
+**[下载 v3.3.3 正式版](https://github.com/wangjingye342/OrbitHub/releases/tag/v3.3.3)**　·　[使用指南](docs/OrbitHub.md)　·　[本版说明](docs/releases/v3.3.3.md)　·　[反馈问题](https://github.com/wangjingye342/OrbitHub/issues)
 
 ## 下载与升级
 
 | 平台 | 安装包 | 呼出工具台 |
 | --- | --- | --- |
-| Windows 10 / 11 x64 | [下载安装程序](https://github.com/wangjingye342/OrbitHub/releases/download/v3.3.2/OrbitHub-Setup-3.3.2.exe) | `Ctrl + Alt + 空格` |
-| macOS 12 及以上 · Apple Silicon | [下载 DMG](https://github.com/wangjingye342/OrbitHub/releases/download/v3.3.2/OrbitHub-3.3.2.dmg) | `Control + Option + 空格` |
+| Windows 10 / 11 x64 | [下载安装程序](https://github.com/wangjingye342/OrbitHub/releases/download/v3.3.3/OrbitHub-Setup-3.3.3.exe) | `Ctrl + Alt + 空格` |
+| macOS 12 及以上 · Apple Silicon | [下载 DMG](https://github.com/wangjingye342/OrbitHub/releases/download/v3.3.3/OrbitHub-3.3.3.dmg) | `Control + Option + 空格` |
 
 **已安装 OrbitHub 3.x**　点左侧星环，进入「通用 → 检查更新」。要让几台电脑共用设置，建议把它们都升级到 v3.2.0 或以上版本，再到[设备与同步](docs/OrbitHub.md#设备与同步)中选择创建或加入配置。已在同一配置的电脑无需重新加入。在任一端都能改共享设置。点「设备专属设置」中的电脑，还能为它单独设置触边方向、共享屏端口等。
 
@@ -25,7 +25,7 @@ Windows 安装程序未签名，Mac 应用使用临时签名，未经 Apple 公�
 
 | 想做什么 | 第一次怎么用 |
 | --- | --- |
-| 让智能体完成任务时出声提醒 | 点击工具台的机器人开启本机播报，右键选择[通知来源和播报内容](docs/AgentVoice.md)。 |
+| 让智能体完成任务时出声提醒 | 点击工具台的机器人开启本机播报，右键选择[通知来源和播报内容](docs/AgentVoice.md)。在 Mac 上，悬停并滚动可单独调节播报音量。 |
 | 从 Windows 改 Mac 的设置 | 在「设备与同步」选中那台 Mac，选择悬停位置、触发屏幕和切回时的 HDR 与桌面布局。Mac 也能反向调 Windows 的设备设置。 |
 | 一套键鼠控制两至三台电脑 | 在「键鼠切换」选好型号，摆放屏幕，分别指定鼠标和键盘的通道。可同时使用[自动触边、按键触边和直接快捷键](docs/OrbitHub.md#键鼠切换实验)。 |
 | 临时放几个文件 | 拖到屏幕顶部，等工具台展开后放进暂存区。默认只存在本机，保留 7 天。 |

@@ -2,6 +2,7 @@
 from pathlib import Path
 import plistlib
 import re
+from xml.etree import ElementTree
 
 root = Path(__file__).resolve().parents[1]
 info = plistlib.loads((root / "macos/Info.plist").read_bytes())
@@ -32,6 +33,11 @@ if len(numbers) != 2 or numbers[0] != numbers[1] or not re.fullmatch(
     raise SystemExit("Inconsistent Windows numeric version resources")
 if any(int(part) > 65535 for part in numbers[0].split(",")):
     raise SystemExit("Windows version component out of range")
+manifest = ElementTree.parse(root / "windows/app.manifest")
+identity = manifest.find("{urn:schemas-microsoft-com:asm.v1}assemblyIdentity")
+if (identity is None or identity.get("name") != "MonitorInput"
+        or identity.get("version") != numbers[0].replace(",", ".")):
+    raise SystemExit("Inconsistent Windows manifest identity or version")
 flags = re.findall(r"^\s*FILEFLAGS\s+(0x[\da-fA-F]+)L$", rc, re.MULTILINE)
 if len(flags) != 1 or int(flags[0], 16) != (2 if match[2] else 0):
     raise SystemExit("Incorrect Windows prerelease flag")

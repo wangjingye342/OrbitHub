@@ -1,6 +1,15 @@
 # OrbitHub · Mac 真机测试与开发交接
 
-适用于接手 Mac 端的 Codex 和维护者。基线为 [v3.3.2](https://github.com/wangjingye342/OrbitHub/releases/tag/v3.3.2)，对照版本为 [v3.3.1](https://github.com/wangjingye342/OrbitHub/releases/tag/v3.3.1)。[用户指南](OrbitHub.md) · [语音接入](AgentVoice.md) · [界面规范](design/OrbitHub.md) · [本版改动](releases/v3.3.2.md)
+适用于接手 Mac 端的 Codex 和维护者。[用户指南](OrbitHub.md) · [语音接入](AgentVoice.md) · [界面规范](design/OrbitHub.md) · [v3.3.3 改动](releases/v3.3.3.md)
+
+### v3.3.3 复测重点
+
+以下交接记录保留了 [v3.3.2](https://github.com/wangjingye342/OrbitHub/releases/tag/v3.3.2) 和 [v3.3.1](https://github.com/wangjingye342/OrbitHub/releases/tag/v3.3.1) 的历史基线。复测 v3.3.3 时，另请检查以下场景。
+
+- 在机器人上纵向滚动，分别检查 0%、中间值和 100%。移出、停调和单击都应恢复图标。确认系统音量、播报开关与识别来源不受调音影响。切到「仅智能体」时，排队的完成提醒应保留并省略名字。
+- Codex 匿名回调与有标识的回合同时到达时，每个独立主回合分别提醒。Antigravity 关闭数据库、重新运行、补写步骤或时间后，检查 App、IDE、CLI 的可读来源及完全空闲状态。请勿为了测试修改真实数据库或删除辅助文件。
+- Unifying 上的 MX Vertical 闲置后首次检测可能需要唤醒时间。先测只读通道，分开记录 K380 和 MX Master 3 的实际连接状态。系统拒绝输入监控后，返回应用或手动复查均应恢复「重新授权」入口。
+- 对照普通屏和高刷屏时，分开记录显示时钟、窗口绘制间隔、首次冷启动及收起。只测显示时钟或离屏位图不足以判断可见窗口的流畅度。检查连续反向开合、侧栏快速切页和减弱动态效果。
 
 ## 先读这一页
 
