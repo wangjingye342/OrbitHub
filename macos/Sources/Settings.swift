@@ -819,7 +819,7 @@ private struct DevicePage {
 
     var state: String {
         if os == 0 { return "请更新这台设备的 OrbitHub" }
-        if device.local { return "更改仅作用于本机" }
+        if device.local { return pending ? "等待应用更改" : "更改仅作用于本机" }
         if !device.online { return pending ? "离线 · 重连后生效" : "离线 · 显示上次设置" }
         return pending ? "等待设备确认" : "已同步"
     }
@@ -863,6 +863,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     private var window: NSWindow?
     private var tabControl: SettingsTabs?
     private weak var pageTitle: NSTextField?
+    private weak var deviceTitle: NSTextField?
     private weak var localStatus: NSTextField?
     private weak var syncState: NSTextField?
     private weak var forgetPeer: NSButton?
@@ -1039,6 +1040,24 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         title.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(title)
         pageTitle = title
+        // Keep the target visible even when its picker scrolls off-screen.
+        let target = NSTextField(labelWithString:"")
+        target.translatesAutoresizingMaskIntoConstraints = false
+        target.font = .systemFont(ofSize:12, weight:.medium)
+        target.textColor = .secondaryLabelColor
+        target.lineBreakMode = .byTruncatingTail
+        target.maximumNumberOfLines = 1
+        target.setContentCompressionResistancePriority(.defaultLow,for:.horizontal)
+        target.alignment = .right
+        root.addSubview(target)
+        deviceTitle = target
+        NSLayoutConstraint.activate([
+            target.centerYAnchor.constraint(equalTo:title.centerYAnchor),
+            target.trailingAnchor.constraint(equalTo:sidebar ? root.trailingAnchor : title.leadingAnchor,
+                                             constant:sidebar ? -24 : -16),
+            target.leadingAnchor.constraint(greaterThanOrEqualTo:sidebar ? title.trailingAnchor : root.leadingAnchor,
+                                             constant:sidebar ? 20 : 96)
+        ])
         if sidebar {
             #if HUB_PREVIEW
             let machine = "MacBook"
@@ -1119,6 +1138,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         tabControl?.select(index.rawValue)
         #endif
         pageTitle?.stringValue = index.title
+        deviceTitle?.stringValue = ""
+        deviceTitle?.toolTip = nil
         guard let holder = contentHolder else { return }
         holder.subviews.forEach { $0.removeFromSuperview() }
 
@@ -1630,6 +1651,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         let stack = makePageStack()
         let page = DevicePage(selected)
         pageTitle?.stringValue = "设备专属设置"
+        deviceTitle?.stringValue = selected.letter + " · " + selected.name
+        deviceTitle?.toolTip = selected.name
         addSectionHeader(stack,"当前设备",action:button("返回设备与同步",#selector(closeDeviceSettings)))
         let header = CardView()
         let labels = members.map { $0.letter + " · " + $0.name + ($0.local ? "（本机）" : "") }

@@ -237,7 +237,7 @@ do {
         precondition(rows.map(\.tag) == [0,1,2])
         rows[0].performClick(nil)
         let labels = visibleLabels(content)
-        for name in ["设备专属设置","Windows","已同步","触发屏幕","键鼠触边屏幕","自动触边方向",
+        for name in ["设备专属设置","A · 工作室","Windows","已同步","触发屏幕","键鼠触边屏幕","自动触边方向",
                      "共享屏连接端口","需在设备上操作","开机自动启动","暂存区同步范围"] {
             precondition(labels.contains(name),name)
         }
@@ -260,7 +260,7 @@ do {
         let computer = pickers.first { $0.itemTitles.contains(where:{ $0.contains("工作室") }) }!
         computer.onSelect?(1)
         let mac = visibleLabels(content)
-        precondition(["macOS","兼容互换键位","显示菜单栏图标","切回时开启 HDR","切回时的桌面"].allSatisfy(mac.contains))
+        precondition(["B · MacBook","macOS","兼容互换键位","显示菜单栏图标","切回时开启 HDR","切回时的桌面"].allSatisfy(mac.contains))
         // A previously displayed computer's callback must no longer target it.
         controls[0].onToggle?(true)
         precondition(settings.previewDeviceEdit?.1 == Int32(MI_DEVICE_HUB_SCREENS))
@@ -273,7 +273,7 @@ do {
         offline.onToggle?(true)
         precondition(settings.previewDeviceEdit?.0 == 2 && settings.previewDeviceEdit?.3 == 0x102)
         allButtons(content).first { $0.title == "返回设备与同步" }!.performClick(nil)
-        precondition(visibleLabels(content).contains("当前连接"))
+        precondition(visibleLabels(content).contains("当前连接") && !visibleLabels(content).contains("C · 书房"))
     }
 }
 settings.show(section:.handoff)

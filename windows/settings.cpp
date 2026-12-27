@@ -716,7 +716,7 @@ static void activateRow(HWND h,int i) {
         if(mi_desk_member(row.index))selectDevice(row.index+1);
     }else if(row.id==SID_DEVICE_SWITCH){
         selectDevice(OrbitDevice::pickDevice(h,row.index)+1);
-    }else if(row.id>=SID_DEVICE_FIELD && row.id<SID_DEVICE_FIELD+MI_DEVICE_FIELDS){
+    }else if(row.id>=SID_DEVICE_FIELD && row.id<SID_DEVICE_FIELD+int(MI_DEVICE_FIELDS)){
         const int value=OrbitDevice::pick(h,row);
         if(!OrbitDevice::apply(row,value)){
             g_set.slidingSwitch=0;

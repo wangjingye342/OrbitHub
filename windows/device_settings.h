@@ -149,7 +149,7 @@ inline int pickScreens(HWND owner,const SetRow &row){
         if(row.deviceValue&(1<<i))selected.insert(key);
     }
     HubTrigger::Draft draft(true,0,selected,screens);
-    draft.handoff=row.id==SID_DEVICE_FIELD+MI_DEVICE_HANDOFF_SCREENS;
+    draft.handoff=row.id==SID_DEVICE_FIELD+int(MI_DEVICE_HANDOFF_SCREENS);
     if(!HubTrigger::show(owner,draft))return -1;
     int mask=0;
     for(int i=0;i<count;++i)if(screens[i].selected(draft.selected))mask|=1<<i;
