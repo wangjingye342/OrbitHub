@@ -30,6 +30,10 @@ enum {
 };
 #define kIOHIDProductIDKey "ProductID"
 #define kIOHIDVendorIDKey "VendorID"
+#define kIOHIDLocationIDKey "LocationID"
+#define kIOHIDTransportKey "Transport"
+#define CFEqual(a,b) (strcmp((a),(b)) == 0)
+enum { kHIDPage_GenericDesktop = 1, kHIDUsage_GD_X = 48, kHIDUsage_GD_Y = 49 };
 #define CFSTR(x) (x)
 #define kCFAllocatorDefault NULL
 #define os_log_error(log, ...) ((void)sizeof(printf(__VA_ARGS__)))
@@ -109,9 +113,9 @@ typedef struct {
     int head, tail;
 } FakeQueue, *IOHIDQueueRef;
 typedef struct {
-    int vendor, product, opened, scheduled;
+    int vendor, product, opened, scheduled, location;
     IOReturn openError;
-    bool noElements, noQueue;
+    bool noElements, noQueue, virtualMouse;
     FakeArray elements;
     FakeQueue queue;
 } FakeDevice, *IOHIDDeviceRef;
@@ -123,7 +127,9 @@ static void CFSetGetValues(CFSetRef set, const void **out) {
     for (int i=0; i<attachedCount; ++i) out[i] = attached[i];
 }
 static CFTypeRef IOHIDDeviceGetProperty(IOHIDDeviceRef d, CFStringRef key) {
+    if (!strcmp(key, kIOHIDTransportKey)) return d->virtualMouse ? "Virtual" : "USB";
     if (!strcmp(key, kIOHIDProductIDKey)) return &d->product;
+    if (!strcmp(key, kIOHIDLocationIDKey)) return &d->location;
     assert(!strcmp(key, kIOHIDVendorIDKey));
     return &d->vendor;
 }
@@ -152,6 +158,11 @@ static const void *CFArrayGetValueAtIndex(CFArrayRef a, CFIndex i) {
     return &a->items[i];
 }
 static uint32_t IOHIDElementGetUsagePage(IOHIDElementRef e) { return e->page; }
+// Synthetic motion tests only. The fake element's id carries the axis usage.
+static IOHIDDeviceRef movingDevice;
+static IOHIDDeviceRef IOHIDElementGetDevice(IOHIDElementRef e) { assert(e); return movingDevice; }
+static uint32_t IOHIDElementGetUsage(IOHIDElementRef e) { return e->id; }
+static CFIndex IOHIDValueGetIntegerValue(IOHIDValueRef v) { return v->bytes[0]; }
 static uint32_t IOHIDElementGetReportID(IOHIDElementRef e) { return e->id; }
 static uint32_t IOHIDElementGetReportCount(IOHIDElementRef e) { return e->count; }
 static uint32_t IOHIDElementGetReportSize(IOHIDElementRef e) { return e->bits; }

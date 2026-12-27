@@ -62,12 +62,46 @@ do {
         let gap = sidebar ? frames[4].minY-frames[3].maxY : frames[4].minX-frames[3].maxX
         precondition(gap >= 14)
         var chosen = -1
-        tabs.onSelect = { chosen = $0 }
+        tabs.onSelect = { [weak tabs] index in
+            chosen = index
+            tabs?.select(index,animate:false)
+        }
         let arrow = NSEvent.keyEvent(with:.keyDown,location:.zero,modifierFlags:[],timestamp:1,
             windowNumber:0,context:nil,characters:"",charactersIgnoringModifiers:"",
             isARepeat:false,keyCode:sidebar ? 125 : 124)!
         tabs.keyDown(with:arrow)
-        precondition(chosen == 1)
+        precondition(chosen == 1 && tabs.selected == 1)
+        precondition(tabs.focusRingType == .none && buttons[1].focusRingType == .none)
+        precondition(buttons[0].focusRingType != .none)
+
+        // The destination is already selected while both indicator edges
+        // travel across the divider. Reversing must start at that same pose.
+        tabs.select(4,animate:false)
+        precondition(buttons[1].focusRingType != .none && buttons[4].focusRingType == .none)
+        func checkIndicator(_ position:CGFloat) {
+            let indicator = tabs.marker(at:position)
+            precondition(indicator.focus == indicator.fill.insetBy(dx:1,dy:1))
+            precondition(tabs.bounds.contains(indicator.fill))
+        }
+        let start = CGFloat(3)
+        let halfway = tabs.selectionPosition(from:start,elapsed:1.0/30)
+        precondition(halfway > 3 && halfway < 4)
+        precondition(tabs.marker(at:halfway).fill != frames[tabs.selected])
+        for hz in [60,120,160] {
+            var previous = start
+            for tick in 0...hz/4 {
+                let current = tabs.selectionPosition(from:start,elapsed:Double(tick)/Double(hz))
+                precondition(current >= previous && current <= 4)
+                checkIndicator(current)
+                previous = current
+            }
+            precondition(previous == 4 && tabs.marker(at:previous).fill == frames[4])
+        }
+        tabs.select(2,animate:false)
+        precondition(tabs.selectionPosition(from:halfway,elapsed:0) == halfway)
+        let reversed = tabs.selectionPosition(from:halfway,elapsed:1.0/60)
+        precondition(reversed < halfway && reversed > 2)
+        checkIndicator(reversed)
     }
     precondition(prefs.hover == .automatic && prefs.shortcut == .space && prefs.showMenu)
     precondition(HubShortcut(rawValue:4) == .shiftSpace && HubShortcut.menu.last == .off)
@@ -348,6 +382,28 @@ do {
             var changed = c
             changed.kt = 2
             precondition(HandoffDestination(changed) != HandoffDestination(c))
+            // The OS can relaunch the app with no arguments. Only the same
+            // read-only probe may resume, once and within five minutes.
+            let before = HandoffProbeRetry(defaults:ephemeral)
+            let after = HandoffProbeRetry(defaults:UserDefaults(suiteName:suite)!)
+            let route = HandoffDestination(c)
+            let t = Date(timeIntervalSinceReferenceDate:1200)
+            before.record(route,at:t)
+            precondition(!after.take(route,granted:false,at:t))
+            precondition(after.take(route,granted:true,at:t.addingTimeInterval(10)))
+            precondition(!before.take(route,granted:true,at:t.addingTimeInterval(11)))
+            for invalid in [HandoffDestination(b),HandoffDestination(changed)] {
+                before.record(route,at:t)
+                precondition(!after.take(invalid,granted:true,at:t))
+                precondition(!after.matches(route,at:t))
+            }
+            for dt in [-1.0,300,600] {
+                before.record(route,at:t)
+                precondition(!after.take(route,granted:true,at:t.addingTimeInterval(dt)))
+            }
+            before.record(route,at:t)
+            after.clear()
+            precondition(!before.matches(route,at:t))
             var tracked = HandoffGate()
             func hit(_ t:Double, _ r:MIDeskRoute, _ y:CGFloat = 970) -> Bool {
                 tracked.sample(NSPoint(x:-400,y:y),at:t,edge:.top,screens:screens,selected:[:],
@@ -441,6 +497,19 @@ do {
             return HubHandoff.message(result,local:local,target:HandoffChannels(mouse:2,keyboard:1),
                                       sending:send,mouse:.master3,keyboard:.k380)
         }
+        for side in HandoffEdge.allCases {
+            precondition(HubHandoff.ignoreEdge(Int32(MI_HANDOFF_OTHER_MOUSE),side:side) == (side != .off))
+            for code in [MI_HANDOFF_OK, MI_HANDOFF_PARTIAL, MI_HANDOFF_PERMISSION] {
+                precondition(!HubHandoff.ignoreEdge(Int32(code),side:side))
+            }
+        }
+        precondition(notice(10,false,0,2).contains("MX Vertical"))
+        let receiver = MIHandoffPointer(product:0xc52b,location:0x1234)
+        precondition(!HubHandoff.changedPointer(receiver,receiver))
+        precondition(!HubHandoff.changedPointer(MIHandoffPointer(),receiver))
+        precondition(HubHandoff.changedPointer(receiver,.init(product:0xc52b,location:0x1235)))
+        precondition(HubHandoff.changedPointer(receiver,.init(product:0xb023,location:0)))
+        precondition(HubHandoff.changedPointer(receiver,.init(product:-1,location:0)))
         precondition(notice(0,false,1,2) == "鼠标 1 · 键盘 2 已就绪")
         precondition(notice(0,true,1,2) == "已发送 · 鼠标 2 · 键盘 1")
         precondition(notice(4,false,2,1) == "实测 鼠标 2 · 键盘 1")
@@ -448,6 +517,13 @@ do {
         precondition(notice(7,true,1,2) == "请手动切回鼠标 1、键盘 2")
         precondition(notice(1,false,0,2).contains("MX Master 3"))
         precondition(notice(2,false,1,0).contains("未找到 K380"))
+        precondition(notice(8,false,1,0) == "K380 访问受限")
+        precondition(notice(8,false,0,2) == "MX Master 3 访问受限")
+        precondition(notice(8,true,1,2) == "键鼠控制受限")
+        let denied = HubHandoff.accessDetail(summary:notice(8,false,1,0),access:.init(policy:.denied,canListen:true))
+        precondition(denied.contains("K380") && denied.contains("重新授权"))
+        let granted = HubHandoff.accessDetail(summary:notice(8,false,1,0),access:.init(policy:.granted,canListen:true))
+        precondition(granted.contains("输入监控已授权") && !granted.contains("重新授权"))
         precondition(notice(11,false,1,0).contains("K380 被占用"))
         precondition(notice(12,false,1,0).contains("K380 无切换接口"))
         precondition(notice(13,true,1,0).contains("K380 未返回通道"))

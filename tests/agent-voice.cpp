@@ -34,19 +34,26 @@ static void examples(){
     assert(seen.accept(e,100) && !seen.accept(e,101));
     e.id=L"turn2";assert(seen.accept(e,300));
     e.id=L"toast:1";assert(!seen.accept(e,400));
-    e.title=L"第二台";assert(seen.accept(e,405));
+    e.id=L"toast:2";e.title=L"第二台";assert(seen.accept(e,405));
     e.kind=L"attention";assert(seen.accept(e,410));
     e.id=L"session:work:1";assert(seen.accept(e,6000));
     e.id=L"work:1";assert(!seen.accept(e,6010));
+    e.id=L"work:2";assert(seen.accept(e,6020));
+    e.id=L"work:1";assert(!seen.accept(e,16000));
+    Recent bursts;
+    e.id=L"toast:3";assert(bursts.accept(e,100));
+    e.id=L"a";assert(!bursts.accept(e,105));
+    e.id=L"b";assert(bursts.accept(e,110));
+    e.id=L"a";assert(!bursts.accept(e,6000));
     assert(!accept(e,OH_VOICE_ON) && !accept(e,OH_VOICE_ATTENTION));
     assert(accept(e,OH_VOICE_ON|OH_VOICE_ATTENTION));
     assert(!VoiceReceive(nullptr));
     Hook h;
     assert(!h.parse("not json") && !h.parse(std::string(1024*1024+1,' ')));
-    auto from=[](const char* data){
+    auto from=[](const char* data,const wchar_t* app=L"codex"){
         Hook hook;
         assert(hook.parse(data));
-        return hook.read(L"codex",L"");
+        return hook.read(app,L"");
     };
     auto a=from(R"({"hook_event_name":"Stop","thread_title":"星环","turn_id":"42","last_assistant_message":"never speak this"})");
     assert(a.kind==L"complete" && a.title==L"星环" && a.id==L"42");
@@ -57,6 +64,9 @@ static void examples(){
     assert(!from(R"({"hookEventName":"Stop","terminationReason":"USER_CANCELED"})").valid());
     assert(!from(R"({"hookEventName":"Stop","conversationId":"a","rootConversationId":"b"})").valid());
     assert(from(R"({"hookEventName":"Stop","fullyIdle":true,"conversationId":"a","lastUserInputStepIndex":7})").id==L"a:7");
+    assert(from(R"({"hookEventName":"Stop","error":"","fullyIdle":true,"terminationReason":"TERMINAL_CUSTOM_HOOK","conversation_id":"g","last_user_input_step_index":3})",L"antigravity").id==L"g:3");
+    assert(!from(R"({"hookEventName":"Stop","error":"failed"})",L"antigravity").valid());
+    assert(!from(R"({"hookEventName":"Stop","fully_idle":false})",L"antigravity").valid());
     assert(from(R"({"hook_event_name":"StopFailure"})").kind==L"failed");
     assert(from(R"({"hook_event_name":"AfterAgent","prompt_response":"private data"})").title.empty());
     assert(from(R"({"hook_event_name":"PermissionRequest","message":"private"})").kind==L"attention");

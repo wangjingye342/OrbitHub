@@ -24,6 +24,13 @@ static BOOL rawFake(PCRAWINPUTDEVICE device,UINT n,UINT size){
     assert((rawMouse && device->hwndTarget) || (!rawMouse && device->dwFlags==RIDEV_REMOVE));
     return TRUE;
 }
+static RAWINPUT input;
+static UINT dataFake(HRAWINPUT,UINT command,LPVOID data,PUINT size,UINT header){
+    assert(command==RID_INPUT && *size==sizeof(input) && header==sizeof(RAWINPUTHEADER));
+    memcpy(data,&input,sizeof(input));
+    return sizeof(input);
+}
+static HANDLE mouseA=reinterpret_cast<HANDLE>(11),mouseB=reinterpret_cast<HANDLE>(12),source;
 static int calls,sendMode,mouseModel,mouseFrom,keyboardFrom,tips;
 static LSTATUS readFake(HKEY,LPCWSTR,LPCWSTR,DWORD,LPDWORD type,LPVOID out,LPDWORD n) {
     assert(*n>=bytes && type); *type=bytes==4?REG_DWORD:REG_QWORD;
@@ -40,6 +47,7 @@ static BOOL unbindFake(HWND,int){assert(bound);bound=false;return TRUE;}
 static SHORT stateFake(int key){return key>=0 && key<256 && mockDown[key] ? SHORT(0x8000):0;}
 #define RegisterHotKey bindFake
 #define RegisterRawInputDevices rawFake
+#define GetRawInputData dataFake
 #define EnumDisplayMonitors enumFake
 #define GetCursorPos positionFake
 #define UnregisterHotKey unbindFake
@@ -50,6 +58,7 @@ static SHORT stateFake(int key){return key>=0 && key<256 && mockDown[key] ? SHOR
 #include "../windows/handoff.cpp"
 #undef RegisterHotKey
 #undef RegisterRawInputDevices
+#undef GetRawInputData
 #undef EnumDisplayMonitors
 #undef GetCursorPos
 #undef UnregisterHotKey
@@ -61,10 +70,11 @@ bool OrbitHandoff::recordBinding(HWND,bool,Binding &key){
     key={keyChoice,keyMods};return picked;
 }
 extern "C" BOOL Hub_AllowsHandoff(HMONITOR){return allowed;}
-static int rolePick=-1,roleWarnings;
+static int rolePick=-1,roleWarnings,mouseWarnings;
 extern "C" void ClipHud_Handoff(const WCHAR *text,BOOL warning){
     assert(*text);
-    if(warning){assert(rolePick==0 && wcsstr(text,L"设备与同步"));++roleWarnings;}
+    if(warning && wcsstr(text,L"仅发现"))++mouseWarnings;
+    else if(warning){assert(rolePick==0 && wcsstr(text,L"设备与同步"));++roleWarnings;}
     else ++tips;
 }
 static MIHandoffResult simulated{0,2,1};
@@ -84,7 +94,7 @@ extern "C" int mi_desk_member(int){return 1;}
 extern "C" MIDeskRoute mi_desk_probe_route(){return route;}
 extern "C" int mi_desk_model(int kind){return kind==MI_DESK_MOUSE?route.mouse:route.keyboard;}
 extern "C" int mi_desk_channel(int,int kind){return kind==MI_DESK_MOUSE?route.ml:route.kl;}
-extern "C" MIDeskRoute mi_desk_route(int side,int x,int y){
+extern "C" MIDeskRoute mi_desk_route(int side,int,int){
     auto current=route;
     if(mapped && side && side!=routeSide)current.slot=-1;
     return current;
@@ -99,9 +109,11 @@ extern "C" int mi_desk_triggers(MIDeskTriggers *data){
 }
 extern "C" int PickBox(HWND,const WCHAR *, const WCHAR *const *,int,int){return rolePick;}
 extern "C" void SettingsDesk(HWND,int){}
-extern "C" MIHandoffResult mi_handoff_route(int m,int k,int mt,int kt,int model,int keyboard,int send){
+extern "C" MIHandoffResult mi_handoff_route_from(int m,int k,int mt,int kt,int model,int keyboard,int send,const void *from){
     ++calls;mouseFrom=m;keyboardFrom=k;sendMode=send;mouseModel=model;
     mouseTo=mt;keyboardTo=kt;keyboardModel=keyboard;
+    source=from?*static_cast<const HANDLE *>(from):nullptr;
+    if(source==mouseB)return MIHandoffResult{MI_HANDOFF_OTHER_MOUSE,0,0};
     return simulated;
 }
 static void drain(){
@@ -133,7 +145,7 @@ int main(){
     pressed=true;SendMessageW(ctl.receiver,WM_HOTKEY,shortcut,0);
     sample();assert(calls==1 && ctl.releaseBy);
     pressed=false;sample();drain();
-    assert(calls==2 && mouseFrom==2 && keyboardFrom==1 && sendMode==1 && mouseModel==1 && tips==1);
+    assert(calls==2 && mouseFrom==2 && keyboardFrom==1 && sendMode==1 && mouseModel==1 && tips==1 && !source);
     assert(!wcscmp(HandoffStatus(),L"已发送 · 鼠标 1 · 键盘 2"));
     SendMessageW(ctl.receiver,WM_HOTKEY,shortcut,0);assert(!ctl.releaseBy);
     route={3,2,1,2,2,1,1};
@@ -153,12 +165,15 @@ int main(){
     assert(bound && !ctl.recording && bytes==4);
     HandoffTriggers(win,0,Top,0);
     HandoffConfigure(win,1,Bottom);
-    assert(!bound && !HandoffDirect() && HandoffChordEdge()==Top && HandoffDwell()==0);
+    assert(!bound && rawMouse && !HandoffDirect() && HandoffChordEdge()==Top && HandoffDwell()==0);
     SendMessageW(ctl.receiver,WM_HOTKEY,shortcut,0);assert(!ctl.releaseBy);
     simulated={0,2,1};
     auto screen=(HMONITOR)1;
     ctl.cooldown=0;
-    auto hit=[&](int i,int y,ULONGLONG t){pointer={700,y};edges(screen,desktop[i],pointer,t);};
+    auto hit=[&](int i,int y,ULONGLONG t){
+        if(rawMouse && pointer.y!=y)mouseMoved(mouseA,t);
+        pointer={700,y};edges(screen,desktop[i],pointer,t);
+    };
     auto owns=[&](int i,int y){return !!HandoffOwnsEdge(screen,&desktop[i],{700,y});};
     hit(1,500,10);assert(!owns(1,1079));hit(1,1079,100);hit(1,1079,200); // internal seam
     assert(!ctl.worker && !ctl.releaseBy);
@@ -168,7 +183,7 @@ int main(){
     allowed=false;assert(!owns(2,2159));allowed=true;
     route.slot=-1;assert(!owns(2,2159));route.slot=1;
     hit(2,2159,350);hit(2,2159,449);assert(!ctl.worker);
-    hit(2,2159,450);drain();assert(calls==4 && tips==2);
+    hit(2,2159,450);drain();assert(calls==4 && tips==2 && source==mouseA);
     allowed=false;hit(2,1600,500);hit(2,2159,600);hit(2,2159,750);
     assert(!ctl.worker);allowed=true;
     ctl.cooldown=0;
@@ -187,7 +202,7 @@ int main(){
     hit(0,-500,now+375);hit(0,-800,now+410);hit(0,-800,now+465);
     assert(ctl.releaseBy && !ctl.worker);
     sample();assert(calls==4);
-    pressed=false;sample();drain();assert(calls==5 && tips==3);
+    pressed=false;sample();drain();assert(calls==5 && tips==3 && source==mouseA);
     HandoffTriggers(win,1,Bottom,1);
     picked=true;keyChoice=VK_XBUTTON1;keyMods=MOD_ALT;HandoffRecord(win,1);
     keyChoice=VK_XBUTTON2;keyMods=0;HandoffRecord(win,0);
@@ -215,7 +230,7 @@ int main(){
     mousePress(RI_MOUSE_HWHEEL,-120);assert(!ctl.releaseBy);
     mousePress(RI_MOUSE_HWHEEL,120);assert(ctl.releaseBy);
     sample();drain();assert(calls==8);
-    keyChoice=VK_F16;HandoffRecord(win,1);assert(!rawMouse && bound);
+    keyChoice=VK_F16;HandoffRecord(win,1);assert(rawMouse && bound);
     HandoffTriggers(win,3,0,0);HandoffConfigure(win,1,0);
     hit(0,-500,GetTickCount64());assert(!owns(0,-800));
     assert(!bound && !rawMouse && !HandoffEdge() && !HandoffChordEdge() && !HandoffDirect());
@@ -286,6 +301,56 @@ int main(){
     rolePick=0;HandoffDeskPrompt(win);assert(roleWarnings==1 && !ctl.recording);
     rolePick=2;HandoffDeskPrompt(win);assert(roleWarnings==1 && !ctl.recording);
     route.slot=-1;HandoffProbe();assert(!ctl.worker && calls==10);
-    HandoffShutdown();DestroyWindow(win);
+    // Edge gestures follow the latest moving pointer. An auxiliary mouse
+    // does not replace a manual result, take the cooldown or show a pill.
+    route.slot=1;HandoffTriggers(win,0,Bottom,1);
+    assert(rawMouse && bound);
+    HandoffProbe();drain();assert(!source && !sendMode && ctl.probed);
+    auto move=[&](HANDLE device,LONG dy=4){
+        input={};input.header.dwType=RIM_TYPEMOUSE;input.header.hDevice=device;
+        input.data.mouse.lLastY=dy;
+        input.data.mouse.usButtonFlags=dy?0:RI_MOUSE_WHEEL;
+        SendMessageW(ctl.receiver,WM_INPUT,RIM_INPUTSINK,0);
+    };
+    auto edge=[&](int i,int y,ULONGLONG t){
+        pointer={700,y};edges(screen,desktop[i],pointer,t);
+    };
+    ctl.cooldown=0;
+    move(mouseB);move(mouseA,0);assert(ctl.motionSource==mouseB);
+    now=GetTickCount64();int shown=tips;
+    edge(0,-450,now);edge(0,-800,now+10);edge(0,-800,now+115);drain();
+    assert(calls==12 && source==mouseB && !mouseWarnings && tips==shown && !ctl.cooldown && ctl.probed);
+    pressed=true;
+    edge(2,1800,now+120);edge(2,2159,now+140);edge(2,2159,now+193);
+    assert(ctl.releaseBy);pressed=false;sample();drain();
+    assert(calls==13 && source==mouseB && !mouseWarnings && tips==shown && !ctl.cooldown && ctl.probed);
+    pressed=true;
+    edge(2,1800,now+200);edge(2,2159,now+220);edge(2,2159,now+270);
+    assert(ctl.releaseBy);move(mouseA);pressed=false;sample();
+    assert(!ctl.releaseBy && !ctl.worker && calls==13);
+    // Null handles (precision touchpad), stale motion and a source change
+    // halfway through a dwell are all non-gestures.
+    move(nullptr);now=GetTickCount64();
+    edge(0,-450,now);edge(0,-800,now+10);edge(0,-800,now+111);
+    move(mouseA);now=GetTickCount64();
+    edge(0,-450,now+500);edge(0,-800,now+520);edge(0,-800,now+625);
+    move(mouseB);now=GetTickCount64();
+    edge(0,-450,now);edge(0,-800,now+12);move(mouseA);edge(0,-800,now+120);
+    assert(!ctl.worker && calls==13 && !mouseWarnings && tips==shown);
+    // An explicit shortcut and a manual check still explain the mismatch.
+    simulated={MI_HANDOFF_OTHER_MOUSE,0,0};
+    HandoffProbe();drain();assert(!source && !sendMode && wcsstr(HandoffStatus(),L"仅发现") && !mouseWarnings);
+    ctl.cooldown=0;
+    move(mouseB);SendMessageW(ctl.receiver,WM_HOTKEY,shortcut,0);
+    assert(ctl.releaseBy);sample();drain();
+    assert(calls==15 && !source && sendMode && mouseWarnings==1);
+    HandoffShutdown();assert(!rawMouse && !bound);
+    // A stale direct binding conflict must not disable the independent edge listener.
+    Options conflict;
+    conflict.enabled=1;conflict.chordEdge=Top;conflict.chordKey=conflict.directKey;
+    raw=conflict.packed();bytes=8;
+    HandoffInit(win,WM_APP+14);
+    assert(rawMouse && !bound && !HandoffDirect() && HandoffChordEdge()==Top);
+    HandoffShutdown();assert(!rawMouse && !bound);DestroyWindow(win);
     puts("Windows handoff control: opt-in, probe, migration, mouse/keyboard bindings, stacked screens, release and concurrent modes passed.");
 }

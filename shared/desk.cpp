@@ -390,10 +390,10 @@ int mi_desk_count(){Guard g;return g.m.get(Count);}
 int mi_desk_set_count(int n){
     Guard g;
     if(!g.m.editable() || !range(n,2,3) || (n==2 && !g.m.cfg.ids[2].empty()))return 0;
-    return g.e.edit([&]{
-        if(n!=g.m.get(Count) && !g.m.set(Positions,{}))return false;
-        return g.m.set(Count,{n});
-    });
+    // Changing the number of slots is not a layout reset. The map already
+    // snaps a new slot and reconnects the others when a middle slot leaves.
+    // Keep the position stamp independent of a concurrent layout edit.
+    return g.e.edit([&]{return g.m.set(Count,{n});});
 }
 const char* mi_desk_name(int i){
     Guard g;

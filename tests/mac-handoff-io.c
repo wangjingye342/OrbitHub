@@ -6,9 +6,9 @@
 static FakeDevice keyboard, receiver;
 static struct {
     int length, address, host;
-    IOReturn longError, writeError, switchError;
-    bool staleOnly, noHost, includeID, delayed;
-    int queries[2][2], pairReads, changes, failedDevice;
+    IOReturn longError, writeError, switchError, lastSlotError;
+    bool staleOnly, noHost, includeID, delayed, otherOnly, sharedReceiver;
+    int queries[2][2], pairReads, changes, failedDevice, otherStatus, otherChecks;
 } fixture;
 
 static void reports(FakeDevice *device, int id, unsigned bits, unsigned count) {
@@ -23,7 +23,7 @@ static void setup(void) {
     memset(&fixture, 0, sizeof fixture);
     fixture.length = 20;
     fixture.host = 2;
-    receiver = (FakeDevice){.vendor=0x046d, .product=0xc52b};
+    receiver = (FakeDevice){.vendor=0x046d, .product=0xc52b, .location=0x1234};
     keyboard = (FakeDevice){.vendor=0x046d, .product=0xb342};
     // The MX Vertical is paired in USB receiver slot 4, Easy-Switch channel 1.
     reports(&receiver, 16, 48, 6);
@@ -71,16 +71,31 @@ static IOReturn IOHIDDeviceSetReport(IOHIDDeviceRef d, IOHIDReportType type,
         assert(n == 7 && q[1] == 255 && q[3] == 0xb5);
         assert(q[4] == 0x20 + fixture.pairReads && fixture.pairReads < 6);
         ++fixture.pairReads;
-        if (q[4] == 0x23) {
+        if (q[4] == 0x25 && fixture.lastSlotError) return fixture.lastSlotError;
+        if (q[4] == 0x23 || (fixture.sharedReceiver && q[4] == 0x24)) {
             reply[0] = 17;
             reply[4] = q[4];
             reply[7] = 0x40;
-            reply[8] = 0x7b;
+            reply[8] = fixture.otherOnly || q[4] == 0x24 ? 0x82 : 0x7b;
             reply[11] = 2;
             enqueue(d, reply, false);
         } else {
             uint8_t empty[] = {16,255,0x8f,0x83,0xb5,3,0};
             enqueue(d, empty, false);
+        }
+        return kIOReturnSuccess;
+    }
+    if (d == &receiver && fixture.sharedReceiver && q[1] == 5) {
+        // The unselected mouse may only receive a read-only GetFeature.
+        assert(q[2] == 0 && (q[3] >> 4) == 0 && q[4] == 0x18 && q[5] == 0x14);
+        ++fixture.otherChecks;
+        if (fixture.otherStatus < 0) return kIOReturnSuccess; // lost reply
+        if (fixture.otherStatus) {
+            uint8_t error[] = {16,5,0x8f,q[2],q[3],(uint8_t)fixture.otherStatus,0};
+            enqueue(d,error,false);
+        } else {
+            reply[4] = 10;
+            enqueue(d,reply,false);
         }
         return kIOReturnSuccess;
     }
@@ -142,7 +157,89 @@ static void check(int send, int code, int writes) {
     assert(!keyboard.scheduled && !receiver.scheduled);
 }
 
+static void edge(int product, int location, int code, int reads) {
+    MIHandoffPointer source = {product, location};
+    MIHandoffResult r = mi_handoff_route_from(1,2,2,1,MI_VERTICAL,MI_K380,MI_HANDOFF_SEND,&source);
+    assert(r.code == code && fixture.changes == (code == MI_HANDOFF_OK ? 2 : 0));
+    assert(fixture.pairReads == reads);
+    assert(!liveRefs && !keyboard.opened && !receiver.opened);
+    assert(!keyboard.scheduled && !receiver.scheduled);
+}
+
+static void test_edges(void) {
+    both();
+    FakeDevice bt = {.vendor=0x046d,.product=0xb023};
+    FakeDevice virtual = {.virtualMouse=true};
+    FakeElement axis = {.page=1,.id=48};
+    FakeValue sample = {.element=&axis,.bytes={1}};
+    movingDevice = &receiver;
+    pointer_moved(NULL,0,NULL,&sample);
+    assert(!mi_handoff_pointer().product); // disabled
+    pointer_manager = &managerRef;
+    pointer_moved(NULL,0,NULL,&sample);
+    assert(mi_handoff_pointer().location == 0x1234);
+    movingDevice = &virtual;
+    pointer_moved(NULL,0,NULL,&sample);
+    movingDevice = &bt;
+    axis.page = 7;
+    pointer_moved(NULL,0,NULL,&sample);
+    axis.page = 1; axis.id = 56;
+    pointer_moved(NULL,0,NULL,&sample);
+    axis.id = 49; sample.bytes[0] = 0;
+    pointer_moved(NULL,0,NULL,&sample);
+    assert(mi_handoff_pointer().product == 0xc52b); // ignore virtual, keyboard, wheel, idle
+    pointer_removed(NULL,0,NULL,&receiver);
+    assert(mi_handoff_pointer().product == -1);
+    sample.bytes[0] = 1;
+    tickNS = 1000000000ULL;
+    pointer_moved(NULL,0,NULL,&sample);
+    tickNS = 0;
+    assert(!mi_handoff_pointer().product); // clock regression
+    tickNS = 2800000000ULL;
+    assert(mi_handoff_pointer().product == 0xb023); // held key release
+    tickNS = 3000000000ULL;
+    assert(!mi_handoff_pointer().product);
+    pointer_removed(NULL,0,NULL,&bt);
+    movingDevice = NULL;
+    pointer_manager = NULL;
+
+    // Both selected devices are usable. A different mouse must not switch
+    // either one. Unrelated direct devices need no vendor queries at all.
+    both(); edge(0xb023,0,MI_HANDOFF_OTHER_MOUSE,0);
+    both(); edge(-1,0,MI_HANDOFF_OTHER_MOUSE,0);
+    both(); edge(0xc52b,0x4321,MI_HANDOFF_OTHER_MOUSE,6);
+    both(); edge(0xc532,0x1234,MI_HANDOFF_OTHER_MOUSE,6);
+    both(); edge(0xb020,0,MI_HANDOFF_OTHER_MOUSE,6);
+    both(); fixture.sharedReceiver = true; edge(0xc52b,0x1234,MI_HANDOFF_OTHER_MOUSE,6);
+    assert(fixture.otherChecks == 1);
+    // The receiver retains a paired mouse after it switches to another host.
+    // Only a positive offline response removes the source ambiguity.
+    both(); fixture.sharedReceiver = true; fixture.otherStatus = 8;
+    edge(0xc52b,0x1234,MI_HANDOFF_OK,6);
+    assert(fixture.otherChecks == 1);
+    both(); fixture.sharedReceiver = true; fixture.otherStatus = 7;
+    edge(0xc52b,0x1234,MI_HANDOFF_OTHER_MOUSE,6);
+    both(); fixture.sharedReceiver = true; fixture.otherStatus = -1;
+    edge(0xc52b,0x1234,MI_HANDOFF_OTHER_MOUSE,6);
+    both(); fixture.otherOnly = true; keyboard.openError = kIOReturnNotPermitted;
+    edge(0xc52b,0x1234,MI_HANDOFF_OTHER_MOUSE,6);
+    both(); edge(0xc52b,0x1234,MI_HANDOFF_OK,6);
+    both(); edge(0xc52b,0,MI_HANDOFF_OK,6);
+    both(); edge(0,0,MI_HANDOFF_OK,6);
+    both(); attached[attachedCount++] = &bt; edge(0,0,MI_HANDOFF_OTHER_MOUSE,6);
+    both(); attached[attachedCount++] = &bt; edge(0xc52b,0x1234,MI_HANDOFF_OK,6);
+    both(); keyboard.openError = kIOReturnNotPermitted;
+    edge(0xc52b,0x1234,MI_HANDOFF_PERMISSION,6);
+    // Direct shortcuts and manual checks are not edge gestures.
+    both(); fixture.sharedReceiver = true; check(MI_HANDOFF_SEND,MI_HANDOFF_OK,2);
+    assert(!fixture.otherChecks);
+    both(); fixture.otherOnly = true;
+    MIHandoffResult r = mi_handoff_route(1,2,2,1,MI_VERTICAL,MI_K380,MI_HANDOFF_PROBE);
+    assert(r.code == MI_HANDOFF_OTHER_MOUSE && !fixture.changes && !liveRefs);
+}
+
 int main(void) {
+    test_edges();
     for (int folded=0; folded<=1; ++folded)
     for (int full=0; full<=1; ++full)
     for (int address=0; address<=255; address+=255)
@@ -187,13 +284,19 @@ int main(void) {
     check(1, MI_HANDOFF_FAILED, 1);
     both(); fixture.failedDevice = 2; fixture.switchError = kIOReturnTimeout;
     check(1, MI_HANDOFF_PARTIAL, 2);
+    both(); fixture.failedDevice = 1; fixture.switchError = kIOReturnNotPrivileged;
+    check(1, MI_HANDOFF_PERMISSION, 1);
+    both(); fixture.failedDevice = 2; fixture.switchError = kIOReturnNotPermitted;
+    check(1, MI_HANDOFF_PARTIAL, 2);
 
     // An extra keyboard collection without vendor reports must neither
     // shadow the usable one nor turn a missing reply into a missing device.
     for (int first=0; first<=1; ++first)
+    for (int denied=0; denied<=1; ++denied)
     for (int stale=0; stale<=1; ++stale) {
         both();
-        FakeDevice sibling = {.vendor=0x046d, .product=0xb342};
+        FakeDevice sibling = {.vendor=0x046d, .product=0xb342,
+                              .openError=denied ? kIOReturnNotPermitted : kIOReturnSuccess};
         attachedCount = 3;
         attached[1+first] = &sibling;
         attached[2-first] = &keyboard;
@@ -201,6 +304,39 @@ int main(void) {
         check(1, stale ? MI_HANDOFF_KEYBOARD_REPLY : MI_HANDOFF_OK, stale ? 0 : 2);
         assert(!sibling.opened && !sibling.scheduled);
     }
+    // The receiver has already identified the mouse. A protected collection
+    // with the same mouse PID must not change the keyboard's diagnosis.
+    FakeDevice deniedMouse = {.vendor=0x046d, .product=0xb020, .openError=kIOReturnNotPermitted};
+    both(); attached[1] = &deniedMouse;
+    check(1, MI_HANDOFF_NO_KEYBOARD, 0);
+    both(); attached[attachedCount++] = &deniedMouse; keyboard.openError = kIOReturnExclusiveAccess;
+    check(1, MI_HANDOFF_KEYBOARD_BUSY, 0);
+    both(); attached[attachedCount++] = &deniedMouse; keyboard.noQueue = true;
+    check(1, MI_HANDOFF_KEYBOARD_INTERFACE, 0);
+    both(); attached[attachedCount++] = &deniedMouse; fixture.writeError = kIOReturnNotPrivileged;
+    check(1, MI_HANDOFF_PERMISSION, 0);
+    FakeDevice deniedKeys = {.vendor=0x046d, .product=0xb342, .openError=kIOReturnNotPrivileged};
+    both(); attached[attachedCount++] = &deniedKeys; fixture.writeError = kIOReturnUnsupported;
+    check(1, MI_HANDOFF_KEYBOARD_WRITE, 0);
+    both(); attached[attachedCount++] = &deniedKeys; fixture.writeError = kIOReturnNotPermitted;
+    check(1, MI_HANDOFF_PERMISSION, 0);
+    // A receiver dropping out after its mouse was verified must not be
+    // confused with the open error on an unrelated keyboard collection.
+    both(); attached[attachedCount++] = &deniedKeys; fixture.lastSlotError = kIOReturnNotAttached;
+    MIHandoffResult lost = mi_handoff_route(1,2,2,1,MI_VERTICAL,MI_K380,MI_HANDOFF_SEND);
+    assert(lost.code == MI_HANDOFF_FAILED && lost.mouse_host == 1 && lost.keyboard_host == 2);
+    assert(!fixture.changes && !liveRefs && !receiver.opened && !keyboard.opened);
+    both(); attached[0] = &keyboard; attached[1] = &deniedKeys;
+    MIHandoffResult r = mi_handoff_route(1,2,2,1,MI_VERTICAL,MI_K380,MI_HANDOFF_SEND);
+    assert(r.code == MI_HANDOFF_NO_MOUSE && !r.mouse_host && r.keyboard_host == 2);
+    assert(!fixture.changes && !liveRefs && !keyboard.opened && !deniedKeys.opened);
+    // An unselected model does not supersede an actual denial on the
+    // selected mouse. No ChangeHost should be sent to the working keyboard.
+    FakeDevice otherMouse = {.vendor=0x046d, .product=0xb023};
+    both(); attached[0] = &deniedMouse; attached[attachedCount++] = &otherMouse;
+    r = mi_handoff_route(1,2,2,1,MI_VERTICAL,MI_K380,MI_HANDOFF_SEND);
+    assert(r.code == MI_HANDOFF_PERMISSION && !r.mouse_host && r.keyboard_host == 2);
+    assert(!fixture.changes && !liveRefs && !keyboard.opened && !deniedMouse.opened);
     both(); keyboard.vendor = 0x1234; check(1, MI_HANDOFF_NO_KEYBOARD, 0);
     both(); keyboard.product = 0xffff; check(1, MI_HANDOFF_NO_KEYBOARD, 0);
     puts("Mac HID transport: Unifying + K380 probes, return path and failure handling passed.");

@@ -177,6 +177,22 @@ static void receiver_paths(void) {
         assert(!usb.reads[3]);usb.kind[3]=2;
         reverse(&usb,1,model==MI_VERTICAL?MI_MASTER3:MI_VERTICAL,1,MI_HANDOFF_OTHER_MOUSE,0);
         assert(!usb.reads[3]);
+        // Edge selection works in either model direction, even when the
+        // other mouse occupies a lower pairing slot and is on another host.
+        int other=model==MI_VERTICAL?MI_MASTER3:MI_VERTICAL;
+        Fake sibling=mouse;sibling.slot=2;
+        usb.kind[1]=2;usb.pid[1]=other==MI_VERTICAL?0x407b:0x4082;
+        for(int online=0;online<=1;online++) {
+            MIHandoff edge={0};
+            edge.mouse=model;edge.keyboard=MI_K380;
+            edge.source=&usb;edge.send=MI_HANDOFF_SEND;
+            usb.slot[1]=online?&sibling:NULL;
+            usb.reads[1]=0;
+            assert(mi_handoff_receiver(&edge,&usb,usb_exchange,20,1)==2);
+            assert(!count && usb.reads[1]==1 && edge.devices[0].slot==4);
+            assert(edge.other_mouse==(online?other:0));
+        }
+        usb.kind[1]=usb.pid[1]=0;usb.slot[1]=NULL;
         Fake extra=mouse;extra.slot=6;
         usb.slot[5]=&extra;usb.kind[5]=2;usb.pid[5]=pid;
         assert(reverse(&usb,1,model,1,MI_HANDOFF_DUPLICATE,0)==2);

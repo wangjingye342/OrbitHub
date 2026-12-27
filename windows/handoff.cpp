@@ -39,6 +39,8 @@ struct Controller {
     HMONITOR waitScreen=nullptr;
     POINT pressAt{};
     bool registered=false,rawMouse=false,recording=false;
+    HANDLE motionSource=nullptr;
+    ULONGLONG movedAt=0;
     ULONGLONG releaseBy=0,cooldown=0;
     HANDLE worker=nullptr;
     bool probed=false;
@@ -58,18 +60,18 @@ void timer(){
     else if(ctl.receiver)KillTimer(ctl.receiver,tick);
 }
 
-struct Operation { HWND receiver; MIDeskRoute route; bool probe; MIHandoffResult result; } work;
+struct Operation { HWND receiver; MIDeskRoute route; bool probe; HANDLE source; MIHandoffResult result; } work;
 unsigned __stdcall dispatch(void *context){
     auto &op=*static_cast<Operation*>(context);
     try {
         const auto &r=op.route;
-        op.result=mi_handoff_route(r.ml,r.kl,r.mt,r.kt,r.mouse,r.keyboard,
-                                   op.probe?MI_HANDOFF_PROBE:MI_HANDOFF_SEND);
+        op.result=mi_handoff_route_from(r.ml,r.kl,r.mt,r.kt,r.mouse,r.keyboard,
+                                        op.probe?MI_HANDOFF_PROBE:MI_HANDOFF_SEND,op.source?&op.source:nullptr);
     } catch(...) {}
     PostMessageW(op.receiver,completed,0,0);
     return 0;
 }
-void run(bool probe,MIDeskRoute route) {
+void run(bool probe,MIDeskRoute route,HANDLE source=nullptr) {
     if(!ctl.receiver || ctl.recording || ctl.worker || (!probe && !ctl.options.enabled))return;
     ctl.gate={};ctl.chord={};ctl.releaseBy=0;timer();
     if(route.slot<0) {
@@ -79,10 +81,11 @@ void run(bool probe,MIDeskRoute route) {
         if(!probe)ClipHud_Handoff(ctl.status,TRUE);
         return;
     }
-    work={ctl.receiver,route,probe,{MI_HANDOFF_FAILED,0,0}};
+    work={ctl.receiver,route,probe,source,{MI_HANDOFF_FAILED,0,0}};
     ctl.worker=reinterpret_cast<HANDLE>(_beginthreadex(nullptr,0,dispatch,&work,0,nullptr));
     if(!ctl.worker){status(L"无法启动设备检测");return;}
-    status(probe?L"正在检测键鼠…":L"正在检查通道…");
+    // An unrelated pointer at the edge should leave the last manual check intact.
+    if(!source)status(probe?L"正在检测键鼠…":L"正在检查通道…");
 }
 
 void finish() {
@@ -91,6 +94,7 @@ void finish() {
     const auto &result=work.result;
     const int code=result.code;
     CloseHandle(ctl.worker);ctl.worker=nullptr;
+    if(work.source && code==MI_HANDOFF_OTHER_MOUSE)return;
     ctl.cooldown=GetTickCount64()+850;
     const auto &o=work.route;
     WCHAR channels[64]={};
@@ -166,11 +170,12 @@ void edges(HMONITOR at,RECT r,POINT p,ULONGLONG now) {
         route.slot=-1;
         if(d.distance==0 && gate.armed) {
             route=mi_desk_route(side,p.x,p.y);
-            blocked=route.slot<0 || !gestureHeld(o,chord) || !eligible(at,r,side,p);
+            blocked=!ctl.motionSource || now-ctl.movedAt>ULONGLONG(o.delay()+250) ||
+                    route.slot<0 || !gestureHeld(o,chord) || !eligible(at,r,side,p);
         }
         if(!gate.sample(at,d.distance,d.corner,blocked,now,chord?45:o.delay(),route))return false;
         if(chord)latch(now,o.chordKey,route,at,side);
-        else run(false,route);
+        else run(false,route,ctl.motionSource);
         return true;
     };
     for(int side=Left;side<=Bottom;side++){
@@ -185,7 +190,7 @@ bool stillPending(){
     // send the previous channels if that route has since changed.
     POINT p;
     if(ctl.waitScreen){
-        if(!GetCursorPos(&p) || !PtInRect(&ctl.screen,p))return false;
+        if(!ctl.motionSource || !GetCursorPos(&p) || !PtInRect(&ctl.screen,p))return false;
         auto d=EdgePosition::at(ctl.waitSide,ctl.screen,p);
         if(d.distance>1 || d.corner<30 || !eligible(ctl.waitScreen,ctl.screen,ctl.waitSide,p))return false;
         if(ctl.waitSide==Left)p.x=ctl.screen.left;
@@ -207,7 +212,8 @@ void sample() {
     }
     if(ctl.releaseBy){
         if(now>=ctl.releaseBy || !stillPending()){ctl.releaseBy=0;timer();return;}
-        if(!modifiers() && !otherButton() && !down(ctl.pending.key))run(false,ctl.pendingRoute);
+        if(!modifiers() && !otherButton() && !down(ctl.pending.key))
+            run(false,ctl.pendingRoute,ctl.waitScreen?ctl.motionSource:nullptr);
         return;
     }
     if(!ctl.options.edge && !ctl.options.chordEdge)return;
@@ -218,8 +224,19 @@ void sample() {
     edges(at,info.rcMonitor,p,now);
 }
 
-// A mouse shortcut is opt-in. Ignore pointer motion, never request keyboard
-// raw input, and leave the foreground application's normal mouse events alone.
+// While edge gestures are enabled keep only the latest moving device and
+// time. No pointer history, raw keyboard input or foreground event filtering.
+void mouseMoved(HANDLE device,ULONGLONG now) {
+    if(device!=ctl.motionSource){
+        // A different pointer must not inherit another device's dwell or
+        // pending chord. A direct shortcut is independent of pointer motion.
+        for(auto &g:ctl.gate)if(g.began)g={};
+        for(auto &g:ctl.chord)if(g.began)g={};
+        if(ctl.releaseBy && ctl.waitScreen){ctl.releaseBy=0;timer();}
+        ctl.motionSource=device;
+    }
+    ctl.movedAt=now;
+}
 void mousePress(USHORT flags,SHORT wheel) {
     if(flags&RI_MOUSE_MIDDLE_BUTTON_DOWN)directPress(VK_MBUTTON);
     if(flags&RI_MOUSE_BUTTON_4_DOWN)directPress(VK_XBUTTON1);
@@ -237,8 +254,14 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
                 RAWINPUT data;UINT n=sizeof(data);
                 UINT read=GetRawInputData(reinterpret_cast<HRAWINPUT>(l),RID_INPUT,&data,&n,sizeof(RAWINPUTHEADER));
                 if(read!=UINT(-1) && read>=sizeof(RAWINPUTHEADER)+sizeof(RAWMOUSE) &&
-                   data.header.dwType==RIM_TYPEMOUSE && data.data.mouse.usButtonFlags)
-                    mousePress(data.data.mouse.usButtonFlags,SHORT(data.data.mouse.usButtonData));
+                   data.header.dwType==RIM_TYPEMOUSE) {
+                    const auto &mouse=data.data.mouse;
+                    const auto &o=ctl.options;
+                    if((o.edge || o.chordEdge) && (mouse.lLastX || mouse.lLastY || (mouse.usFlags&MOUSE_MOVE_ABSOLUTE)))
+                        mouseMoved(data.header.hDevice,GetTickCount64());
+                    if(o.direct && o.directKey.mouse() && mouse.usButtonFlags)
+                        mousePress(mouse.usButtonFlags,SHORT(mouse.usButtonData));
+                }
             }
             break;
         case WM_TIMER: if(w==tick)sample();return 0;
@@ -253,16 +276,18 @@ void unbind() {
         RegisterRawInputDevices(&raw,1,sizeof(raw));
     }
     ctl.registered=ctl.rawMouse=false;
+    ctl.motionSource=nullptr;ctl.movedAt=0;
 }
 bool bind(const Options &o) {
     unbind();
-    if(!o.enabled || !o.direct)return true;
+    if(!o.enabled || (!o.direct && !o.edge && !o.chordEdge))return true;
     if(!ctl.receiver)return false;
-    if(o.directKey.mouse()){
+    if(o.edge || o.chordEdge || (o.direct && o.directKey.mouse())){
         RAWINPUTDEVICE raw{1,2,RIDEV_INPUTSINK,ctl.receiver};
         ctl.rawMouse=!!RegisterRawInputDevices(&raw,1,sizeof(raw));
-        return ctl.rawMouse;
+        if(!ctl.rawMouse)return false;
     }
+    if(!o.direct || o.directKey.mouse())return true;
     ctl.registered=!!RegisterHotKey(ctl.receiver,shortcut,o.directKey.mods|MOD_NOREPEAT,o.directKey.key);
     return ctl.registered;
 }
@@ -312,7 +337,8 @@ void HandoffInit(HWND hwnd,UINT message) {
        ((type==REG_DWORD && n==4) || (type==REG_QWORD && n==8)))
         ctl.options=Options::unpack(raw);
     if(ctl.options.conflict()){
-        ctl.options.direct=0;status(L"快捷键重复，请重新设置");
+        ctl.options.direct=0;
+        status(bind(ctl.options)?L"快捷键重复，请重新设置":L"无法识别触边鼠标，请检查设备");
     } else if(!bind(ctl.options)){
         ctl.options.direct=0;status(L"快捷键不可用，请重新设置");
     }
@@ -336,7 +362,7 @@ BOOL HandoffOwnsEdge(HMONITOR at,const RECT *r,POINT p) {
     // Dragging or hovering just inside the edge must still open the toolbar.
     const auto &o=ctl.options;
     if(!at || !r || !available(GetTickCount64()) || (!o.edge && !o.chordEdge) ||
-       mainButton() || !EqualRect(r,&ctl.screen))return FALSE;
+       !ctl.motionSource || mainButton() || !EqualRect(r,&ctl.screen))return FALSE;
     bool mapped=mi_desk_layout()!=0;
     for(int side=Left;side<=Bottom;++side){
         auto d=EdgePosition::at(side,*r,p);

@@ -396,6 +396,35 @@ def test():
     assert b("state")[1] == 2 and b("matches", 9, True)
 
 
+def test_superseded_copy():
+    # A stalled connection cannot hold later copies behind the old
+    # handshake timeout. Only the new copy should reach the receiver.
+    a("disable")
+    b("disable")
+    b.enable(a, kinds=7)
+    before = b("state")[1]
+    a("events", True)
+    with reserve() as relay:
+        relay.listen()
+        relay.settimeout(5)
+        a("enable", relay.getsockname()[1], 30, KEY, 7)
+        a("copy", 19)
+        with relay.accept()[0] as old:
+            old.settimeout(2)
+            assert read_exact(old, 48)[:4] == b"MIC1"
+            a("raw", TEXT, b"latest")
+            assert old.recv(1) == b""
+        with relay.accept()[0] as client, socket.create_connection((HOST, b.port), timeout=4) as server:
+            client.settimeout(4)
+            server.sendall(read_exact(client, 48))
+            client.sendall(read_exact(server, 41))
+            server.sendall(read_exact(client, 16 + len(b"latest")))
+            client.sendall(read_exact(server, 17))
+        wait(lambda: a("state")[0] == SENT_TEXT)
+        assert b("same", TEXT, b"latest") and b("state")[1] == before + 1
+        assert not any(e[1] == DONE and e[2] == IMAGE for e in a("events"))
+
+
 def test_competing_writer():
     a("disable")
     b("disable")
@@ -758,6 +787,7 @@ if __name__ == "__main__":
     try:
         test()
         verify_transport()
+        test_superseded_copy()
         test_competing_writer()
         test_items()
         test_progress()

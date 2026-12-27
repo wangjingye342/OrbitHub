@@ -296,6 +296,23 @@ enum Update {
         _ = try apply(zip: bytes, source: source, target: target, info: info)
     }
 
+    // Once a release has a Developer ID, never install a different team or an
+    // ad-hoc build over it. A marker alone is not proof: verify the certificate
+    // and identifier on the extracted app and again on the staged copy.
+    static func signingRequirement(current: [String: Any], incoming: [String: Any]) throws -> String? {
+        let key = "OrbitHubSigningTeam"
+        if current[key] == nil && incoming[key] == nil { return nil }
+        guard let team = incoming[key] as? String, team.utf8.count == 10,
+              team.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0) }),
+              current[key] == nil || current[key] as? String == team else {
+            throw Failed(message: "更新包的签名团队与当前应用不符，已保留当前版本。")
+        }
+        return "identifier \"cn.monitorinput.switcher\" and anchor apple generic "
+            + "and certificate 1[field.1.2.840.113635.100.6.2.6] exists "
+            + "and certificate leaf[field.1.2.840.113635.100.6.1.13] exists "
+            + "and certificate leaf[subject.OU] = \"\(team)\""
+    }
+
     private static func apply(zip: Data, source: URL, target: URL, info: Info) throws -> Process {
         let fm = FileManager.default
         let work = fm.temporaryDirectory.appendingPathComponent("mi-update-\(UUID().uuidString)")
@@ -321,9 +338,12 @@ enum Update {
                   .appendingPathComponent("OrbitHub.app/Contents/MacOS/OrbitHub") else {
             throw simple("安装包中的应用或版本不匹配。")
         }
+        guard let current = Bundle(url: source)?.infoDictionary else { throw simple("无法核对当前应用。") }
+        let requirement = try signingRequirement(current: current, incoming: metadata)
         let verify = Process()
         verify.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
-        verify.arguments = ["--verify", "--deep", "--strict", newApp.path]
+        let signingOptions = requirement.map { ["-R", "=" + $0] } ?? []
+        verify.arguments = ["--verify", "--deep", "--strict"] + signingOptions + [newApp.path]
         try verify.run()
         verify.waitUntilExit()
         guard verify.terminationStatus == 0 else { throw simple("应用签名校验失败。") }
@@ -350,8 +370,15 @@ enum Update {
         if occupied "$NEW" || occupied "$OLD"; then reopen "$CURRENT"; fi
         trap 'rm -rf "$NEW" "$WORK"' EXIT
         if [ "$DEST" != "$CURRENT" ] && occupied "$DEST"; then reopen "$CURRENT"; fi
+        verify_staged() {
+            if [ -n "$1" ]; then
+                /usr/bin/codesign --verify --deep --strict -R "=$1" "$NEW"
+            else
+                /usr/bin/codesign --verify --deep --strict "$NEW"
+            fi
+        }
         if ! /usr/bin/ditto "$SOURCE" "$NEW" ||
-           ! /usr/bin/codesign --verify --deep --strict "$NEW" ||
+           ! verify_staged "$7" ||
            ! move "$CURRENT" "$OLD"; then
             reopen "$CURRENT"
         fi
@@ -372,7 +399,7 @@ enum Update {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/sh")
         p.arguments = [script.path, String(ProcessInfo.processInfo.processIdentifier),
-                       source.path, newApp.path, work.path, UUID().uuidString, target.path]
+                       source.path, newApp.path, work.path, UUID().uuidString, target.path, requirement ?? ""]
         try p.run()
         launched = true
         return p

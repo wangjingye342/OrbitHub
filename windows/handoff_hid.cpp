@@ -7,6 +7,8 @@
 #include <windows.h>
 #include <setupapi.h>
 #include <cfgmgr32.h>
+#include <initguid.h>
+#include <devpkey.h>
 extern "C" {
 #include <hidsdi.h>
 }
@@ -23,8 +25,31 @@ struct Port {
 };
 struct Device {
     int hint=0;
+    bool fromSource=false,anotherMouse=false;
     Port ports[2];
 };
+// Raw mouse events and vendor HID++ reports use distinct collections. Match
+// their physical device on the worker, once per edge crossing, not per event.
+bool containerFor(DEVINST node,GUID &container) {
+    DEVPROPTYPE type=0;
+    ULONG size=sizeof(container);
+    return CM_Get_DevNode_PropertyW(node,&DEVPKEY_Device_ContainerId,&type,
+            reinterpret_cast<PBYTE>(&container),&size,0)==CR_SUCCESS &&
+           type==DEVPROP_TYPE_GUID && size==sizeof(container) && container!=GUID{};
+}
+bool sourceContainer(HANDLE source,GUID &container) {
+    UINT n=0;
+    if(!source || GetRawInputDeviceInfoW(source,RIDI_DEVICENAME,nullptr,&n)!=0 || !n || n>32768)return false;
+    std::vector<WCHAR> name(n+1);
+    if(GetRawInputDeviceInfoW(source,RIDI_DEVICENAME,name.data(),&n)==UINT(-1))return false;
+    WCHAR id[MAX_DEVICE_ID_LEN]={};
+    DEVPROPTYPE type=0;
+    ULONG size=sizeof(id);
+    DEVINST node;
+    return CM_Get_Device_Interface_PropertyW(name.data(),&DEVPKEY_Device_InstanceId,&type,
+            reinterpret_cast<PBYTE>(id),&size,0)==CR_SUCCESS && type==DEVPROP_TYPE_STRING &&
+           CM_Locate_DevNodeW(&node,id,CM_LOCATE_DEVNODE_NORMAL)==CR_SUCCESS && containerFor(node,container);
+}
 struct Pending {
     OVERLAPPED ov={};
     HANDLE file=INVALID_HANDLE_VALUE;
@@ -92,10 +117,11 @@ int exchangeReport(void *opaque,const unsigned char *out,int length,unsigned cha
     }
 }
 
-void enumeratePorts(MIHandoff *s,std::map<DEVINST,Device> &devices) {
+bool enumeratePorts(MIHandoff *s,std::map<DEVINST,Device> &devices,const GUID *source) {
+    bool recognized=!source;
     GUID guid; HidD_GetHidGuid(&guid);
     auto list=SetupDiGetClassDevsW(&guid,nullptr,nullptr,DIGCF_DEVICEINTERFACE|DIGCF_PRESENT);
-    if(list==INVALID_HANDLE_VALUE)return;
+    if(list==INVALID_HANDLE_VALUE)return recognized;
     SP_DEVICE_INTERFACE_DATA id={};id.cbSize=sizeof(id);
     for(DWORD i=0;SetupDiEnumDeviceInterfaces(list,nullptr,&guid,i,&id);i++) {
         SP_DEVINFO_DATA item={};item.cbSize=sizeof(item);
@@ -126,6 +152,11 @@ void enumeratePorts(MIHandoff *s,std::map<DEVINST,Device> &devices) {
         DEVINST parent;
         if(CM_Get_Parent(&parent,item.DevInst,0)!=CR_SUCCESS)continue;
         auto &d=devices[parent];
+        if(source && (!hint || hint==s->mouse)) {
+            GUID container;
+            if(containerFor(item.DevInst,container) && container==*source)
+                recognized=d.fromSource=true;
+        }
         auto &port=d.ports[n==20];
         if(port.file!=INVALID_HANDLE_VALUE)continue;
         port.file=CreateFileW(path,GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE,
@@ -137,6 +168,7 @@ void enumeratePorts(MIHandoff *s,std::map<DEVINST,Device> &devices) {
         port.length=n;d.hint=hint;
     }
     SetupDiDestroyDeviceInfoList(list);
+    return recognized;
 }
 void discover(MIHandoff *s,std::map<DEVINST,Device> &devices,bool keyboard) {
     for(auto &entry:devices){
@@ -149,15 +181,26 @@ void discover(MIHandoff *s,std::map<DEVINST,Device> &devices,bool keyboard) {
             if(!mi_handoff_offer(s,&d,exchangeReport,slot,n,d.hint))
                 mi_handoff_offer(s,&d,exchangeReport,255-slot,n,d.hint);
         } else {
+            // One Unifying receiver can expose multiple mice as the very
+            // same Windows pointer. Never guess which of two active mice moved.
+            const int other=s->other_mouse;
+            s->other_mouse=0;
             for(int slot=1;slot<=6;++slot)
                 mi_handoff_offer(s,&d,exchangeReport,slot,n,0);
+            d.anotherMouse=s->other_mouse!=0;
+            if(!d.anotherMouse)s->other_mouse=other;
         }
     }
 }
 }
 extern "C" void mi_handoff_scan(MIHandoff *s) {
     std::map<DEVINST,Device> devices;
-    enumeratePorts(s,devices);
+    GUID source;
+    if((s->source && !sourceContainer(*static_cast<const HANDLE *>(s->source),source)) ||
+       !enumeratePorts(s,devices,s->source?&source:nullptr)) {
+        s->result=MI_HANDOFF_OTHER_MOUSE;
+        return;
+    }
     // Overlap Bluetooth wake-up with receiver enumeration. Requests on
     // the same physical HID transport are always kept strictly serial.
     MIHandoff keyboard=*s;
@@ -168,5 +211,14 @@ extern "C" void mi_handoff_scan(MIHandoff *s) {
     if(keyboard.error)s->error=keyboard.error;
     if(keyboard.found&2)s->devices[1]=keyboard.devices[1];
     s->found|=keyboard.found;
+    if(s->source) {
+        // Apply the source check even when the keyboard is asleep. A missing
+        // keyboard must not turn an unrelated mouse gesture into a warning.
+        const auto *mouse=static_cast<const Device *>(s->devices[0].ctx);
+        if(mouse ? (!mouse->fromSource || mouse->anotherMouse) : s->other_mouse!=0) {
+            s->result=MI_HANDOFF_OTHER_MOUSE;
+            return;
+        }
+    }
     mi_handoff_finish(s);
 }

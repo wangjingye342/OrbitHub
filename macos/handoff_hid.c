@@ -1,5 +1,5 @@
-// Local Easy-Switch transport, used only for an explicit probe or handoff.
-// All device lifetimes and callbacks belong to the caller's serial worker.
+// Easy-Switch I/O stays on the caller's serial worker. The optional pointer
+// source observer lives on the main run loop and passes only a value snapshot.
 #include "../shared/handoff.h"
 #ifdef MI_HANDOFF_TEST_IOKIT
 #include "../tests/mac-handoff-stubs.h"
@@ -8,6 +8,7 @@
 #include <IOKit/hid/IOHIDManager.h>
 #include <IOKit/hid/IOHIDQueue.h>
 #include <IOKit/hid/IOHIDKeys.h>
+#include <IOKit/hid/IOHIDUsageTables.h>
 #include <os/log.h>
 #endif
 #include <stdbool.h>
@@ -24,8 +25,8 @@ typedef struct {
     IOHIDDeviceRef device;
     IOHIDQueueRef queue;
     unsigned char request[20], reply[20];
-    int opened, waiting, failed, hint;
-    int reports, direct, occupied, timeouts, written;
+    int opened, waiting, failed, denied, hint;
+    int reports, direct, occupied, timeouts, written, other_mouse;
     IOReturn last_error;
 } Channel;
 
@@ -43,9 +44,106 @@ static int number(IOHIDDeviceRef device, CFStringRef key) {
     return result;
 }
 
+// No event tap or keyboard subscription. A gesture can take up to 500 ms
+// to dwell plus 1.2 s for the user to release a held modifier.
+static MIHandoffPointer last_pointer;
+static double last_motion;
+MIHandoffPointer mi_handoff_pointer(void) {
+    double age = now_seconds() - last_motion;
+    return age >= 0 && age <= 1.85 ? last_pointer : (MIHandoffPointer){0};
+}
+
+static IOHIDManagerRef pointer_manager;
+// Borrowed only while the manager owns this device. No property queries
+// on the high-frequency path unless the source changes.
+static IOHIDDeviceRef motion_device;
+
+#ifndef MI_HANDOFF_TEST_IOKIT
+static CFDictionaryRef pointer_match(CFStringRef page_key, CFStringRef usage_key, int usage) {
+    int page = kHIDPage_GenericDesktop;
+    CFNumberRef p = CFNumberCreate(NULL, kCFNumberIntType, &page);
+    CFNumberRef u = CFNumberCreate(NULL, kCFNumberIntType, &usage);
+    const void *keys[] = { page_key, usage_key }, *values[] = { p, u };
+    CFDictionaryRef result = p && u ? CFDictionaryCreate(NULL, keys, values, 2,
+        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks) : NULL;
+    if (p) CFRelease(p);
+    if (u) CFRelease(u);
+    return result;
+}
+#endif
+
+static void pointer_moved(void *context, IOReturn status, void *sender, IOHIDValueRef value) {
+    (void)context;
+    (void)sender;
+    if (!pointer_manager || status != kIOReturnSuccess || !value) return;
+    IOHIDElementRef e = IOHIDValueGetElement(value);
+    if (!e || IOHIDElementGetUsagePage(e) != kHIDPage_GenericDesktop ||
+        (IOHIDElementGetUsage(e) != kHIDUsage_GD_X && IOHIDElementGetUsage(e) != kHIDUsage_GD_Y) ||
+        !IOHIDValueGetIntegerValue(value)) return;
+    IOHIDDeviceRef device = IOHIDElementGetDevice(e);
+    if (!device) return;
+    if (motion_device != device) {
+        CFTypeRef transport = IOHIDDeviceGetProperty(device, CFSTR(kIOHIDTransportKey));
+        if (transport && CFEqual(transport, CFSTR("Virtual"))) return;
+        int vendor = number(device, CFSTR(kIOHIDVendorIDKey));
+        int product = vendor == 0x046d ? number(device, CFSTR(kIOHIDProductIDKey)) : -1;
+        last_pointer = (MIHandoffPointer){product, number(device, CFSTR(kIOHIDLocationIDKey))};
+        motion_device = device;
+    }
+    last_motion = now_seconds();
+}
+
+static void pointer_removed(void *context, IOReturn status, void *sender, IOHIDDeviceRef device) {
+    (void)context;
+    (void)status;
+    (void)sender;
+    if (device == motion_device) {
+        motion_device = NULL;
+        // Do not switch another device if this one disconnected mid-gesture.
+        last_pointer = (MIHandoffPointer){-1,0};
+    }
+}
+
+#ifndef MI_HANDOFF_TEST_IOKIT
+void mi_handoff_watch_motion(int enabled) {
+    if (enabled == (pointer_manager != NULL)) return;
+    last_pointer = (MIHandoffPointer){0};
+    if (!enabled) {
+        motion_device = NULL;
+        IOHIDManagerUnscheduleFromRunLoop(pointer_manager, CFRunLoopGetMain(), kCFRunLoopCommonModes);
+        IOHIDManagerClose(pointer_manager, kIOHIDOptionsTypeNone);
+        CFRelease(pointer_manager);
+        pointer_manager = NULL;
+        return;
+    }
+    CFDictionaryRef mouse = pointer_match(CFSTR(kIOHIDPrimaryUsagePageKey),
+        CFSTR(kIOHIDPrimaryUsageKey), kHIDUsage_GD_Mouse);
+    CFDictionaryRef x = pointer_match(CFSTR(kIOHIDElementUsagePageKey),
+        CFSTR(kIOHIDElementUsageKey), kHIDUsage_GD_X);
+    CFDictionaryRef y = pointer_match(CFSTR(kIOHIDElementUsagePageKey),
+        CFSTR(kIOHIDElementUsageKey), kHIDUsage_GD_Y);
+    const void *axes[] = { x, y };
+    CFArrayRef matching = x && y ? CFArrayCreate(NULL, axes, 2, &kCFTypeArrayCallBacks) : NULL;
+    if (mouse && matching) pointer_manager = IOHIDManagerCreate(NULL, kIOHIDOptionsTypeNone);
+    if (pointer_manager) {
+        IOHIDManagerSetDeviceMatching(pointer_manager, mouse);
+        IOHIDManagerSetInputValueMatchingMultiple(pointer_manager, matching);
+        IOHIDManagerRegisterDeviceRemovalCallback(pointer_manager, pointer_removed, NULL);
+        IOHIDManagerRegisterInputValueCallback(pointer_manager, pointer_moved, NULL);
+        IOHIDManagerScheduleWithRunLoop(pointer_manager, CFRunLoopGetMain(), kCFRunLoopCommonModes);
+        if (IOHIDManagerOpen(pointer_manager, kIOHIDOptionsTypeNone) != kIOReturnSuccess)
+            mi_handoff_watch_motion(0);
+    }
+    if (matching) CFRelease(matching);
+    if (x) CFRelease(x);
+    if (y) CFRelease(y);
+    if (mouse) CFRelease(mouse);
+}
+#endif
+
 static void note_error(Channel *ch, IOReturn status) {
     if (status == kIOReturnNotPermitted || status == kIOReturnNotPrivileged)
-        ch->scan->permission = 1;
+        ch->denied = 1;
     ch->failed = 1;
     ch->last_error = status;
 }
@@ -220,11 +318,70 @@ static void probe(Channel *ch) {
             if (!ch->failed && mi_handoff_offer(scan, ch, exchange, 255-first, n, hint)) return;
         }
     } else {
+        const int other = scan->other_mouse;
+        scan->other_mouse = 0;
         ch->occupied = mi_handoff_receiver(scan, ch, exchange, length, ch->reports == 3);
+        ch->other_mouse = scan->other_mouse;
+        if (!ch->other_mouse) scan->other_mouse = other;
     }
 }
 
+// The mouse collection and the HID++ collection are separate on Unifying.
+// Compare their USB locations, not their interface addresses. When two
+// supported mice share one receiver, a movement cannot identify the slot.
+static int same_pointer(const MIHandoffPointer *source, const Channel *ch) {
+    if (source->product != number(ch->device, CFSTR(kIOHIDProductIDKey))) return 0;
+    if (ch->direct || !source->location) return 1;
+    int location = number(ch->device, CFSTR(kIOHIDLocationIDKey));
+    return !location || location == source->location;
+}
+
+static int other_pointer(const MIHandoffPointer *source, const MIHandoff *scan,
+                         const Channel *channels, CFIndex count) {
+    if (!source) return 0;
+    // Input Monitoring can be absent on older installations. Keep the
+    // single-mouse path usable but never guess between two known models.
+    if (!source->product) return scan->other_mouse != 0;
+    const Channel *selected = scan->devices[0].ctx;
+    if (selected) return !same_pointer(source, selected) || selected->other_mouse;
+    for (CFIndex i = 0; i < count; ++i)
+        if (channels[i].other_mouse && same_pointer(source, &channels[i])) return 1;
+    return 0;
+}
+
+// A Bluetooth device can expose a protected ordinary input collection next
+// to a usable HID++ interface. Attribute access errors to the missing model,
+// preferring direct vendor I/O evidence over a failed open on a sibling.
+static int missing_access(const MIHandoff *scan, const Channel *channels, CFIndex count) {
+    enum { MOUSE_BIT = 1, KEYBOARD_BIT = 2 };  // MIHandoff.found bits
+    int denied = 0, inspected = 0;
+    for (CFIndex i = 0; i < count; ++i) {
+        const Channel *ch = &channels[i];
+        if (!ch->direct) {
+            // An unidentified Unifying receiver cannot explain a missing
+            // Bluetooth-only K380.
+            if (ch->denied) denied |= MOUSE_BIT | (scan->keyboard == MI_MX_KEYS ? KEYBOARD_BIT : 0);
+            continue;
+        }
+        int role = ch->hint == scan->keyboard ? KEYBOARD_BIT : MOUSE_BIT;
+        if (scan->found & role) continue;
+        if (ch->reports) {
+            if (ch->denied) return 1;
+            inspected |= role;
+        } else if (ch->denied) denied |= role;
+    }
+    return (denied & ~scan->found & ~inspected) != 0;
+}
+
 void mi_handoff_scan(MIHandoff *scan) {
+    const MIHandoffPointer *source = scan->send == MI_HANDOFF_SEND ? scan->source : NULL;
+    if (source && source->product) {
+        int hint = mi_handoff_model(source->product);
+        if (hint && hint != scan->mouse) {
+            scan->result = MI_HANDOFF_OTHER_MOUSE;
+            return;
+        }
+    }
     const double started = now_seconds();
     const int vid = 0x046d;
     IOHIDManagerRef manager = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDManagerOptionIndependentDevices);
@@ -246,14 +403,27 @@ void mi_handoff_scan(MIHandoff *scan) {
                 probe(&channels[i]);
         }
     }
+    if (channels && other_pointer(source, scan, channels, count)) {
+        scan->result = MI_HANDOFF_OTHER_MOUSE;
+        goto cleanup;
+    }
     // A receiver can disappear while inspecting the remaining slots. Do not
     // switch the Bluetooth keyboard if the selected mouse route is already lost.
     for (int i = 0; i < 2; ++i) {
         Channel *selected = scan->devices[i].ctx;
         if (selected && selected->failed && !scan->error)
-            scan->error = scan->permission ? MI_HANDOFF_PERMISSION : MI_HANDOFF_FAILED;
+            scan->error = selected->denied ? MI_HANDOFF_PERMISSION : MI_HANDOFF_FAILED;
     }
+    // A denial on the requested model is more specific than finding a
+    // different model. Never let it override a failure on a selected route.
+    if (!scan->error && channels && missing_access(scan, channels, count))
+        scan->error = MI_HANDOFF_PERMISSION;
     mi_handoff_finish(scan);
+    // A denied first ChangeHost is distinct from a timeout. Once the
+    // keyboard has switched, preserve PARTIAL so the user can recover.
+    Channel *keyboard = scan->devices[1].ctx;
+    if (scan->result == MI_HANDOFF_FAILED && !scan->error && keyboard && keyboard->denied)
+        scan->result = MI_HANDOFF_PERMISSION;
     if (scan->result == MI_HANDOFF_NO_KEYBOARD && channels) {
         // Report the furthest point reached on any matching interface. A
         // sibling lacking vendor reports is not evidence of disconnection.
@@ -271,7 +441,7 @@ void mi_handoff_scan(MIHandoff *scan) {
         else if (writes) scan->result = MI_HANDOFF_KEYBOARD_WRITE;
         else if (seen) scan->result = MI_HANDOFF_KEYBOARD_INTERFACE;
     }
-    if (scan->result != MI_HANDOFF_OK) {
+    if (scan->result != MI_HANDOFF_OK && scan->result != MI_HANDOFF_OTHER_MOUSE) {
         int direct = 0, receivers = 0, slots = 0, fallback = 0, timeouts = 0;
         unsigned error = 0;
         if (channels) for (CFIndex i = 0; i < count; ++i) {
@@ -293,6 +463,7 @@ void mi_handoff_scan(MIHandoff *scan) {
                      scan->found, direct, receivers, slots, fallback, timeouts, error,
                      (int)((now_seconds()-started)*1000));
     }
+cleanup:
     if (channels) for (CFIndex i = 0; i < count; ++i) close_channel(&channels[i]);
     if (devices) CFRelease(devices);
     if (manager) CFRelease(manager);

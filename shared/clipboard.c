@@ -96,6 +96,7 @@ typedef struct {
     MIClipReadAny readAny;
     MIClipWriteAny writeAny;
     MIClipReplacement replacement;
+    int sending;
 } Config;
 
 // Neither I/O nor a call to a native clipboard adapter may hold the mutex.
@@ -134,7 +135,10 @@ void mi_clip_binding(char out[33],const char *pin,const char *code) {
 }
 static int valid(const Config *c) {
     acquire();
-    int ok=active.sequence && active.epoch==c->epoch;
+    // The sender owns just one copy. A newer announced sequence must
+    // preempt its socket waits, without interrupting the listener or
+    // polling native clipboard APIs on every packet.
+    int ok=active.sequence && active.epoch==c->epoch && (!c->sending || !has_work);
     release();
     return ok;
 }
@@ -805,6 +809,7 @@ static WORKER sender(void *unused) {
         acquire();
         while (!has_work) wait_work();
         Config c=active;
+        c.sending=1;
         uint64_t seq=latest;
         has_work=0;
         release();
@@ -856,6 +861,9 @@ static WORKER sender(void *unused) {
                 }
             }
         }
+        // Superseded I/O is neither an offline peer nor a legacy version.
+        // Keep explicit prompt cancellations and native diagnostics intact.
+        if ((result==MI_CLIP_UNREACHABLE || result==MI_CLIP_UPDATE_REQUIRED) && !valid(&c)) result=0;
         if (result) {
             activity(&a,MI_CLIP_DONE,-1,result);
         } else if (a.token) activity(&a,MI_CLIP_HIDE,-1,0);

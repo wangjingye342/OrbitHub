@@ -35,7 +35,7 @@ enum Permissions {
             case .network: return "发现其他电脑，联动显示器并同步内容。"
             case .clipboard: return "同步你已开启的图片、文本或文件。"
             case .files: return "暂存或发送文件时，允许访问所在文件夹。"
-            case .input: return "按住普通键触边切换，或检测受限的键鼠。"
+            case .input: return "按住普通键触边，或访问受保护的键鼠接口。"
             case .disk: return "可选，可访问私密数据。普通文件无需开启。"
             }
         }
@@ -81,7 +81,7 @@ enum Permissions {
         case connected = "已连接", review = "手动核对", restricted = "访问受限"
         case allowed = "已允许", denied = "已拒绝", system = "系统默认", ask = "每次询问"
         case unavailable = "无需设置", perFolder = "按文件夹", systemOnly = "系统中查看"
-        case usable = "监听可用", pending = "待生效", inactive = "未生效", unknown = "未确认"
+        case usable = "监听可用", pending = "已授权", unknown = "未确认"
 
         var color: NSColor {
             switch self {
@@ -94,8 +94,8 @@ enum Permissions {
 
     // The settings list can contain an earlier build. Report what this process
     // can do separately from the authorization reported for its identity.
-    struct InputAccess {
-        enum Policy { case granted, denied, unknown }
+    struct InputAccess: Equatable {
+        enum Policy: Equatable { case granted, denied, unknown }
         let policy: Policy
         let canListen: Bool
 
@@ -103,25 +103,41 @@ enum Permissions {
             if canListen { return policy == .granted ? .allowed : .usable }
             switch policy {
             case .granted: return .pending
-            case .denied: return .inactive
+            case .denied: return .restricted
             case .unknown: return .unknown
             }
         }
 
-        var shouldRequest: Bool { policy == .unknown && !canListen }
+        // An alternative way to check a key does not grant access to a HID interface.
+        // Register the running app with the same HID service even when an
+        // older entry is denied. This action alone never clears a decision.
+        var shouldRequest: Bool { policy != .granted }
+        var canRepair: Bool { policy == .denied }
 
         func guidance(relaunched: Bool) -> String {
+            if canRepair {
+                if canListen {
+                    return "按键监听可用，但系统拒绝了当前副本的输入监控请求。\n若检测键鼠时提示访问受限，可点「重新授权」。"
+                }
+                if relaunched {
+                    return "当前 OrbitHub 仍无法访问键鼠。点「重新授权」，再按系统提示允许输入监控。\n可用「在访达中显示」核对运行的是哪一份应用。"
+                }
+                return "请打开设置，允许 OrbitHub 监控输入。刚开启时，请点「重启复查」。\n如果已经重启过，点「重新授权」为当前应用申请权限。"
+            }
             if canListen {
                 if policy != .granted {
                     return "当前可监听按键。输入监控开关请在系统设置中核对。"
                 }
                 return "完全磁盘访问权限请在系统设置中核对。"
             }
-            if relaunched {
-                return "重启后仍无法监听按键。请点「在访达中显示」，核对当前应用。\n若开关已打开，请仅在输入监控中移除旧条目，重新添加这份 OrbitHub。"
-            }
             if policy == .granted {
-                return "输入监控已获允许，当前应用还不能监听按键。请点「重启复查」。"
+                if relaunched {
+                    return "系统已授权。普通键监听暂不可用，请离开密码框后复查。\n直接快捷键和自动触边仍可尝试，键鼠通道请在「键鼠切换」中检测。"
+                }
+                return "系统已授权，普通键监听暂不可用。请离开密码框再试，或点「重启复查」。"
+            }
+            if relaunched {
+                return "点「打开设置」为当前 OrbitHub 申请输入监控。\n如果列表中已有同名应用，可用「在访达中显示」核对当前副本。"
             }
             return "按住普通键触边需要输入监控，请在系统设置中核对 OrbitHub。\n如果已开启，请点「重启复查」。仅关闭此窗口不会退出应用。"
         }
@@ -158,6 +174,13 @@ enum Permissions {
 
         func takeFailure(_ pane: Pane) -> Bool {
             let key = "PermissionGuide." + pane.rawValue + ".denied"
+            if pane == .input {
+                // A grant for the previous binary can stop working after an upgrade.
+                let version = Update.currentVersion
+                guard defaults.string(forKey:key) != version else { return false }
+                defaults.set(version,forKey:key)
+                return true
+            }
             guard !defaults.bool(forKey: key) else { return false }
             defaults.set(true, forKey: key)
             return true
@@ -175,7 +198,9 @@ enum Permissions {
         switch pane {
         case .network: return networkStatus(online: online, restricted: restricted, supported: supported)
         case .clipboard: return clipboard
-        case .input: return input.state
+        case .input:
+            if restricted && input.policy == .denied { return .restricted }
+            return input.state
         case .files: return restricted ? .restricted : .perFolder
         // No public grant query for ordinary apps. Never probe someone
         // else's private files or infer a grant from a successful copy.
@@ -206,10 +231,13 @@ enum Permissions {
     private static let history = History(defaults: .standard)
     private static let panel = GuidePanel(contentRect: .zero, styleMask: [.titled, .closable],
                                           backing: .buffered, defer: false)
-    static var inputChecked: ((Bool) -> Void)?
+    static var inputChecked: ((InputAccess) -> Void)?
 
     static let recheckArgument = "--orbit-check-permissions"
+    private static let requestArgument = "--orbit-request-input"
+    private static let resetFailedArgument = "--orbit-input-reset-failed"
     private static var relaunched = false
+    private static var resetFailed = false
 
     static func installedCopy(_ path: URL, legacy: Bool) -> Bool {
         path.pathExtension == "app" && !legacy && !path.path.hasPrefix("/Volumes/")
@@ -240,11 +268,23 @@ enum Permissions {
     }
     private static var launchFile: RunningFile?
 
-    static func firstLaunch() {
+    static func firstLaunch(resumingProbe: Bool = false) {
         launchFile = RunningFile(Bundle.main.executableURL)
-        relaunched = CommandLine.arguments.contains(recheckArgument)
-        if installed && relaunched {
+        let args = CommandLine.arguments
+        relaunched = args.contains(recheckArgument)
+        if installed && (relaunched || resumingProbe) {
+            resetFailed = relaunched && args.contains(resetFailedArgument)
             showGuide()
+            #if !HUB_PREVIEW
+            // These flags can only request the macOS consent UI. Resetting a grant
+            // always requires a separate, local confirmation in the running app.
+            if relaunched && !resetFailed && args.contains(requestArgument) {
+                DispatchQueue.main.async {
+                    guard panel.isVisible else { return }
+                    panel.requestInputIfNeeded(afterReset:true)
+                }
+            }
+            #endif
         } else {
             presentWelcome(installed: installed, using: history)
         }
@@ -252,7 +292,8 @@ enum Permissions {
 
     // Launch Services must reopen this exact bundle after our single instance
     // is gone. The shell is constant, with the path passed as one argument.
-    static func relaunchTask(app: URL, pid: Int32, opener: String = "/usr/bin/open") -> Process {
+    static func relaunchTask(app: URL, pid: Int32, opener: String = "/usr/bin/open",
+                             resetTool: String? = nil) -> Process {
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/bin/sh")
         let waitForExit = """
@@ -262,9 +303,18 @@ enum Permissions {
             [ "$n" -lt 200 ] || exit 1
             /bin/sleep 0.1
         done
+        if [ -n "$5" ]; then
+            # Only this user's ListenEvent record for the installed OrbitHub.
+            if "$5" reset ListenEvent cn.monitorinput.switcher; then
+                exec "$2" "$3" --args "$4" "$6"
+            else
+                exec "$2" "$3" --args "$4" "$7"
+            fi
+        fi
         exec "$2" "$3" --args "$4"
         """
-        task.arguments = ["-c", waitForExit, "OrbitHub", String(pid), opener, app.path, recheckArgument]
+        task.arguments = ["-c", waitForExit, "OrbitHub", String(pid), opener, app.path, recheckArgument,
+                          resetTool ?? "", requestArgument, resetFailedArgument]
         return task
     }
 
@@ -294,6 +344,9 @@ enum Permissions {
     static func clipboardAccessDenied() { report(.clipboard) }
     static func fileAccessDenied() { report(.files) }
     static func inputAccessDenied() { report(.input) }
+    static func probeFinished(_ message: String) {
+        if panel.isVisible { panel.displayProbeResult(message) }
+    }
 
     static func report(_ pane: Pane, using log: History = history) {
         // A background failure may update the open page but never take focus
@@ -331,7 +384,10 @@ enum Permissions {
 
         override func close() {
             Permissions.relaunched = false
+            Permissions.resetFailed = false
             blocked.removeAll()
+            stopWatchingInput()
+            waitingForConsent = false
             caption.stringValue = "返回 OrbitHub 时会自动复查可检测的权限。"
             super.close()
         }
@@ -349,13 +405,48 @@ enum Permissions {
             label.setAccessibilityLabel(pane.title + "，" + state.rawValue)
         }
 
+        // System Settings may stay in front after consent. Check only the two
+        // public preflights while the user is there, never poll input devices.
+        private var inputWatch: Timer?
+        private var lastCheck: InputAccess?
+        private func stopWatchingInput() {
+            inputWatch?.invalidate()
+            inputWatch = nil
+        }
+        private func watchInput() {
+            stopWatchingInput()
+            let end = ProcessInfo.processInfo.systemUptime + 120
+            let timer = Timer(timeInterval:1, repeats:true) { [weak self] timer in
+                guard let self, self.isVisible, ProcessInfo.processInfo.systemUptime < end else {
+                    timer.invalidate()
+                    return
+                }
+                if self.lastCheck != Permissions.inputAccess { self.refresh() }
+            }
+            timer.tolerance = 0.15
+            inputWatch = timer
+            RunLoop.main.add(timer,forMode:.common)
+        }
+        private var waitingForConsent = false
+        func displayProbeResult(_ result: String) {
+            caption.stringValue = "键鼠复测 · " + result
+            NSAccessibility.post(element: caption, notification: .valueChanged)
+        }
+
         private let caption = NSTextField(labelWithString: "返回 OrbitHub 时会自动复查可检测的权限。")
         private let restart = NSButton(title: "重启复查…", target: nil, action: nil)
+        private let repair = NSButton(title: "重新授权…", target: nil, action: nil)
 
         func refresh() {
             let input = Permissions.inputAccess
-            if input.canListen { Permissions.relaunched = false }
-            Permissions.inputChecked?(input.canListen)
+            lastCheck = input
+            if input.policy == .granted {
+                Permissions.resetFailed = false
+                waitingForConsent = false
+                blocked.remove(.input)
+                if input.canListen { Permissions.relaunched = false; stopWatchingInput() }
+            }
+            Permissions.inputChecked?(input)
             let policy = Permissions.clipboardStatus
             for pane in Pane.allCases {
                 set(pane, Permissions.status(pane, online: Link.online, input: input, clipboard: policy,
@@ -366,9 +457,14 @@ enum Permissions {
             #else
             let installed = Permissions.installed
             #endif
-            restart.isHidden = input.canListen || !installed
+            restart.isHidden = !installed || input.canListen
+            repair.isHidden = !installed || !input.canRepair || Permissions.resetFailed || waitingForConsent
             if !installed {
                 hint.stringValue = "请将 OrbitHub 拖入「应用程序」，退出当前副本后再从那里打开。"
+            } else if Permissions.resetFailed {
+                hint.stringValue = "无法重置输入监控。点「在访达中显示」，在系统设置中仅移除 OrbitHub，\n再添加当前副本，按系统提示重新打开。"
+            } else if waitingForConsent {
+                hint.stringValue = "请在「输入监控」允许 OrbitHub，按系统提示退出并重新打开。\n若列表中没有应用，点「在访达中显示」，将当前副本拖入列表。"
             } else {
                 hint.stringValue = input.guidance(relaunched: Permissions.relaunched)
             }
@@ -387,23 +483,41 @@ enum Permissions {
             #endif
         }
 
-        @objc private func restartApp() {
+        @objc private func restartApp() { confirmRestart(repairInput: false) }
+        @objc private func repairInputAccess() { confirmRestart(repairInput: true) }
+
+        private func confirmRestart(repairInput: Bool) {
             #if !HUB_PREVIEW
-            guard Permissions.installed, !restart.isHidden, attachedSheet == nil else { return }
+            guard Permissions.installed, attachedSheet == nil, repairInput || !restart.isHidden else { return }
+            if repairInput && (repair.isHidden || !Permissions.inputAccess.canRepair) { refresh(); return }
             let alert = SettingsTheme.alert()
-            alert.messageText = "重启 OrbitHub 并检查权限？"
-            alert.informativeText = "正在进行的传输可能中断。请等传输完成后再重启。应用会自动回到此页。"
-            alert.addButton(withTitle: "重启 OrbitHub")
-            alert.addButton(withTitle: "取消")
+            if repairInput {
+                alert.messageText = "重新申请 OrbitHub 的输入监控权限？"
+                alert.informativeText = "请等文件传输完成再继续。OrbitHub 将退出，只重置本账户下它的输入监控记录（含同标识的旧版），随后重新打开。其他权限和设置不变。\n\n重开后，请在系统中允许输入监控。"
+                alert.addButton(withTitle: "取消")
+                alert.addButton(withTitle: "重置并重开")
+                alert.buttons[0].keyEquivalent = "\u{1b}"
+                alert.buttons[1].keyEquivalent = ""
+            } else {
+                alert.messageText = "重启 OrbitHub 并检查权限？"
+                alert.informativeText = "正在进行的传输可能中断。请等传输完成后再重启。应用会自动回到此页。"
+                alert.addButton(withTitle: "重启 OrbitHub")
+                alert.addButton(withTitle: "取消")
+            }
             alert.beginSheetModal(for: self) { [weak self] response in
-                guard response == .alertFirstButtonReturn, let self else { return }
-                guard let original = Permissions.launchFile,
+                guard response == (repairInput ? .alertSecondButtonReturn : .alertFirstButtonReturn),
+                      let self else { return }
+                if repairInput && !Permissions.inputAccess.canRepair { self.refresh(); return }
+                guard Bundle.main.bundleIdentifier == "cn.monitorinput.switcher",
+                      let original = Permissions.launchFile,
                       original == Permissions.RunningFile(Bundle.main.executableURL) else {
                     self.hint.stringValue = "无法核对应用位置，已取消重启。请在访达中确认 OrbitHub 的位置。"
                     return
                 }
                 do {
-                    let task = Permissions.relaunchTask(app: Bundle.main.bundleURL, pid: ProcessInfo.processInfo.processIdentifier)
+                    let task = Permissions.relaunchTask(app: Bundle.main.bundleURL,
+                        pid: ProcessInfo.processInfo.processIdentifier,
+                        resetTool: repairInput ? "/usr/bin/tccutil" : nil)
                     try task.run()
                     NSApp.terminate(nil)
                 } catch {
@@ -413,16 +527,35 @@ enum Permissions {
             #endif
         }
 
+        func requestInputIfNeeded(afterReset: Bool = false) {
+            #if !HUB_PREVIEW
+            let initial = Permissions.inputAccess
+            guard initial.shouldRequest else { refresh(); return }
+            // Request on the installed app itself. System Settings owns consent.
+            // An old denial should not hide the explicit reauthorization action.
+            waitingForConsent = afterReset || initial.policy == .unknown
+            _ = IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)
+            refresh()
+            if Permissions.inputAccess.policy != .granted { showSystemSettings(.input) }
+            #endif
+        }
+
         @objc private func openPane(_ sender: NSButton) {
             guard let id = sender.identifier, let pane = Pane(rawValue: id.rawValue), pane.hasSettings else { return }
-            #if !HUB_PREVIEW
             if pane == .input && Permissions.inputAccess.shouldRequest {
-                // Request only in response to the explicit input-monitoring action.
-                _ = CGRequestListenEventAccess()
+                requestInputIfNeeded()
+            } else {
+                showSystemSettings(pane)
             }
-            #endif
+        }
+
+        func showSystemSettings(_ pane: Pane) {
             if pane.open(using: { NSWorkspace.shared.open($0) }) {
-                blocked.remove(pane)
+                if pane == .input {
+                    watchInput()
+                } else {
+                    blocked.remove(pane)
+                }
             } else {
                 hint.stringValue = "请手动打开「\(path) → \(pane.title)」，找到 OrbitHub。"
             }
@@ -494,7 +627,10 @@ enum Permissions {
             restart.target = self
             restart.action = #selector(restartApp)
             restart.toolTip = "退出并重新打开当前的 OrbitHub，再次检查输入监控"
-            let actions = NSStackView(views: [update, restart, locate, NSView(), done])
+            repair.target = self
+            repair.action = #selector(repairInputAccess)
+            repair.toolTip = "确认后只重置 OrbitHub 的输入监控记录，再由你授权"
+            let actions = NSStackView(views: [update, restart, repair, locate, NSView(), done])
             actions.spacing = 8
             add(actions)
 

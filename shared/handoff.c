@@ -130,9 +130,20 @@ static int paired_model(const unsigned char *r) {
     return -1;
 }
 
+// Pairing survives a channel change. Only a matching HID++ 1.0
+// UNKNOWN_DEVICE response to a read-only GetFeature proves this slot is
+// unavailable. A timeout, busy receiver or malformed reply stays ambiguous.
+static int receiver_absent(MIHandoff *s,void *ctx,MIHandoffIO io,int length,int slot) {
+    unsigned char q[20]={length==20?0x11:0x10,(unsigned char)slot,0,
+                         (unsigned char)(8+(s->request++ % 8)),0x18,0x14};
+    unsigned char r[20]={0};
+    return io(ctx,q,length,r,1) && mi_handoff_matches(q,r,7) && r[2]==0x8f && r[5]==8;
+}
+
 int mi_handoff_receiver(MIHandoff *s,void *ctx,MIHandoffIO io,int length,int both_reports) {
     if(!s || !io || (length!=7 && length!=20))return -1;
     int occupied=both_reports?0:-1;
+    int other[6]={0};
     for(int slot=1;slot<=6;slot++) {
         int hint=0;
         if(occupied>=0) {
@@ -147,11 +158,22 @@ int mi_handoff_receiver(MIHandoff *s,void *ctx,MIHandoffIO io,int length,int bot
                 ++occupied;
                 hint=paired_model(r);
                 if(hint<0)continue;
+                if(s->source && s->send==MI_HANDOFF_SEND && hint!=s->mouse &&
+                   (hint==MI_VERTICAL || hint==MI_MASTER3)) {
+                    other[slot-1]=hint;
+                    continue;
+                }
             }
         }
         // Unsupported register, lost reply or single report interface:
         // fall back to per-slot exact names. Do not reuse any previous PID.
         mi_handoff_offer(s,ctx,io,slot,length,hint);
+    }
+    // Only a receiver that also hosts our chosen mouse needs a live check.
+    // Defer it until after scanning so the result is independent of slot order.
+    for(int i=0;i<6 && !s->other_mouse;i++)if(other[i]) {
+        if(s->devices[0].ctx!=ctx || !receiver_absent(s,ctx,io,length,i+1))
+            s->other_mouse=other[i];
     }
     return occupied;
 }
@@ -190,6 +212,13 @@ static int valid_channels(int local,int target) {
 
 MIHandoffResult mi_handoff_route(int mouse_local,int keyboard_local,int mouse_target,
                                  int keyboard_target,int mouse,int keyboard,int send) {
+    return mi_handoff_route_from(mouse_local,keyboard_local,mouse_target,keyboard_target,
+                                 mouse,keyboard,send,NULL);
+}
+
+MIHandoffResult mi_handoff_route_from(int mouse_local,int keyboard_local,int mouse_target,
+                                      int keyboard_target,int mouse,int keyboard,int send,
+                                      const void *source) {
     MIHandoffResult result={MI_HANDOFF_UNSUPPORTED,0,0};
     if((mouse!=MI_VERTICAL && mouse!=MI_MASTER3) ||
        (keyboard!=MI_K380 && keyboard!=MI_MX_KEYS) ||
@@ -199,6 +228,7 @@ MIHandoffResult mi_handoff_route(int mouse_local,int keyboard_local,int mouse_ta
     s.local[0]=mouse_local;s.local[1]=keyboard_local;
     s.target[0]=mouse_target;s.target[1]=keyboard_target;
     s.mouse=mouse;s.keyboard=keyboard;s.send=send;s.result=MI_HANDOFF_FAILED;
+    s.source=source;
     mi_handoff_scan(&s);
     result.code=s.result;
     result.mouse_host=s.devices[0].host;

@@ -32,6 +32,8 @@ def native(folder):
         api.oh_agents_open.restype = c.c_void_p
         api.oh_agents_close.argtypes = [c.c_void_p]
         api.oh_agents_close.restype = None
+        api.oh_agents_sources.argtypes = [c.c_void_p]
+        api.oh_agents_sources.restype = c.c_int
         api.oh_agents_poll.argtypes = [c.c_void_p, c.c_int] + [c.POINTER(c.c_char)] * 4
         api.oh_agents_poll.restype = c.c_int
         yield api
@@ -57,6 +59,7 @@ def watch(api, home):
             return result
         return tuple(b.value.decode("utf-8") for b in buffers)
 
+    poll.sources = lambda: api.oh_agents_sources(handle)
     try:
         yield poll
     finally:
@@ -116,7 +119,7 @@ def test_codex(api, home):
                     ("a", 0, None, "desktop", "设计复查"), ("b", 0, "", "desktop", None),
                     ("child", 0, "worker", "desktop", "child"), ("nested", 0, "", "subagent", "nested"),
                     ("hidden", 1, "", "desktop", "archived")])
-                assert poll() == 0  # silent initial snapshot
+                assert poll() == 0 and poll.sources() == 1  # silent initial snapshot
                 for key in ("hidden", "child", "nested"):
                     codex(db, key, key)
                 codex(db, "a", "cancel", "cancelled")
@@ -152,6 +155,69 @@ def test_codex(api, home):
     assert before == (turns.read_bytes(), state.read_bytes())
 
 
+def test_codex_followups(api, home):
+    # A desktop chat can have terminal root turns but no threads row at
+    # all. Do not confuse that case with an archived, child or unknown turn.
+    base = home / ".codex"
+    base.mkdir(parents=True)
+    state = base / "state_5.sqlite"
+    with watch(api, home) as poll, closing(sqlite3.connect(
+            base / "thread_history_1.sqlite", isolation_level=None)) as db, closing(
+            sqlite3.connect(state, isolation_level=None)) as meta:
+        db.execute("""CREATE TABLE thread_turns(thread_id,turn_id,status,
+            completed_at INTEGER,final_agent_item_id,root_turn_id,rollout_end_ordinal)""")
+        meta.execute("CREATE TABLE threads(id PRIMARY KEY,archived,source,title)")
+        meta.execute("CREATE TABLE thread_spawn_edges(child_thread_id PRIMARY KEY)")
+        assert poll() == 0 and poll.sources() == 1
+
+        def write(thread, turn, root=None, status="completed", final="out", end=3):
+            db.execute("INSERT INTO thread_turns VALUES(?,?,?,?,?,?,?)",
+                       (thread, turn, status, int(time.time()), final, turn if root is None else root, end))
+
+        meta.executemany("INSERT INTO threads VALUES(?,?,?,?)", [
+            ("a", 0, "desktop", "PRIVATE"), ("archived", 1, "desktop", "PRIVATE"),
+            ("sub", 0, "subagent", "PRIVATE"), ("known-child", 0, "desktop", "PRIVATE")])
+        meta.execute("INSERT INTO thread_spawn_edges VALUES('spawned')")
+        meta.execute("INSERT INTO thread_spawn_edges VALUES('known-child')")
+        write("known-child", "spawn-edge")
+        write("a", "first")
+        assert poll() == ("codex", "complete", "", "first")
+        for i in range(3):
+            write("a", f"follow-{i}", status="inProgress", final=None, end=None)
+        db.executemany("INSERT INTO thread_turns VALUES ('a',?,'inProgress',NULL,NULL,NULL,NULL)",
+                       [(f"other-{i}",) for i in range(300)])
+        assert poll() == 0
+        for i in range(3):
+            key = f"follow-{i}"
+            db.execute("""UPDATE thread_turns SET status='completed',completed_at=?,
+                final_agent_item_id='out',rollout_end_ordinal=3 WHERE turn_id=?""",
+                       (int(time.time()), key))
+            assert poll() == ("codex", "complete", "", key)
+            assert poll() == 0
+
+        write("missing", "r1")
+        write("missing", "r2")
+        write("archived", "bad1")
+        write("spawned", "bad2")
+        write("missing", "bad3", root="different")
+        write("sub", "bad4")
+        write("unknown", "bad5", root="")
+        write("missing", "bad6", final=None, end=None)
+        write("a", "ended-only", final=None)
+        assert poll() == 0  # Give name metadata a chance to arrive.
+        time.sleep(3.05)
+        with locked(state):
+            assert poll() == -1 and poll.sources() == 0
+        expected = {"r1", "r2", "ended-only"}
+        for titles in [True, False, True]:
+            item = poll(titles)
+            assert item[:3] == ("codex", "complete", "")
+            expected.remove(item[3])
+        assert not expected and poll() == 0 and poll.sources() == 1
+        meta.execute("INSERT INTO threads VALUES('missing',0,'desktop','PRIVATE')")
+        assert poll() == 0
+
+
 def test_antigravity(api, home):
     base = home / ".gemini" / "antigravity"
     base.mkdir(parents=True)
@@ -165,6 +231,7 @@ def test_antigravity(api, home):
             gravity(db, "r", 3, RUNNING)
             gravity(db, "old", 8)
             assert poll() == 0
+            assert poll.sources() == 2
             gravity(db, "r", 3, pending=1)
             assert poll() == 0
             gravity(db, "r", 3)
@@ -201,6 +268,97 @@ def test_antigravity(api, home):
             assert poll() == 0
 
 
+def test_antigravity_sources(api, home):
+    # Summary stores for App, standalone IDE, and CLI/ACP can coexist.
+    # Only metadata is modeled. Deliberately omit title and nesting_depth
+    # in the CLI schema to check fallback to parent_conversation_id.
+    def connect(folder, extra):
+        root = home / ".gemini" / folder
+        root.mkdir(parents=True)
+        db = sqlite3.connect(root / "conversation_summaries.db", isolation_level=None)
+        db.execute("""CREATE TABLE conversation_summaries(conversation_id PRIMARY KEY,
+            status, not_fully_idle, killed, last_modified_time, last_user_input_time,
+            parent_conversation_id""" + extra + ")")
+        return db
+
+    with watch(api, home) as poll, closing(connect("antigravity-ide",
+            ", last_user_input_step_index, title")) as ide:
+        now = int(time.time())
+
+        def write(thread, step, status=IDLE, modified=None, entered=None, parent="", db=ide):
+            db.execute("INSERT OR REPLACE INTO conversation_summaries VALUES(?,?,0,0,?,?,?,?,?)",
+                       (thread, status, now if modified is None else modified,
+                        now if entered is None else entered, parent, step, "IDE"))
+
+        write("previous", 1)
+        write("long", 5, RUNNING, now-3600, now-3600)
+        assert poll() == 0
+        now = int(time.time())
+        write("first", 0, modified=now * 1000)
+        write("child", 0, parent="first")
+        write("imported", 2, entered=now-3600)
+        assert poll() == ("antigravity", "complete", "IDE", "first:0")
+        assert poll() == 0
+        write("delayed", None)
+        assert poll() == ("antigravity", "complete", "IDE", f"delayed:t{now*1000}")
+        write("delayed", 0)
+        assert poll() == 0
+        write("long", 5, "CASCADE_RUN_STATUS_PENDING", now-3600, now-3600)
+        assert poll() == 0
+        write("long", 5, IDLE, now-3600, now-3600)
+        assert poll() == ("antigravity", "complete", "IDE", "long:5")
+        assert poll() == 0
+        write("previous", 2, modified=now-300)
+        assert poll() == 0 and poll() == 0
+        write("previous", 2)
+        assert poll() == ("antigravity", "complete", "IDE", "previous:2")
+        write("previous", 2, RUNNING, entered=now*1000+125)
+        assert poll() == 0
+        write("previous", 2, entered=now*1000+125)
+        assert poll() == ("antigravity", "complete", "IDE", f"previous:2@{now*1000+125}")
+        assert poll() == 0
+        # A timestamp alone on a settled idle step can precede a new run.
+        write("previous", 2, entered=now*1000+875)
+        assert poll() == 0
+        write("previous", 3, RUNNING, entered=now*1000+875)
+        assert poll() == 0
+        write("previous", 3, entered=now*1000+875)
+        assert poll() == ("antigravity", "complete", "IDE", "previous:3")
+        assert poll() == 0
+        with closing(connect("antigravity", ", last_user_input_step_index, title")) as app:
+            write("late-history", 1, db=app)
+            assert poll() == 0
+            # The same summary can be mirrored in more than one data root.
+            write("shared", 3, db=ide)
+            write("shared", 3, db=app)
+            assert poll() == ("antigravity", "complete", "IDE", "shared:3")
+            assert poll() == 0
+            write("from-ide", 1, db=ide)
+            with locked(home / ".gemini/antigravity/conversation_summaries.db"):
+                assert poll(False) == ("antigravity", "complete", "", "from-ide:1")
+                assert poll() == 0
+        with closing(connect("antigravity-cli", "")) as cli:
+            assert poll() == 0
+            cli.execute("INSERT INTO conversation_summaries VALUES('shared',?,0,0,?,?,'')",
+                        (IDLE, now, now))
+            assert poll() == 0
+            write("shared", 4)
+            assert poll() == ("antigravity", "complete", "IDE", "shared:4")
+            cli.execute("INSERT INTO conversation_summaries VALUES('cli-first',?,0,0,?,?,'')",
+                        (IDLE, now, now))
+            assert poll() == ("antigravity", "complete", "", f"cli-first:t{now*1000}")
+            write("cli-first", 0)
+            assert poll() == 0
+            write("cli-first", 1)
+            assert poll() == ("antigravity", "complete", "IDE", "cli-first:1")
+            cli.execute("""INSERT INTO conversation_summaries VALUES(
+                'via-cli',?,0,0,datetime('now'),strftime('%Y-%m-%d %H:%M:%S','now')||'.456123+00:00','')""", (IDLE,))
+            item = poll()
+            assert item[:3] == ("antigravity", "complete", "") and item[3].startswith("via-cli:t")
+            assert poll() == 0
+        assert not (home / ".gemini/antigravity-backup").exists()
+
+
 def test_batch(api, home):
     # Both sources finish in the same interval. The reader must not mark
     # pending events as delivered until they have actually been queued.
@@ -215,13 +373,14 @@ def test_batch(api, home):
         expected = [("codex", "complete", "设计复查", f"burst-{i}") for i in range(15)]
         expected.append(("antigravity", "complete", "测试对话", "r:7"))
         actual = [poll() for _ in expected]
+        assert poll.sources() == 3
         assert actual == expected, actual
         assert poll() == 0
 
 
 def test_rollover(api, home):
     # Two polls can observe distinct turns with the same second timestamp,
-    # including immediately after the reader has evicted older IDs.
+    # even in a burst that exceeds the old fixed 512-ID cache.
     with watch(api, home) as poll:
         assert poll() == 0
         stamp = int(time.time())
@@ -245,8 +404,10 @@ with tempfile.TemporaryDirectory(prefix="OrbitHub event tests ") as tmp:
     root = Path(tmp)
     with native(root) as api:
         assert not api.oh_agents_open(None) and not api.oh_agents_open(b"")
+        test_codex_followups(api, root / "后续回合")
         test_codex(api, root / "用户 甲")
         test_antigravity(api, root / "用户 乙")
+        test_antigravity_sources(api, root / "多来源")
         shutil.copytree(root / "用户 乙/.gemini", root / "用户 甲/.gemini")
         test_batch(api, root / "用户 甲")
         test_rollover(api, root / "用户 甲")

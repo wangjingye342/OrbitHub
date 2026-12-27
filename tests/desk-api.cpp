@@ -112,6 +112,19 @@ int main(){
     assert(mi_desk_bounds(1).x==proposal.x && mi_desk_bounds(1).y==proposal.y);
     auto top=mi_desk_route(3,500,-2160);
     assert(top.slot==1 && top.ml==1 && top.mt==2 && top.kl==2 && top.kt==1);
+    // Adding or hiding a third slot must not reset a stacked pair or
+    // move its working trigger to another side of the desktop.
+    for(int count:{3,2}){
+        assert(mi_desk_set_count(count) && mi_desk_count()==count);
+        assert(desk::same(mi_desk_bounds(1),proposal));
+        assert(mi_desk_route(3,500,-2160).slot==1);
+        if(count==3){
+            auto third=mi_desk_bounds(2);
+            for(int i=0;i<2;++i)assert(!desk::Model::overlaps(third,mi_desk_bounds(i)));
+            assert(desk::Model::touches(third,mi_desk_bounds(0)) ||
+                   desk::Model::touches(third,mi_desk_bounds(1)));
+        }
+    }
     assert(mi_desk_route(3,500,0).slot==-1 && mi_desk_route(4,500,-1).slot==-1);
     assert(mi_desk_route(3,-1000,-2160).slot==-1);
     assert(!mi_desk_prefs(&p));

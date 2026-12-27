@@ -59,6 +59,21 @@ struct UpdateTests {
         fields["CFBundleVersion"] = "3.0.0"
         fields["OrbitHubReleaseVersion"] = "3.0.0"
         precondition(stable.matches(bundle:fields))
+        let team = ["OrbitHubSigningTeam": "ABCDEF1234"]
+        let local = try Update.signingRequirement(current: [:], incoming: [:])
+        precondition(local == nil)
+        for current in [[:], team] {
+            let rule = try Update.signingRequirement(current: current, incoming: team)!
+            precondition(rule.contains("cn.monitorinput.switcher") && rule.contains("anchor apple generic")
+                         && rule.contains("100.6.1.13") && rule.contains("ABCDEF1234"))
+        }
+        for invalid in ["", "ABCDEF123X", "ABCDEF1234\n", "ABCDEF12'4", "ABCDEF123", "abcdef1234"] {
+            do {
+                let incoming = invalid.isEmpty ? [:] : ["OrbitHubSigningTeam": invalid]
+                _ = try Update.signingRequirement(current: team, incoming: incoming)
+                fatalError("Accepted a change of signing identity")
+            } catch is Update.Failed {}
+        }
         // Run from the repository root in CI. The standalone test also
         // remains usable after distributing the executable on its own.
         let source = URL(fileURLWithPath:"macos/Info.plist")

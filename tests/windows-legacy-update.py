@@ -14,7 +14,7 @@ if sys.argv[1:] not in ([], ["--live"]):
 
 # v3.1.0 changed the installer and local replacement paths. Build each
 # distinct released client with its own original header and transport mock.
-clients = (("3.0.0", "3.0.1", "3.0.2", "3.1.0-beta.1"), ("3.1.0", "3.1.1", "3.1.2", "3.2.0", "3.2.1"))
+clients = (("3.0.0", "3.0.1", "3.0.2", "3.1.0-beta.1"), ("3.1.0", "3.1.1", "3.1.2", "3.2.0", "3.2.1", "3.3.0"))
 
 
 def verify(tmp, versions):

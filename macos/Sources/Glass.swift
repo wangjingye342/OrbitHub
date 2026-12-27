@@ -1,4 +1,5 @@
 import Cocoa
+import QuartzCore
 
 // Use the actual display, never the work area reduced by the Dock or menu bar.
 // Retina and already scaled desktops keep the normal layout.
@@ -179,6 +180,14 @@ private final class TabButton: NSButton {
     override var isFlipped: Bool { true }
     var sidebar = false
     var isCurrent = false
+    override func becomeFirstResponder() -> Bool {
+        superview?.needsDisplay = true
+        return super.becomeFirstResponder()
+    }
+    override func resignFirstResponder() -> Bool {
+        superview?.needsDisplay = true
+        return super.resignFirstResponder()
+    }
     override func keyDown(with event:NSEvent) {
         if (123...126).contains(event.keyCode), let tabs = superview as? SettingsTabs {
             tabs.keyDown(with:event)
@@ -204,7 +213,7 @@ private final class TabButton: NSButton {
 
 final class SettingsTabs: NSView {
     var onSelect: ((Int) -> Void)?
-    private var timer: Timer?
+    private let clock = HubFrameClock()
     private var items: [TabButton] = []
     let sidebar: Bool
     private var position: CGFloat = 0
@@ -217,6 +226,7 @@ final class SettingsTabs: NSView {
     init(selected: Int, sidebar: Bool = false) {
         self.sidebar = sidebar
         super.init(frame:.zero)
+        focusRingType = .none
         for (i,section) in SettingsSection.allCases.enumerated() {
             let title = section.title
             let button = TabButton(title:title,target:self,action:#selector(pick(_:)))
@@ -232,14 +242,21 @@ final class SettingsTabs: NSView {
         select(selected,animate:false)
     }
     required init?(coder:NSCoder) { fatalError() }
-    deinit { timer?.invalidate() }
+    override func becomeFirstResponder() -> Bool {
+        needsDisplay = true
+        return super.becomeFirstResponder()
+    }
+    override func resignFirstResponder() -> Bool {
+        needsDisplay = true
+        return super.resignFirstResponder()
+    }
     @objc private func pick(_ sender:NSButton) { onSelect?(sender.tag) }
     override func keyDown(with event:NSEvent) {
         if (123...126).contains(event.keyCode) {
             let backwards = event.keyCode == 123 || event.keyCode == 126
             let next = (selected+(backwards ? items.count-1 : 1))%items.count
             onSelect?(next)
-            window?.makeFirstResponder(items[next])
+            window?.makeFirstResponder(items[selected])
         } else { super.keyDown(with:event) }
     }
     private static let spacing: CGFloat = 14
@@ -274,28 +291,45 @@ final class SettingsTabs: NSView {
     override func mouseExited(with event:NSEvent) { hover = -1; needsDisplay = true }
     func select(_ index:Int,animate:Bool = true) {
         guard items.indices.contains(index) else { return }
+        // Keep keyboard focus with the group when a click or a deep link
+        // changes the page while a different button is the first responder.
+        if let focused = window?.firstResponder as? TabButton,
+           focused.superview === self, focused.tag != index {
+            window?.makeFirstResponder(self)
+        }
         selected = index
         for (i,button) in items.enumerated() {
             button.font = .systemFont(ofSize:sidebar ? 13 : 11.5,weight:index == i ? .medium : .regular)
             button.isCurrent = index == i
+            // The selected button shares the moving indicator. Leave AppKit's
+            // own ring in place for tabbing to an unselected button.
+            button.focusRingType = button.isCurrent ? .none : .default
             button.setAccessibilityValue(index == i ? 1 : 0)
             button.needsDisplay = true
         }
-        timer?.invalidate()
-        if !animate || !SettingsTheme.glass.motion || position == CGFloat(index) {
+        clock.stop()
+        needsDisplay = true
+        guard animate, SettingsTheme.glass.motion, position != CGFloat(index), window != nil else {
             position = CGFloat(index)
-            needsDisplay = true
             return
         }
-        let t = Timer(timeInterval:1/60,repeats:true) { [weak self] timer in
-            guard let self else { timer.invalidate(); return }
-            let distance = CGFloat(self.selected)-self.position
-            self.position += distance*0.32
-            if abs(distance)<0.012 { self.position = CGFloat(self.selected); timer.invalidate() }
+        let start = position, began = CACurrentMediaTime()
+        clock.start(on:self) { [weak self] time in
+            guard let self else { return }
+            self.position = self.selectionPosition(from:start,elapsed:time-began)
+            if self.position == CGFloat(self.selected) { self.clock.stop() }
             self.needsDisplay = true
         }
-        timer = t
-        RunLoop.main.add(t,forMode:.common)
+    }
+    // Keep the original easing (32% per 60 Hz frame) at any display rate.
+    func selectionPosition(from start:CGFloat, elapsed:TimeInterval) -> CGFloat {
+        let target = CGFloat(selected)
+        let remaining = (start-target) * CGFloat(pow(0.68, max(0,elapsed)*60))
+        return abs(remaining)<0.012 ? target : target+remaining
+    }
+    func marker(at position:CGFloat) -> (fill:NSRect,focus:NSRect) {
+        let fill = segment(position)
+        return (fill,fill.insetBy(dx:1,dy:1))
     }
     override func draw(_ dirtyRect:NSRect) {
         let g = SettingsTheme.glass
@@ -307,9 +341,12 @@ final class SettingsTabs: NSView {
         g.ink.withAlphaComponent(0.10).setFill()
         divider.fill()
         if hover>=0 && hover != selected { g.highlight(segment(CGFloat(hover))) }
-        g.flat(segment(position),8,SettingsTheme.selection,SettingsTheme.increaseContrast ? SettingsTheme.accent : nil)
-        if window?.firstResponder === self {
-            g.flat(segment(CGFloat(selected)).insetBy(dx:1,dy:1),9,.clear,.keyboardFocusIndicatorColor)
+        // Only the contents and accessibility state jump to the selected page.
+        // The fill, contrast stroke and focus ring all follow the same frame.
+        let indicator = marker(at:position)
+        g.flat(indicator.fill,8,SettingsTheme.selection,SettingsTheme.increaseContrast ? SettingsTheme.accent : nil)
+        if window?.firstResponder === self || window?.firstResponder === items[selected] {
+            g.flat(indicator.focus,9,.clear,.keyboardFocusIndicatorColor)
         }
     }
 }

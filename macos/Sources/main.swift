@@ -1835,10 +1835,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.scanDisplays()
             self.settingsWC?.reloadForExternalSync()
         }
-        Permissions.inputChecked = { [weak self] allowed in
-            self?.hub.handoff.refreshInputAccess(allowed)
+        Permissions.inputChecked = { [weak self] access in
+            self?.hub.handoff.refreshInputAccess(access)
         }
-        Permissions.firstLaunch()
         Link.startListening()
         if Store.linkEnabled {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
@@ -1867,6 +1866,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hub.profileChanged = { [weak self] in self?.settingsWC?.refreshDesk() }
         hub.start()
         hub.syncDesk()
+        Permissions.firstLaunch(resumingProbe: hub.handoff.restorePendingProbe())
         startTicking()
     }
 

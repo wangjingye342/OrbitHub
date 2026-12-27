@@ -2395,8 +2395,13 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         status.font = .systemFont(ofSize:11)
         status.textColor = .secondaryLabelColor
         status.preferredMaxLayoutWidth = 275
-        service.onStatus = { [weak status, weak enabled, weak detect, weak attention, weak service] value in
+        let sources = NSTextField(wrappingLabelWithString: service.detectionDetail)
+        sources.font = .systemFont(ofSize:11)
+        sources.textColor = .secondaryLabelColor
+        sources.preferredMaxLayoutWidth = 275
+        service.onStatus = { [weak status, weak sources, weak enabled, weak detect, weak attention, weak service] value in
             status?.stringValue = value
+            sources?.stringValue = service?.detectionDetail ?? ""
             guard let on = service?.preferences.enabled else { return }
             enabled?.state = on ? .on : .off
             detect?.isEnabled = on
@@ -2411,7 +2416,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         detect.isEnabled = options.enabled
         detect.onToggle = { on in service.update { $0.automatic = on } }
         card.addRow(makeSettingRow(title:"自动识别本机任务",
-            subtitle:"仅查看 Codex 和 Antigravity 的任务状态与对话名，不读取正文。", control:detect))
+            subtitleView:sources, control:detect))
 
         let mode = ClosurePopUp(items:["智能体和对话名","仅智能体"],selected:options.titles ? 0 : 1)
         mode.setAccessibilityLabel("播报内容")

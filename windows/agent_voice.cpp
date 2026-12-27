@@ -321,7 +321,7 @@ struct Hook {
         auto session=field({L"conversationId",L"conversation_id",L"session_id"});
         auto root=field({L"rootConversationId",L"root_conversation_id"});
         if((!root.empty() && root!=session) || !field({L"agent_id",L"subagent_id",L"parent_agent_id",L"agent_transcript_path"}).empty() ||
-           flag(L"is_subagent") || flag(L"stop_hook_active") || !flag(L"fullyIdle",true))return {};
+           flag(L"is_subagent") || flag(L"stop_hook_active") || !flag(L"fullyIdle",true) || !flag(L"fully_idle",true))return {};
         auto reason=lower(field({L"terminationReason",L"termination_reason"}));
         if(oneOf(reason,{L"user_canceled",L"user_cancelled",L"canceled",L"cancelled",L"interrupted"}))return {};
         e.agent=lower(app);
@@ -332,11 +332,17 @@ struct Hook {
             if(oneOf(reason,{L"error",L"max_invocations",L"max_forced_invocations",L"max_token_budget_exceeded"}))e.kind=L"failed";
             else {
                 H error(L"error");ComPtr<json::IJsonValue> val;json::JsonValueType type{};
-                if(SUCCEEDED(obj->GetNamedValue(error.s,&val)) && val &&
-                   (FAILED(val->get_ValueType(&type)) || type!=json::JsonValueType_Null))return {};
+                if(SUCCEEDED(obj->GetNamedValue(error.s,&val)) && val){
+                    if(FAILED(val->get_ValueType(&type)))return {};
+                    if(type!=json::JsonValueType_Null){
+                        H description;
+                        if(e.agent!=L"antigravity" || type!=json::JsonValueType_String ||
+                           FAILED(val->GetString(&description.s)) || WindowsGetStringLen(description.s))return {};
+                    }
+                }
                 if(!oneOf(lower(field({L"status"})),{L"",L"success",L"ok",L"completed",L"complete"}) ||
                    flag(L"is_error") || !flag(L"success",true) ||
-                   !oneOf(reason,{L"",L"no_tool_call",L"terminal_step_type",L"injected_response"}))return {};
+                   !oneOf(reason,{L"",L"no_tool_call",L"terminal_step_type",L"terminal_custom_hook",L"injected_response"}))return {};
                 e.kind=L"complete";
             }
         } else return {};
@@ -345,8 +351,9 @@ struct Hook {
         e.id=e.kind==L"attention"?field({L"tool_use_id",L"toolUseId",L"event_id",L"eventId"}):
                               field({L"turn_id",L"turnId",L"prompt_id",L"event_id",L"eventId"});
         if(e.id.empty() && !session.empty()){
-            H index(L"lastUserInputStepIndex"); double value=0;
-            if(SUCCEEDED(obj->GetNamedNumber(index.s,&value)) && value>=0 && value<2147483647)
+            H index(L"lastUserInputStepIndex"),alt(L"last_user_input_step_index"); double value=0;
+            if((SUCCEEDED(obj->GetNamedNumber(index.s,&value)) || SUCCEEDED(obj->GetNamedNumber(alt.s,&value))) &&
+               value>=0 && value<2147483647 && value==(int)value)
                 e.id=session+L":"+std::to_wstring((int)value);
             else e.id=L"session:"+session+L":"+field({L"timestamp"});
         }
@@ -376,27 +383,34 @@ struct Speech {
 };
 
 struct Recent {
-    struct Entry {wstring agent,kind,title,id; ULONGLONG tick;};
+    struct Entry {wstring agent,kind,title,id; ULONGLONG tick; bool paired=false;};
     std::deque<Entry> events;
     bool accept(const Event& e,ULONGLONG tick){
         if(!e.valid())return false;
         while(!events.empty() && tick-events.front().tick>120000)events.pop_front();
-        for(const auto& old:events){
+        // A session-only hook or toast can account for just one strong
+        // turn ID. Record both aliases so retries cannot announce it twice.
+        Entry* partner=nullptr;
+        for(auto it=events.rbegin();it!=events.rend();++it){
+            auto& old=*it;
             if(e.agent!=old.agent || e.kind!=old.kind)continue;
             auto age=tick-old.tick;
             if(!e.id.empty() && e.id==old.id && (e.id.find(L"session:")!=0 || age<2200))return false;
+            if(partner || old.paired)continue;
             if(age<5000 && (e.id.find(L"session:")==0)!=(old.id.find(L"session:")==0)){
                 const auto& session=e.id.find(L"session:")==0?e.id:old.id;
                 const auto& turn=e.id.find(L"session:")==0?old.id:e.id;
-                if(turn.find(session.substr(8,session.find(L':',8)-8)+L":")==0)return false;
+                if(turn.find(session.substr(8,session.find(L':',8)-8)+L":")==0)partner=&old;
             }
             if(age<2200 && old.title==e.title && (e.id.empty() || old.id.empty()))return false;
             bool fromToast=e.id.find(L"toast:")==0,previousToast=old.id.find(L"toast:")==0;
-            if(age<4500 && fromToast!=previousToast && (old.title==e.title || old.title.empty() || e.title.empty()))return false;
+            if(age<4500 && fromToast!=previousToast && (old.title==e.title || old.title.empty() || e.title.empty()))partner=&old;
         }
-        events.push_back({e.agent,e.kind,e.title,e.id,tick});
-        if(events.size()>64)events.pop_front();
-        return true;
+        if(partner)partner->paired=true;
+        const bool paired=partner!=nullptr;
+        events.push_back({e.agent,e.kind,e.title,e.id,tick,paired});
+        if(events.size()>128)events.pop_front();
+        return !paired;
     }
 };
 constexpr DWORD baseFlags=OH_VOICE_ATTENTION|OH_VOICE_TITLES|OH_VOICE_TOAST;
@@ -424,7 +438,7 @@ bool enqueue(Event event){
     if(!(flags&OH_VOICE_TITLES))event.title.clear();
     {
         std::lock_guard<std::mutex> guard(lock);
-        if(queue.size()>=12)return false;
+        if(queue.size()>=64)return false;
         queue.push_back({std::move(event),GetTickCount64()});
     }
     SetEvent(wake);return true;
@@ -435,7 +449,7 @@ void run(){
     std::unique_ptr<Notifications> notifications;
     std::unique_ptr<void,decltype(&oh_agents_close)> monitor(nullptr,oh_agents_close);
     std::deque<QueueItem> waiting;
-    ULONGLONG nextScan=0,nextToast=0;
+    ULONGLONG nextScan=0,nextToast=0,started=0;
     DWORD previous=~DWORD(0);
     bool busy=false;
     while(!closing){
@@ -485,22 +499,32 @@ void run(){
                 incoming.push_back({{wide(a),wide(k),wide(t),wide(id)},now});
             }
             publish(metadata,connected?L"已接入本机任务":L"未找到兼容应用");
-            nextScan=now+1500;
+            nextScan=now+1000;
         }
         if(current!=flags || closing)continue;
         for(auto& entry:incoming){
             Event& e=entry.event;
-            if(!accept(e,current) || waiting.size()>=12)continue;
+            if(!accept(e,current))continue;
             if(!(current&OH_VOICE_TITLES))e.title.clear();
-            if(e.sample || recent.accept(e,now))waiting.push_back(std::move(entry));
+            if(e.sample || recent.accept(e,now)){
+                if(waiting.size()>=64)waiting.pop_front();
+                waiting.push_back(std::move(entry));
+            }
         }
-        if(busy && speech.voice && speech.voice->WaitUntilDone(0)!=S_FALSE){
-            busy=false;
-            publish(state,enabled?L"播报完毕，等待新任务":L"试听结束");
+        if(busy && speech.voice){
+            auto result=speech.voice->WaitUntilDone(0);
+            if(result==S_OK){
+                busy=false;
+                publish(state,enabled?L"播报完毕，等待新任务":L"试听结束");
+            }else if(FAILED(result) || now-started>60000){
+                speech.stop();speech.voice.Reset();busy=false;
+                publish(state,L"系统语音中断，已重置");
+            }
         }
         while(!busy && !waiting.empty()){
             QueueItem item=std::move(waiting.front());waiting.pop_front();
             if(!accept(item.event,flags) || GetTickCount64()-item.when>60000)continue;
+            started=GetTickCount64();
             busy=speech.speak(item.event.phrase((flags&OH_VOICE_TITLES)!=0));
             publish(state,busy?L"正在播报":L"语音不可用，请检查系统语音包");
             if(!busy)speech.voice.Reset();

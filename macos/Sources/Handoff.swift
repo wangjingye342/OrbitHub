@@ -328,6 +328,7 @@ struct HandoffGate {
     static let heldDwell: TimeInterval = 0.045
     private(set) var armed = false
     private var since: TimeInterval?
+    var dwelling: Bool { since != nil }
     private(set) var destination: HandoffDestination?
     private var lastSample: TimeInterval?
     private var frame: NSRect?
@@ -433,7 +434,7 @@ struct HandoffGate {
 
 // Snapshot the complete hardware route, not just a letter. A remote change
 // while the user holds a key must never switch a newly assigned channel.
-struct HandoffDestination: Equatable {
+struct HandoffDestination: Equatable, Codable {
     let slot, mouse, keyboard, ml, kl, mt, kt: Int32
     init(_ value:MIDeskRoute) {
         slot = value.slot
@@ -443,6 +444,43 @@ struct HandoffDestination: Equatable {
         kl = value.kl
         mt = value.mt
         kt = value.kt
+    }
+}
+
+// System Settings can quit and reopen us without keeping any launch flags.
+// Remember only a recent failed Detect, never an input event or a send command.
+struct HandoffProbeRetry {
+    private struct Ticket: Codable {
+        let route: HandoffDestination
+        let created: Date
+    }
+    private let key = "OrbitHub.Handoff.pendingDetection"
+    let defaults: UserDefaults
+
+    func record(_ route: HandoffDestination, at time: Date = Date()) {
+        let ticket = Ticket(route:route,created:time)
+        defaults.set(try? PropertyListEncoder().encode(ticket),forKey:key)
+    }
+
+    func clear() {
+        if defaults.object(forKey:key) != nil { defaults.removeObject(forKey:key) }
+    }
+
+    func matches(_ route: HandoffDestination, at time: Date = Date()) -> Bool {
+        guard let data = defaults.data(forKey:key) else { return false }
+        guard let ticket = try? PropertyListDecoder().decode(Ticket.self,from:data),
+              (0.0..<300.0).contains(time.timeIntervalSince(ticket.created)),
+              ticket.route == route, route.slot >= 0 else {
+            clear()
+            return false
+        }
+        return true
+    }
+
+    func take(_ route: HandoffDestination, granted: Bool, at time: Date = Date()) -> Bool {
+        guard matches(route,at:time), granted else { return false }
+        clear()
+        return true
     }
 }
 
@@ -532,6 +570,17 @@ final class HubHandoff {
     private var toolbar: HubShortcut = .off
     private var plan = HandoffPlan()
     private var inputAccess: Bool?
+    private var probeRetry: HandoffProbeRetry { HandoffProbeRetry(defaults:options.defaults) }
+    private var awaitingProbe = false
+
+    // Run after applying the shared profile. A launch flag cannot schedule a scan.
+    func restorePendingProbe() -> Bool {
+        awaitingProbe = probeRetry.matches(HandoffDestination(mi_desk_probe_route()))
+        return awaitingProbe
+    }
+    private func cancelPendingProbe() {
+        if awaitingProbe { probeRetry.clear(); awaitingProbe = false }
+    }
     private var screenList = [HubTriggerScreen]()
     private var selection = [String:String]()
     private var gates = Array(repeating:HandoffGate(),count:HandoffEdge.allCases.count)
@@ -540,6 +589,7 @@ final class HubHandoff {
     private var timer: Timer?
     private var pending: HandoffRelease?
     private var previousButtons: Int?
+    private var edgePointer = MIHandoffPointer()
     private var nextSwitch: TimeInterval = 0
     private(set) var busy = false
     private static let unchecked = "仅检测本机键鼠和通道，不会切换。"
@@ -557,6 +607,8 @@ final class HubHandoff {
     }
     func stop() {
         running = false
+        awaitingProbe = false
+        watchPointer(false)
         shortcut.stop()
         alternate.stop()
         resetTimer()
@@ -566,12 +618,23 @@ final class HubHandoff {
         toolbar = value
         configure()
     }
-    // Restore the ordinary-key edge gesture when the user returns from
-    // System Settings. Leave other shortcuts and HID devices untouched.
-    func refreshInputAccess(_ checked: Bool? = nil) {
-        guard running, !recording, let previous = inputAccess else { return }
-        let available = checked ?? Permissions.inputAccess.canListen
-        if available != previous { configure(inputAvailable: available) }
+    // Key-state polling and vendor HID access are different capabilities.
+    // Only retry an explicit read-only probe, once, on the original route.
+    // A failed ChangeHost must never be replayed on a privacy notification.
+    func refreshInputAccess(_ checked: Permissions.InputAccess? = nil) {
+        guard running, !recording, usesEdges || inputAccess != nil || awaitingProbe else { return }
+        let access = checked ?? Permissions.inputAccess
+        watchPointer(usesEdges && access.policy == .granted)
+        if let previous = inputAccess, previous != access.canListen {
+            configure(inputAvailable: access.canListen)
+        }
+        if !busy, awaitingProbe, access.policy == .granted {
+            let route = HandoffDestination(mi_desk_probe_route())
+            awaitingProbe = false
+            if probeRetry.take(route,granted:true) {
+                run(test:true,expected:route)
+            }
+        }
     }
     func configure(inputAvailable: Bool? = nil) {
         guard running else { return }
@@ -597,8 +660,15 @@ final class HubHandoff {
             }
         }
         #endif
+        watchPointer(usesEdges && Permissions.inputAccess.policy == .granted)
         resetTimer()
         onChange?()
+    }
+    private var usesEdges: Bool { plan.edge != .off || plan.chordEdge != .off }
+    private func watchPointer(_ enabled: Bool) {
+        #if !HUB_PREVIEW
+        mi_handoff_watch_motion(enabled ? 1 : 0)
+        #endif
     }
     func updateScreens(_ screens:[HubTriggerScreen], selected:[String:String]) {
         screenList = screens
@@ -608,6 +678,7 @@ final class HubHandoff {
 
     func invalidateGesture() {
         resetGestures()
+        if awaitingProbe { _ = restorePendingProbe() }
         if let probed, probed != HandoffDestination(mi_desk_probe_route()) {
             self.probed = nil
             status = Self.unchecked
@@ -687,6 +758,12 @@ final class HubHandoff {
         return route(side:.top,point:point).slot >= 0
     }
 
+    // Another mouse cannot finish a dwell or release a gesture started
+    // with the first one. A direct shortcut has no pointing-device constraint.
+    static func changedPointer(_ old: MIHandoffPointer, _ new: MIHandoffPointer) -> Bool {
+        old.product != 0 && (old.product != new.product || old.location != new.location)
+    }
+
     private func check() {
         let time = now
         guard running, !recording, !busy, time >= nextSwitch, NSApp.modalWindow == nil else {
@@ -694,6 +771,16 @@ final class HubHandoff {
             return
         }
         observeLayout(mi_desk_layout() != 0)
+        if usesEdges {
+            let source = mi_handoff_pointer()
+            let changed = Self.changedPointer(edgePointer,source)
+            edgePointer = source
+            if changed && (pending?.edgeFrame != nil || (pending == nil &&
+                (gates.contains { $0.dwelling } || chordGates.contains { $0.dwelling }))) {
+                resetGestures()
+                return
+            }
+        }
         let point = NSEvent.mouseLocation
         let buttons = NSEvent.pressedMouseButtons
         let rawFlags = NSEvent.modifierFlags
@@ -804,11 +891,14 @@ final class HubHandoff {
         onChange?()
     }
     func probe() { run(test:true) }
+    static func ignoreEdge(_ code:Int32, side:HandoffEdge) -> Bool {
+        side != .off && code == Int32(MI_HANDOFF_OTHER_MOUSE)
+    }
     private func run(test:Bool,side:HandoffEdge = .off,point:NSPoint = .zero,expected:HandoffDestination? = nil) {
         guard running, !busy, !recording, test || options.enabled else { return }
         let route = test ? mi_desk_probe_route() : self.route(side:side,point:point)
         resetGestures()
-        probed = nil
+        if side == .off { cancelPendingProbe(); probed = nil }
         if let expected, expected != HandoffDestination(route) { return }
         guard route.slot >= 0,
               let mouse = HandoffMouse(rawValue:route.mouse),
@@ -825,21 +915,41 @@ final class HubHandoff {
         }
         let local = HandoffChannels(mouse:route.ml,keyboard:route.kl)
         let target = HandoffChannels(mouse:route.mt,keyboard:route.kt)
+        #if !HUB_PREVIEW
+        // Snapshot on the same run loop that observed the approach. A direct
+        // shortcut or Detect must work independently of the last pointer.
+        let pointer = side == .off ? MIHandoffPointer() : mi_handoff_pointer()
+        if pointer.product != 0 {
+            let model = mi_handoff_model(pointer.product)
+            if model != 0 && model != mouse.rawValue { return }
+        }
+        #endif
         busy = true
-        status = test ? "正在检测键鼠…" : "正在切换 · \(target.label)"
+        // An unrecognized receiver may still belong to another mouse. Keep
+        // the previous manual result intact until the route is verified.
+        if side == .off { status = test ? "正在检测键鼠…" : "正在切换 · \(target.label)" }
         onChange?()
         io.async { [weak self] in
             #if HUB_PREVIEW
             let result = MIHandoffResult(code:Int32(MI_HANDOFF_NONE),mouse_host:0,keyboard_host:0)
             #else
             let operation = test ? MI_HANDOFF_PROBE : MI_HANDOFF_SEND
-            let result = mi_handoff_route(local.mouse, local.keyboard, target.mouse, target.keyboard,
-                                          mouse.rawValue, keyboard.rawValue, Int32(operation))
+            let result = withUnsafePointer(to:pointer) { source in
+                mi_handoff_route_from(local.mouse, local.keyboard, target.mouse, target.keyboard,
+                                      mouse.rawValue, keyboard.rawValue, Int32(operation),
+                                      side == .off ? nil : UnsafeRawPointer(source))
+            }
             #endif
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.busy = false
                 guard self.running else { return }
+                if Self.ignoreEdge(result.code,side:side) {
+                    self.onChange?()
+                    return
+                }
+                self.cancelPendingProbe()
+                self.probed = nil
                 self.nextSwitch = self.now + 0.85
                 if test {
                     let tested = HandoffDestination(route)
@@ -850,7 +960,7 @@ final class HubHandoff {
                     }
                     self.probed = tested
                 }
-                var summary = Self.message(result,local:local,target:target,sending:!test,mouse:mouse,keyboard:keyboard)
+                let summary = Self.message(result,local:local,target:target,sending:!test,mouse:mouse,keyboard:keyboard)
                 switch result.code {
                 case Int32(MI_HANDOFF_WRONG_HOST): self.status = "\(summary)。通道不符，请核对上方设置。"
                 case Int32(MI_HANDOFF_NO_KEYBOARD), Int32(MI_HANDOFF_KEYBOARD_BUSY),
@@ -858,15 +968,18 @@ final class HubHandoff {
                      Int32(MI_HANDOFF_KEYBOARD_REPLY):
                     self.status = Self.keyboardDetail(result, summary:summary)
                 case Int32(MI_HANDOFF_PERMISSION):
-                    if Permissions.inputAccess.canListen {
-                        summary = "键鼠访问受限"
-                        self.status = "按键监听可用。请先离开密码输入框，再点「检测设备」。"
-                    } else {
-                        self.status = "请在「权限检查」中核对输入监控。若已允许，请点「重启复查」。"
+                    let access = Permissions.inputAccess
+                    self.status = Self.accessDetail(summary:summary,access:access)
+                    if access.policy != .granted {
+                        if test && expected == nil {
+                            self.probeRetry.record(HandoffDestination(route))
+                            self.awaitingProbe = true
+                        }
                         Permissions.inputAccessDenied()
                     }
                 default: self.status = summary
                 }
+                if test && expected != nil { Permissions.probeFinished(summary) }
                 self.onChange?()
                 if !test {
                     ClipboardHUD.shared.showHandoff(summary,warning:result.code != Int32(MI_HANDOFF_OK))
@@ -876,6 +989,15 @@ final class HubHandoff {
     }
     // Keep the floating pill short. Leave the verified mouse channel and
     // the recovery step next to the Detect button in Settings.
+    static func accessDetail(summary:String,access:Permissions.InputAccess) -> String {
+        switch access.policy {
+        case .denied: return summary + "。请在「权限检查」点「重新授权」。"
+        case .unknown: return summary + "。请在「权限检查」打开输入监控设置。"
+        case .granted:
+            if !access.canListen { return summary + "。输入监控已授权，请点「重启复查」。" }
+            return summary + "。输入监控已授权。\n请离开密码框，退出其他键鼠工具后再检测。"
+        }
+    }
     static func keyboardDetail(_ result:MIHandoffResult,summary:String) -> String {
         let hint:String
         switch result.code {
@@ -903,7 +1025,10 @@ final class HubHandoff {
         case Int32(MI_HANDOFF_DUPLICATE): return "请断开多余的同型号设备"
         case Int32(MI_HANDOFF_FAILED): return "键鼠切换指令发送失败"
         case Int32(MI_HANDOFF_PARTIAL): return "请手动切回鼠标 \(local.mouse)、键盘 \(local.keyboard)"
-        case Int32(MI_HANDOFF_PERMISSION): return "请检查输入监控权限"
+        case Int32(MI_HANDOFF_PERMISSION):
+            if result.mouse_host > 0 && result.keyboard_host == 0 { return keyboard.label + " 访问受限" }
+            if result.keyboard_host > 0 && result.mouse_host == 0 { return mouse.label + " 访问受限" }
+            return sending && result.mouse_host > 0 ? "键鼠控制受限" : "键鼠访问受限"
         case Int32(MI_HANDOFF_UNSUPPORTED): return "设备不支持目标通道"
         case Int32(MI_HANDOFF_OTHER_MOUSE): return mouse == .vertical ? "仅发现 MX Master 3，未切换" : "仅发现 MX Vertical，未切换"
         default: return "键鼠暂不可用"

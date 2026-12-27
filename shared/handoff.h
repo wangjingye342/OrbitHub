@@ -21,6 +21,16 @@ enum { MI_HANDOFF_PROBE=0, MI_HANDOFF_SEND=1 };
 // validates the route without changing either channel. Only SEND can switch.
 MIHandoffResult mi_handoff_route(int mouse_local,int keyboard_local,int mouse_target,
                                  int keyboard_target,int mouse,int keyboard,int send);
+// Edge gestures can supply a platform-specific snapshot of the pointing
+// device. Borrowed synchronously by mi_handoff_scan, never retained.
+MIHandoffResult mi_handoff_route_from(int mouse_local,int keyboard_local,int mouse_target,
+                                      int keyboard_target,int mouse,int keyboard,int send,
+                                      const void *source);
+#if defined(__APPLE__) || defined(MI_HANDOFF_TEST_IOKIT)
+typedef struct { int product, location; } MIHandoffPointer;
+void mi_handoff_watch_motion(int enabled);
+MIHandoffPointer mi_handoff_pointer(void);
+#endif
 // Legacy 1 <-> 2 configuration with a K380.
 MIHandoffResult mi_handoff_run(int mouse_local,int keyboard_local,int mouse,int send);
 
@@ -35,6 +45,7 @@ typedef struct {
     int local[2],target[2],send,mouse,keyboard,found,permission,error,result,other_mouse;
     unsigned int request;
     MIHandoffRoute devices[2];
+    const void *source;
 } MIHandoff;
 int mi_handoff_matches(const unsigned char *out,const unsigned char *in,int length);
 // Logitech product ID to direct model, 0 for a receiver, -1 for unsupported.

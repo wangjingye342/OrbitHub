@@ -50,9 +50,8 @@ swiftc -O -import-objc-header ../shared/wire.h "$obj"/*.o \
     Sources/Update.swift \
     -lc++ -lsqlite3 -framework AVFoundation -framework Carbon -framework ImageIO -framework Cocoa -framework IOKit -framework CoreGraphics -lz
 
-# 临时签名只提供完整性检查，不代表开发者身份或 Apple 公证。
-codesign --force --sign - "$APP"
-codesign --verify --deep --strict "$APP"
+# Configure ORBITHUB_SIGNING_TEAM and ORBITHUB_SIGNING_IDENTITY together.
+bash sign-app.sh sign "$APP"
 
 echo "==> 完成: $APP"
 echo "    拖到「应用程序」文件夹即可，首次运行如被拦截："

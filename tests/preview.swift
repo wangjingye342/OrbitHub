@@ -57,6 +57,57 @@ do {
     precondition(recent.accept(gravityTurn,now:126))
     precondition(!recent.accept(AgentVoiceEvent(agent:"antigravity",event:"complete",id:"a:3")!,now:127))
     precondition(recent.accept(gravityTurn,now:129))
+    var paired = AgentVoiceRecent()
+    gravity["error"] = ""
+    gravity["continuationActive"] = true
+    gravity["terminationReason"] = "TERMINAL_CUSTOM_HOOK"
+    precondition(hook(gravity,"antigravity")?.event == .complete)
+    precondition(paired.accept(hook(gravity,"antigravity")!,now:0))
+    gravity["last_user_input_step_index"] = 3
+    let mirrored = hook(gravity,"antigravity")!
+    precondition(mirrored.id == "a:3" && !paired.accept(mirrored,now:1))
+    gravity["last_user_input_step_index"] = 4
+    precondition(paired.accept(hook(gravity,"antigravity")!,now:1.1))
+    precondition(!paired.accept(mirrored,now:20))
+    gravity["fully_idle"] = false
+    precondition(hook(gravity,"antigravity") == nil)
+    gravity["fully_idle"] = true
+    gravity["error"] = "PRIVATE"
+    precondition(hook(gravity,"antigravity") == nil)
+
+    var clients = AgentVoiceSources()
+    precondition(clients.update(1) == "Codex 可用 · Antigravity 未检测到")
+    precondition(clients.update(3) == "Codex 可用 · Antigravity 可用")
+    for _ in 0..<2 { precondition(clients.update(2) == "Codex 可用 · Antigravity 可用") }
+    precondition(clients.update(2) == "Codex 未检测到 · Antigravity 可用")
+    precondition(clients.update(3) == "Codex 可用 · Antigravity 可用")
+
+    // Enqueue repeated turns from one session without speaking. Simulate
+    // recovery after the first delegate stalls and reject its late timeout.
+    var playback = AgentSpeechQueue()
+    var repeated = AgentVoiceRecent()
+    for i in 0..<20 {
+        var next = complete
+        next["turn_id"] = "turn-\(i)"
+        let request = hook(next)!
+        precondition(repeated.accept(request,now:0))
+        precondition(!repeated.accept(request,now:0.1))
+        playback.enqueue(request,example:false,now:0)
+    }
+    for i in 0..<20 {
+        let active = playback.start(now:Double(i))
+        precondition(active?.event.id == "turn-\(i)")
+        precondition(playback.start(now:Double(i)) == nil)
+        let number = playback.serial
+        precondition(playback.finish(number-1) == nil)
+        precondition(playback.finish(number)?.event.id == active?.event.id)
+    }
+    precondition(playback.start(now:21) == nil)
+    playback.enqueue(event,example:false,now:1)
+    precondition(playback.start(now:121) == nil)
+    playback.enqueue(event,example:false,now:122)
+    playback.reset()
+    precondition(playback.start(now:123) == nil)
 
     let suite = "OrbitHub.AgentTest." + UUID().uuidString
     let prefs = UserDefaults(suiteName:suite)!
@@ -157,9 +208,12 @@ do {
     precondition(history.takeWelcome(installed: true))
     let restored = Permissions.History(defaults: UserDefaults(suiteName: suite)!)
     precondition(!restored.takeWelcome(installed: true))
+    defaults.set(true,forKey:"PermissionGuide.Privacy_ListenEvent.denied") // old version's failure
     for pane in Permissions.Pane.allCases {
         precondition(history.takeFailure(pane) && !restored.takeFailure(pane))
     }
+    defaults.set("0.1.0",forKey:"PermissionGuide.Privacy_ListenEvent.denied")
+    precondition(restored.takeFailure(.input) && !history.takeFailure(.input))
     defaults.removePersistentDomain(forName: suite)
     precondition(history.takeWelcome(installed: true) && !history.takeWelcome(installed: true))
     let routes: [Permissions.Pane: String] = [
@@ -196,16 +250,20 @@ do {
     precondition(status(.files) == .perFolder && status(.files, failed: true) == .restricted)
     precondition(status(.disk, allowed: true) == .systemOnly && status(.input, allowed: true) == .allowed)
     precondition(status(.input) == .unknown && status(.clipboard, supported: false) == .unavailable)
+    precondition(Permissions.status(.input,online:false,input:.init(policy:.denied,canListen:true),
+                                   clipboard:.ask,restricted:true,supported:true) == .restricted)
     let states: [(Permissions.InputAccess.Policy, Bool, Permissions.Status)] = [
         (.granted, false, .pending), (.granted, true, .allowed),
-        (.denied, false, .inactive), (.denied, true, .usable),
+        (.denied, false, .restricted), (.denied, true, .usable),
         (.unknown, false, .unknown), (.unknown, true, .usable)
     ]
     for (policy, usable, expected) in states {
         let probe = Permissions.InputAccess(policy: policy, canListen: usable)
         precondition(probe.state == expected)
-        precondition(probe.shouldRequest == (!usable && policy == .unknown))
-        precondition(probe.guidance(relaunched: true).contains("在访达中显示") == !usable)
+        precondition(probe.shouldRequest == (policy != .granted))
+        precondition(probe.canRepair == (policy == .denied))
+        precondition(probe.guidance(relaunched:true).contains("重新授权") == probe.canRepair)
+        precondition(probe.guidance(relaunched: true).contains("在访达中显示") == (!usable && policy != .granted))
         precondition(probe.guidance(relaunched: false).contains("重启复查") == !usable)
     }
     // Exercise the restart helper with a stand-in opener. It must wait for
@@ -237,6 +295,20 @@ do {
     task.waitUntilExit()
     let result = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
     precondition(task.terminationStatus == 0 && result == bundle.path + " --args --orbit-check-permissions\n")
+    // Both programs below are stand-ins. Never modify system privacy records
+    // or open an app in the preview process.
+    for success in [true,false] {
+        let repair = Permissions.relaunchTask(app:bundle, pid:child.processIdentifier, opener:"/bin/echo",
+                                              resetTool:success ? "/bin/echo" : "/usr/bin/false")
+        let pipe = Pipe()
+        repair.standardOutput = pipe
+        try repair.run()
+        repair.waitUntilExit()
+        let log = String(decoding:pipe.fileHandleForReading.readDataToEndOfFile(), as:UTF8.self)
+        let reset = success ? "reset ListenEvent cn.monitorinput.switcher\n" : ""
+        let argument = success ? "--orbit-request-input" : "--orbit-input-reset-failed"
+        precondition(repair.terminationStatus == 0 && log == reset + bundle.path + " --args --orbit-check-permissions " + argument + "\n")
+    }
     for policy in [Permissions.Status.ask, .system, .allowed, .denied, .review] {
         precondition(status(.clipboard, clip: policy) == policy)
     }
@@ -416,6 +488,14 @@ for dark in [false,true] {
             test.performClick(nil)
             precondition(AgentVoice.shared.previewPhrase == "Codex，任务已完成")
             automatic.onToggle?(true)
+            precondition(AgentVoice.shared.detectionDetail.contains("正在检查"))
+            precondition(visibleLabels(content).contains(AgentVoice.shared.detectionDetail))
+            var unavailable = AgentVoiceSources()
+            let details = AgentVoice.shared.detectionDetail.components(separatedBy:"\n")
+            precondition(details.count == 2)
+            for line in details + [unavailable.update(0), "下午 08:55:21 · 已播报 Antigravity · 需要你确认"] {
+                precondition((line as NSString).size(withAttributes:[.font:NSFont.systemFont(ofSize:11)]).width <= 275)
+            }
             attention.onToggle?(false)
             previewHub.setVoiceEnabled(false)
             precondition(master.state == .off && !automatic.isEnabled && !attention.isEnabled)
@@ -672,22 +752,29 @@ let recheckButton = guideButtons.first { $0.title == "重新检查" }!
 let restartButton = guideButtons.first { $0.title == "重启复查…" }!
 precondition(guideButtons.contains { $0.title == "在访达中显示" })
 var observedAccess = [Bool]()
-Permissions.inputChecked = { observedAccess.append($0) }
+Permissions.inputChecked = { observedAccess.append($0.canListen) }
 Permissions.previewAccess = .init(policy: .denied, canListen: false)
 recheckButton.performClick(nil)
-precondition(observedAccess.last == false && visibleLabels(privacy).contains("未生效"))
+precondition(observedAccess.last == false && visibleLabels(privacy).contains("访问受限"))
+privacy.layoutSubtreeIfNeeded()
+let repairButton = allButtons(privacy).first { $0.title == "重新授权…" }!
+precondition(!repairButton.isHidden && visibleLabels(privacy).contains { $0.contains("重新授权") })
 precondition(visibleLabels(privacy).contains { $0.contains("复查可检测的权限") && $0.hasPrefix("已于") })
 Permissions.previewAccess = .init(policy: .granted, canListen: true)
-precondition(Permissions.refreshIfVisible() && observedAccess.last == true && restartButton.isHidden)
+precondition(Permissions.refreshIfVisible() && observedAccess.last == true && restartButton.isHidden && repairButton.isHidden)
 precondition(visibleLabels(privacy).contains("已允许") && visibleLabels(privacy).contains("系统中查看"))
 Permissions.previewAccess = .init(policy: .granted, canListen: false)
 recheckButton.performClick(nil)
-precondition(observedAccess.last == false && !restartButton.isHidden && visibleLabels(privacy).contains("待生效"))
+precondition(observedAccess.last == false && !restartButton.isHidden && visibleLabels(privacy).contains("已授权"))
+Permissions.probeFinished("鼠标 1 · 键盘 2 已就绪")
+precondition(visibleLabels(privacy).contains("键鼠复测 · 鼠标 1 · 键盘 2 已就绪"))
+recheckButton.performClick(nil)
 Permissions.inputChecked = nil
 for (dark, policy, canListen, filename) in [
     (false, Permissions.InputAccess.Policy.granted, false, "mac-permissions.png"),
     (true, .granted, false, "mac-permissions-dark.png"),
     (false, .denied, false, "mac-permissions-inactive.png"),
+    (true, .denied, true, "mac-permissions-listening.png"),
     (true, .granted, true, "mac-permissions-allowed.png")
 ] {
     Permissions.previewAccess = .init(policy: policy, canListen: canListen)
@@ -708,7 +795,8 @@ for (dark, policy, canListen, filename) in [
             precondition(privacy.bounds.contains(action.convert(action.bounds, to: privacy)))
         }
     }
-    for action in guideButtons where !action.isHidden && action.identifier == nil {
+    precondition(repairButton.isHidden == (policy != .denied))
+    for action in allButtons(privacy) where !action.isHidden && action.identifier == nil {
         precondition(action.visibleRect.width > 36 && action.visibleRect.height >= 16, action.title)
         precondition(privacy.bounds.contains(action.convert(action.bounds, to: privacy)), action.title)
     }
