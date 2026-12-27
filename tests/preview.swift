@@ -3,6 +3,17 @@
 let app = NSApplication.shared
 precondition(mi_hdr_read(0) == -1 && mi_hdr_write(0, 1) == 0)
 
+// Export only the standard colour profile. A caching bitmap can carry
+// calibration and display identity from the developer's physical monitor.
+extension NSBitmapImageRep {
+    func previewPNG() throws -> Data {
+        guard let converted = converting(to:.sRGB,renderingIntent:.default),
+              let png = converted.representation(using:.png,properties:[:])
+        else { throw CocoaError(.fileWriteUnknown) }
+        return png
+    }
+}
+
 // Synthetic hook metadata only. No real agent, speech, clipboard or user
 // preferences are accessed by this target.
 do {
@@ -69,6 +80,18 @@ do {
     gravity["last_user_input_step_index"] = 4
     precondition(paired.accept(hook(gravity,"antigravity")!,now:1.1))
     precondition(!paired.accept(mirrored,now:20))
+    // An anonymous completion paired with the side task cannot also consume
+    // the main task. Replaying either identified turn must remain silent.
+    var anonymous = AgentVoiceRecent()
+    let noID = AgentVoiceEvent(agent:"codex",event:"complete")!
+    let side = AgentVoiceEvent(agent:"codex",event:"complete",id:"side")!
+    let main = AgentVoiceEvent(agent:"codex",event:"complete",id:"main")!
+    precondition(anonymous.accept(noID,now:0) && !anonymous.accept(noID,now:0.05))
+    precondition(!anonymous.accept(side,now:0.1) && anonymous.accept(main,now:0.2))
+    precondition(!anonymous.accept(side,now:8) && !anonymous.accept(main,now:8))
+    var reverse = AgentVoiceRecent()
+    precondition(reverse.accept(side,now:0) && !reverse.accept(noID,now:0.1))
+    precondition(reverse.accept(main,now:0.2) && !reverse.accept(noID,now:0.3))
     gravity["fully_idle"] = false
     precondition(hook(gravity,"antigravity") == nil)
     gravity["fully_idle"] = true
@@ -115,11 +138,45 @@ do {
     playback.reset()
     precondition(playback.start(now:123) == nil)
 
+    // Changing what may be spoken must never clear the following main task.
+    let named = AgentVoiceEvent(agent:"codex",event:"complete",title:"测试",id:"named")!
+    playback.enqueue(named,example:false,now:124)
+    playback.enqueue(prompt,example:false,now:124)
+    playback.enqueue(main,example:false,now:124)
+    playback.enqueue(named,example:true,now:124)
+    precondition(playback.start(now:124)?.event == named)
+    let superseded = playback.serial
+    precondition(playback.restrictContent(titles:false,attention:false))
+    precondition(playback.start(now:125)?.event == main)
+    precondition(playback.finish(superseded) == nil)
+    precondition(!playback.restrictContent(titles:false,attention:false))
+    precondition(playback.finish(playback.serial)?.event == main)
+    precondition(playback.start(now:126)?.event == named.withoutTitle())
+    precondition(playback.finish(playback.serial)?.example == true && playback.start(now:127) == nil)
+    playback.enqueue(prompt,example:false,now:128)
+    playback.enqueue(named,example:false,now:128)
+    precondition(playback.start(now:128)?.event == prompt)
+    precondition(playback.restrictContent(titles:true,attention:false))
+    precondition(playback.start(now:129)?.event == named)
+    var redacted = AgentVoiceRecent()
+    precondition(redacted.accept(named,now:0))
+    redacted.hideTitles()
+    precondition(!redacted.accept(named.withoutTitle(),now:1))
+    precondition(!redacted.accept(noID,now:1.1))
+    precondition(redacted.accept(main,now:1.2))
+
     let suite = "OrbitHub.AgentTest." + UUID().uuidString
     let prefs = UserDefaults(suiteName:suite)!
     defer { prefs.removePersistentDomain(forName:suite) }
     var options = AgentVoicePreferences(defaults:prefs)
     precondition(!options.enabled && !options.automatic && options.titles && options.attention)
+    precondition(options.volume == 100 && options.speechVolume == 1)
+    for (stored,expected) in [(-1,0),(0,0),(42,42),(120,100)] {
+        prefs.set(stored,forKey:AgentVoicePreferences.volumeKey)
+        precondition(AgentVoicePreferences(defaults:prefs).volume == expected)
+    }
+    options.volume = 35
+    precondition(options.speechVolume == 0.35)
     precondition(!options.accepts(event))
     options.enabled = true
     options.attention = false
@@ -483,6 +540,18 @@ for dark in [false,true] {
             let buttons = allButtons(content)
             precondition(labels.contains("当前版本 v\(previewVersion)"))
             let test = buttons.first { $0.title == "试听" }!
+            let volume = findControls(content,NSSlider.self).first { $0.accessibilityLabel() == "播报音量" }!
+            precondition(volume.integerValue == 100)
+            volume.integerValue = 38
+            precondition(volume.sendAction(volume.action,to:volume.target))
+            precondition(AgentVoice.shared.preferences.volume == 38 && visibleLabels(content).contains("38%"))
+            AgentVoice.shared.update { $0.volume = -2 }
+            precondition(volume.integerValue == 0 && AgentVoice.shared.status == "播报已静音。")
+            let previousPhrase = AgentVoice.shared.previewPhrase // retained across host appearances
+            test.performClick(nil)
+            precondition(AgentVoice.shared.previewPhrase == previousPhrase)
+            AgentVoice.shared.update { $0.volume = 105 }
+            precondition(volume.integerValue == 100 && visibleLabels(content).contains("100%"))
             precondition(buttons.contains { $0.title == "接入智能体" })
             func voiceControls(_ view:NSView) -> [NSControl] {
                 if let item = view as? ClosureToggle { return [item] }
@@ -533,14 +602,14 @@ for dark in [false,true] {
         }
         content.cacheDisplay(in:content.bounds,to:bitmap)
         let rail = findControls(content,SettingsTabs.self).first!
-        // Compare the same RGB samples as the exported PNG. AppKit can wrap
+        // Compare the original rendered RGB samples. AppKit can wrap
         // these bytes in a calibrated NSColor. Converting that wrapper to
         // sRGB again turns the sidebar's (25,27,32) into (33,36,43).
         let sidebarPixel = bitmap.colorAt(x:3,y:bitmap.pixelsHigh/2)!
         checkSettingsRGB(sidebarPixel,rail.sidebar ? 0x191b20 : 0x222429)
         checkSettingsRGB(bitmap.colorAt(x:bitmap.pixelsWide-6,y:5)!,0x222429)
         let suffix = dark ? "-dark" : ""
-        try bitmap.representation(using:.png,properties:[:])!.write(to:URL(fileURLWithPath:"mac-\(filename)\(suffix).png"))
+        try bitmap.previewPNG().write(to:URL(fileURLWithPath:"mac-\(filename)\(suffix).png"))
     }
 }
 // Route native controls through a preview-only edit sink. No HID access,
@@ -552,7 +621,7 @@ do {
         window.displayIfNeeded()
         content.cacheDisplay(in:content.bounds,to:bitmap)
         let suffix = dark ? "-dark" : ""
-        try bitmap.representation(using:.png,properties:[:])!.write(
+        try bitmap.previewPNG().write(
             to:URL(fileURLWithPath:"mac-device-\(name)\(suffix).png"))
     }
     for dark in [false,true] {
@@ -642,7 +711,7 @@ do {
     scroll.reflectScrolledClipView(scroll.contentView)
     window.displayIfNeeded()
     content.cacheDisplay(in:content.bounds,to:bitmap)
-    try bitmap.representation(using:.png,properties:[:])!.write(to:URL(fileURLWithPath:"mac-desk-layout.png"))
+    try bitmap.previewPNG().write(to:URL(fileURLWithPath:"mac-desk-layout.png"))
     // Drive the real view without writing preferences or sending HID commands.
     var proposals = [[Int32]](), moves = [[Int32]]()
     let original = map.computers.map { $0.rect }
@@ -709,7 +778,7 @@ do {
     updated.reflectScrolledClipView(updated.contentView)
     window.displayIfNeeded()
     content.cacheDisplay(in:content.bounds,to:bitmap)
-    try bitmap.representation(using:.png,properties:[:])!.write(to:URL(fileURLWithPath:"mac-handoff-methods.png"))
+    try bitmap.previewPNG().write(to:URL(fileURLWithPath:"mac-handoff-methods.png"))
     // The diagnostic next to Detect must fit with both controls and the
     // scroll view present. Use a synthetic result without accessing HID.
     func deviceLabel(_ view:NSView) -> NSTextField? {
@@ -729,7 +798,7 @@ do {
     window.displayIfNeeded()
     precondition(details.bounds.height > 20 && !details.visibleRect.isEmpty)
     content.cacheDisplay(in:content.bounds,to:bitmap)
-    try bitmap.representation(using:.png,properties:[:])!.write(to:URL(fileURLWithPath:"mac-handoff-detection.png"))
+    try bitmap.previewPNG().write(to:URL(fileURLWithPath:"mac-handoff-detection.png"))
 }
 settings.show(section:.link)
 content.layoutSubtreeIfNeeded()
@@ -771,13 +840,24 @@ Permissions.inputChecked = { observedAccess.append($0.canListen) }
 let inputSettings = guideButtons.first { $0.identifier?.rawValue == Permissions.Pane.input.rawValue }!
 Permissions.previewAccess = .init(policy: .unknown, canListen: false)
 inputSettings.performClick(nil)
-Permissions.previewAccess = .init(policy: .denied, canListen: false)
-precondition(Permissions.refreshIfVisible())
 precondition(visibleLabels(privacy).contains { $0.contains("若列表中没有应用") })
+Permissions.previewAccess = .init(policy: .denied, canListen: false)
+// Reactivating OrbitHub after declining must be enough to leave the
+// waiting state. The manual recheck remains independently effective.
+precondition(Permissions.refreshIfVisible())
+let repairButton = allButtons(privacy).first { $0.title == "重新授权…" }!
+precondition(!repairButton.isHidden && visibleLabels(privacy).contains { $0.contains("重新授权") })
+Permissions.previewInstalled = false
+precondition(Permissions.refreshIfVisible() && repairButton.isHidden && restartButton.isHidden)
+precondition(visibleLabels(privacy).contains { $0.contains("拖入「应用程序」") })
+Permissions.previewInstalled = true
+Permissions.previewAccess = .init(policy: .unknown, canListen: false)
+inputSettings.performClick(nil)
+precondition(visibleLabels(privacy).contains { $0.contains("若列表中没有应用") })
+Permissions.previewAccess = .init(policy: .denied, canListen: false)
 recheckButton.performClick(nil)
 precondition(observedAccess.last == false && visibleLabels(privacy).contains("访问受限"))
 privacy.layoutSubtreeIfNeeded()
-let repairButton = allButtons(privacy).first { $0.title == "重新授权…" }!
 precondition(!repairButton.isHidden && visibleLabels(privacy).contains { $0.contains("重新授权") })
 precondition(visibleLabels(privacy).contains { $0.contains("复查可检测的权限") && $0.hasPrefix("已于") })
 Permissions.previewAccess = .init(policy: .granted, canListen: true)
@@ -822,7 +902,7 @@ for (dark, policy, canListen, filename) in [
     }
     let guidePreview = privacy.bitmapImageRepForCachingDisplay(in: privacy.bounds)!
     privacy.cacheDisplay(in: privacy.bounds, to: guidePreview)
-    try guidePreview.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: filename))
+    try guidePreview.previewPNG().write(to: URL(fileURLWithPath: filename))
 }
 guideButtons.first { $0.title == "完成" }!.performClick(nil)
 precondition(!guide.isVisible && !Permissions.reopenIfVisible() && !Permissions.refreshIfVisible())
@@ -938,7 +1018,7 @@ let buttons = pill.subviews.compactMap { $0 as? NSButton }
 precondition(buttons.map { $0.title } == ["取消", "发送"])
 let promptBitmap = pill.bitmapImageRepForCachingDisplay(in: pill.bounds)!
 pill.cacheDisplay(in: pill.bounds, to: promptBitmap)
-try promptBitmap.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath:"mac-file-confirm.png"))
+try promptBitmap.previewPNG().write(to: URL(fileURLWithPath:"mac-file-confirm.png"))
 buttons[0].performClick(nil)
 precondition(answers == [false] && hudWindow.ignoresMouseEvents && pill.subviews.isEmpty)
 hud.confirm(token: 6, count: 32, bytes: 2 * 1024 * 1024 * 1024) { answers.append($0) }
@@ -983,6 +1063,6 @@ for enlarged in [false,true] {
     }
     NSGraphicsContext.restoreGraphicsState()
     let filename = enlarged ? "mac-clipboard-wide.png" : "mac-clipboard.png"
-    try rep.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: filename))
+    try rep.previewPNG().write(to: URL(fileURLWithPath: filename))
 }
 print("Clipboard HUD phases, progress, quiet text, stale callbacks and non-activating panel passed.")

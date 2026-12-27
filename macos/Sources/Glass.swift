@@ -289,6 +289,11 @@ final class SettingsTabs: NSView {
         if next != hover { hover = next; needsDisplay = true }
     }
     override func mouseExited(with event:NSEvent) { hover = -1; needsDisplay = true }
+    func finishSelectionAnimation() {
+        clock.stop()
+        position = CGFloat(selected)
+        needsDisplay = true
+    }
     func select(_ index:Int,animate:Bool = true) {
         guard items.indices.contains(index) else { return }
         // Keep keyboard focus with the group when a click or a deep link
@@ -309,13 +314,14 @@ final class SettingsTabs: NSView {
         }
         clock.stop()
         needsDisplay = true
-        guard animate, SettingsTheme.glass.motion, position != CGFloat(index), window != nil else {
+        guard animate, SettingsTheme.glass.motion, position != CGFloat(index), window?.isVisible == true else {
             position = CGFloat(index)
             return
         }
         let start = position, began = CACurrentMediaTime()
         clock.start(on:self) { [weak self] time in
             guard let self else { return }
+            guard SettingsTheme.glass.motion else { self.finishSelectionAnimation(); return }
             self.position = self.selectionPosition(from:start,elapsed:time-began)
             if self.position == CGFloat(self.selected) { self.clock.stop() }
             self.needsDisplay = true

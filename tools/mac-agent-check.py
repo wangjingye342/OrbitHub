@@ -59,6 +59,14 @@ def columns(db, table):
     return {row[0] for row in db.execute("SELECT name FROM pragma_table_info(?)", (table,))}
 
 
+def read_error(error, fallback):
+    # Older SQLite builds can reject JSON expression indexes when the schema
+    # is untrusted. Never print the raw error, which may include private names.
+    if isinstance(error, sqlite3.DatabaseError) and "unsafe use of json_extract()" in str(error).lower():
+        return "当前 Python 的 SQLite 安全检查拒绝了 JSON 表达式，可尝试 /usr/bin/python3 -B tools/mac-agent-check.py"
+    return fallback
+
+
 def inspect(home, source, now):
     label, relative, table = source
     path = home
@@ -105,8 +113,8 @@ def inspect(home, source, now):
                 if not {"last_user_input_step_index", "last_user_input_time"} & fields:
                     return prefix + "缺少输入轮次字段", None
         return prefix + "结构兼容", (path, fields)
-    except (OSError, ValueError, sqlite3.Error):
-        return label + " · 快照不可读或格式不兼容", None
+    except (OSError, ValueError, sqlite3.Error) as error:
+        return label + " · " + read_error(error, "快照不可读或格式不兼容"), None
 
 
 def counts(db, query, metrics, params):
@@ -116,14 +124,23 @@ def counts(db, query, metrics, params):
     return " · ".join(label + " " + str(value) for (label, _), value in zip(metrics, values))
 
 
+def epoch_seconds(expression):
+    # Mirror the native reader for numeric text and second/ms/us/ns timestamps.
+    stamp = f"cast({expression} AS INTEGER)"
+    return f"""CASE
+        WHEN {stamp}>100000000000000000 THEN {stamp}/1000000000
+        WHEN {stamp}>100000000000000 THEN {stamp}/1000000
+        WHEN {stamp}>100000000000 THEN {stamp}/1000
+        ELSE {stamp} END"""
+
+
 def codex(db, fields, state, params):
     # Match the source reader's time units. Count recent starts separately
     # when a client has not provided a completion timestamp yet.
     root = "coalesce(h.root_turn_id,'')" if "root_turn_id" in fields else "''"
     ended = "h.rollout_end_ordinal IS NOT NULL" if "rollout_end_ordinal" in fields else "0"
     start = "h.started_at" if "started_at" in fields else "NULL"
-    timestamp = "coalesce(h.completed_at," + start + ")"
-    when = "(CASE WHEN " + timestamp + ">100000000000 THEN " + timestamp + "/1000 ELSE " + timestamp + " END)"
+    when = epoch_seconds(f"coalesce(h.completed_at,{start})")
     metrics = [
         ("完成", "h.status='completed' AND h.completed_at IS NOT NULL"),
         ("失败", "h.status='failed' AND h.completed_at IS NOT NULL"),
@@ -170,14 +187,12 @@ def gravity(db, fields, params):
         WITH rows AS (
           SELECT coalesce(strftime('%s',last_modified_time),last_modified_time) AS stamp,
                  status, coalesce(killed,0) AS stopped, coalesce(not_fully_idle,0) AS busy,
-                 ({root_test}) AS main, ({step} IS NULL AND {entered} IS NULL) AS no_step
+                 ({root_test}) AS main,
+                 ((nullif({step},'') IS NULL OR cast({step} AS INTEGER)<0)
+                    AND coalesce(cast({entered} AS INTEGER),0)<=0) AS no_step
           FROM conversation_summaries
         )
-        SELECT {{metrics}} FROM rows WHERE CASE
-          WHEN cast(stamp AS INTEGER)>100000000000000000 THEN cast(stamp AS INTEGER)/1000000000
-          WHEN cast(stamp AS INTEGER)>100000000000000 THEN cast(stamp AS INTEGER)/1000000
-          WHEN cast(stamp AS INTEGER)>100000000000 THEN cast(stamp AS INTEGER)/1000
-          ELSE cast(stamp AS INTEGER) END BETWEEN ? AND ?
+        SELECT {{metrics}} FROM rows WHERE {epoch_seconds("stamp")} BETWEEN ? AND ?
     """
     metrics = [
         ("主会话", "main"),
@@ -215,8 +230,8 @@ def report(home, minutes=None):
                 params = (now - minutes * 60, now + 5)
                 result = codex(db, fields, found[1], params) if not i else gravity(db, fields, params)
             print(SOURCES[i][0] + " · " + result)
-        except (OSError, ValueError, sqlite3.Error):
-            print(SOURCES[i][0] + " · 汇总不可用或超出扫描预算")
+        except (OSError, ValueError, sqlite3.Error) as error:
+            print(SOURCES[i][0] + " · " + read_error(error, "汇总不可用或超出扫描预算"))
 
 
 def main(args):

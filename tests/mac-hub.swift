@@ -145,7 +145,7 @@ do {
     editView.layoutSubtreeIfNeeded()
     let editorPNG = editView.bitmapImageRepForCachingDisplay(in:editView.bounds)!
     editView.cacheDisplay(in:editView.bounds,to:editorPNG)
-    try editorPNG.representation(using:.png,properties:[:])!.write(to:URL(fileURLWithPath:"mac-hub-editor.png"))
+    try editorPNG.previewPNG().write(to:URL(fileURLWithPath:"mac-hub-editor.png"))
     prefs.showMenu = false
     precondition(!prefs.needsIcon(hotKeyAvailable: true, hasTrigger: true))
     precondition(prefs.needsIcon(hotKeyAvailable: false, hasTrigger: true))
@@ -691,6 +691,28 @@ do {
     precondition(narrowView.containsTrigger(triggerEdge,mode:.automatic,size:.extraLarge))
     precondition(!narrowView.containsTrigger(triggerEdge,mode:.automatic,size:.standard))
     precondition(abs(wideView.bounds.width - builtIn.window.width) < 0.01 && wideView.frame.size == external.window.size)
+    if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+        // Only the Orbit mark and divider occupy the header on a flat
+        // screen. The cropped bitmap must retain the full canvas scale.
+        for anchor in [external,retina,tiny,builtIn] {
+            let view = HubSurface(anchor:anchor)
+            view.progress = 0
+            view.prepareReveal()
+            let images = view.previewRevealImages
+            precondition(images.count == 2 && images[0].size == view.bounds.size)
+            precondition(images[0].representations.first!.pixelsWide == Int(ceil(view.frame.width)))
+            let header = images[1]
+            if anchor.camera == nil {
+                let divider = HubRail.shoulder + HubRail.leading
+                precondition(header.size.width >= divider && header.size.width < divider+3)
+                let pixels = header.representations.first!.pixelsWide
+                let pitch = CGFloat(images[0].representations.first!.pixelsWide)/view.bounds.width
+                precondition(abs(CGFloat(pixels)/header.size.width-pitch) < 0.000001)
+            } else { precondition(header.size == view.bounds.size) }
+            view.progress = 1
+            precondition(view.previewRevealImages.isEmpty)
+        }
+    }
     precondition(external.hit(NSPoint(x: -1280,y: 969), mode: .automatic))
     precondition(external.hit(NSPoint(x: -1280,y: 970), mode: .automatic))
     precondition(!external.hit(NSPoint(x: -1280,y: 969), mode: .notch))
@@ -906,7 +928,7 @@ do {
             }
             return colors.max { $0.greenComponent < $1.greenComponent }!
         }
-        try capture.representation(using: .png, properties: [:])!.write(
+        try capture.previewPNG().write(
             to: URL(fileURLWithPath: "mac-hub-" + state + ".png"))
     }
     func mouseButton(_ view: HubSurface, _ type: NSEvent.EventType, _ x: CGFloat, _ y: CGFloat,
@@ -971,15 +993,48 @@ do {
     precondition(lamps[10].greenComponent < 0.4)
     hover(hubView,CGFloat(voiceCenter),keyY)
     try renderHub("voice-off")
-    precondition(hubView.hoverHint == "开启智能体语音播报")
+    precondition(hubView.hoverHint == "开启智能体语音播报 · 音量 100% · 滚轮调节" && hubView.volumeFill == nil)
+    let voicePoint = NSPoint(x:CGFloat(voiceCenter),y:keyY)
+    var volumes = [Int]()
+    hubView.onVoiceVolume = { volumes.append($0) }
+    // Wheel adjustments leave the master switch untouched, even while off.
+    hubView.wheel(at:voicePoint,x:0,y:-2,precise:false,timestamp:1)
+    precondition(volumes == [95] && !hubView.snapshot.voiceEnabled)
     let voiceClicks = picked.count
     click(hubView,CGFloat(voiceCenter),keyY)
-    precondition(picked.count == voiceClicks + 1 && picked.last == .voice)
+    precondition(picked.count == voiceClicks + 1 && picked.last == .voice && hubView.volumeFill == nil)
     hubView.snapshot.voiceEnabled = true
     try renderHub("voice-on")
-    precondition(hubView.hoverHint == "关闭智能体语音播报")
+    precondition(hubView.hoverHint == "关闭智能体语音播报 · 音量 95% · 滚轮调节")
     precondition(lamps[10].greenComponent > 0.65 && lamps[10].greenComponent > lamps[10].blueComponent)
     precondition(zip(keyShades,initialShades).allSatisfy { abs($0.0-$0.1) < 0.02 })
+    hubView.wheel(at:voicePoint,x:0,y:-1,precise:false,inverted:true,timestamp:2)
+    hubView.wheel(at:voicePoint,x:0,y:1,precise:false,timestamp:2.1)
+    try renderHub("voice-volume-100")
+    precondition(volumes == [95,100] && hubView.volumeFill == 1)
+    hubView.wheel(at:voicePoint,x:0,y:-1,precise:true,phase:.began,timestamp:3)
+    hubView.wheel(at:voicePoint,x:0,y:-2,precise:true,phase:.changed,timestamp:3.1)
+    precondition(volumes.last == 99)
+    hubView.wheel(at:voicePoint,x:0,y:-111,precise:true,phase:.changed,timestamp:3.2)
+    hubView.wheel(at:voicePoint,x:0,y:0,precise:true,phase:.ended,timestamp:3.3)
+    hubView.wheel(at:voicePoint,x:0,y:-240,precise:true,momentum:.changed,timestamp:3.4)
+    try renderHub("voice-volume-62")
+    precondition(volumes == [95,100,99,62] && hubView.volumeFill == 0.62)
+    precondition(hubView.snapshot.voiceEnabled && hubView.shelfStart == nil)
+    precondition(hubView.action(at:voicePoint) == .voice)
+    precondition(hubView.contextActions(at:voicePoint).contains { $0.action == .preferences(.general) })
+    hover(hubView,711,keyY)
+    precondition(hubView.volumeFill == nil)
+    hover(hubView,voicePoint.x,keyY)
+    precondition(hubView.volumeFill == nil)
+    hubView.wheel(at:voicePoint,x:0,y:-450,precise:true,timestamp:4)
+    hubView.wheel(at:voicePoint,x:0,y:-1,precise:false,timestamp:4.1)
+    try renderHub("voice-volume-0")
+    precondition(volumes == [95,100,99,62,0] && hubView.volumeFill == 0 && hubView.snapshot.voiceEnabled)
+    hubView.expirePreviewVolume()
+    try renderHub("voice-volume-restored")
+    precondition(hubView.volumeFill == nil && hubView.hoverHint == "关闭智能体语音播报 · 已静音 · 滚轮调节")
+    precondition(lamps[10].greenComponent > 0.65 && picked.count == voiceClicks + 1)
     mouseButton(hubView,.leftMouseDown,CGFloat(voiceCenter),keyY)
     mouseButton(hubView,.leftMouseUp,711,keyY)
     precondition(picked.count == voiceClicks + 1)
@@ -1235,7 +1290,7 @@ do {
             view.layoutSubtreeIfNeeded()
             let bitmap = view.bitmapImageRepForCachingDisplay(in:view.bounds)!
             view.cacheDisplay(in:view.bounds,to:bitmap)
-            try bitmap.representation(using:.png,properties:[:])!.write(
+            try bitmap.previewPNG().write(
                 to:URL(fileURLWithPath:"mac-hub-" + suffix + ".png"))
         }
     }
@@ -1252,6 +1307,33 @@ do {
         try render("small-voice")
         precondition(view.offset == 224)
         precondition(view.action(at:NSPoint(x:554,y:HubRail.center)) == .voice)
+        let key = NSPoint(x:554,y:HubRail.center)
+        view.wheel(at:key,x:0,y:-1,precise:false,timestamp:5)
+        precondition(view.snapshot.voiceVolume == 95 && view.offset == 224)
+        view.wheel(at:key,x:0,y:30,precise:true,momentum:.changed,timestamp:5.1)
+        precondition(view.snapshot.voiceVolume == 95 && view.offset == 224)
+        view.snapshot.voiceVolume = 60
+        precondition(view.volumeFill == 0.6)
+        view.wheel(at:key,x:0,y:-2,precise:true,phase:.began,timestamp:5.2)
+        view.wheel(at:key,x:0,y:1,precise:false,timestamp:5.3)
+        precondition(view.snapshot.voiceVolume == 65 && view.offset == 224)
+        view.snapshot.voiceVolume = 95
+        // Horizontal navigation stays with the strip even as the axis changes.
+        view.wheel(at:key,x:8,y:-1,precise:true,phase:.began,timestamp:6)
+        view.wheel(at:key,x:0,y:8,precise:true,phase:.changed,timestamp:6.1)
+        precondition(view.snapshot.voiceVolume == 95 && view.offset == 208 && view.volumeFill == nil)
+        view.settleScroll(animated:false)
+        view.wheel(at:NSPoint(x:100,y:HubRail.center),x:0,y:1,precise:false,timestamp:7)
+        precondition(view.snapshot.voiceVolume == 95 && view.offset < 224)
+        // Changing ports while a gesture is settling cancels the old snap
+        // timer. A stale reference must not block future wheel adjustments.
+        view.scroll(horizontal:-300,vertical:0,precise:true)
+        view.snapshot.model.inputs = Array(data.model.inputs.prefix(3))
+        try render("small-resized")
+        let newKey = (0..<Int(view.bounds.width)).map { NSPoint(x:$0,y:Int(HubRail.center)) }
+            .first { view.action(at:$0) == .voice }!
+        view.wheel(at:newKey,x:0,y:-1,precise:false,timestamp:8)
+        precondition(view.snapshot.voiceVolume == 90)
     }
     // One-port and four-port displays have different wheel stops. At rest
     // a clipped shelf exposes only complete file cells and reachable arrows.

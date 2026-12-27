@@ -145,6 +145,7 @@ enum Permissions {
 
     #if HUB_PREVIEW
     static var previewAccess = InputAccess(policy: .granted, canListen: false)
+    static var previewInstalled = true
     #endif
     static var inputAccess: InputAccess {
         #if HUB_PREVIEW
@@ -332,7 +333,7 @@ enum Permissions {
 
     static func refreshIfVisible() -> Bool {
         guard panel.isVisible else { return false }
-        panel.refresh()
+        panel.refresh(recheck: true)
         return true
     }
 
@@ -379,7 +380,7 @@ enum Permissions {
 
         override func becomeKey() {
             super.becomeKey()
-            if !labels.isEmpty { refresh() }
+            if !labels.isEmpty { refresh(recheck: true) }
         }
 
         override func close() {
@@ -437,13 +438,14 @@ enum Permissions {
         private let restart = NSButton(title: "重启复查…", target: nil, action: nil)
         private let repair = NSButton(title: "重新授权…", target: nil, action: nil)
 
-        func refresh(manual: Bool = false) {
+        func refresh(recheck: Bool = false) {
             let input = Permissions.inputAccess
             lastCheck = input
             // A declined prompt can leave the panel waiting indefinitely.
-            // On explicit recheck, show the existing repair action again.
-            // Never reset or request anything as part of this read.
-            if manual && input.canRepair { waitingForConsent = false }
+            // Returning from System Settings and explicit rechecks may
+            // reveal the repair action. A background poll must not assume
+            // a pending prompt was dismissed. Neither path requests access.
+            if recheck && input.canRepair { waitingForConsent = false }
             if input.policy == .granted {
                 Permissions.resetFailed = false
                 waitingForConsent = false
@@ -457,7 +459,7 @@ enum Permissions {
                     restricted: blocked.contains(pane), supported: pane.hasSettings))
             }
             #if HUB_PREVIEW
-            let installed = true
+            let installed = Permissions.previewInstalled
             #else
             let installed = Permissions.installed
             #endif
@@ -475,7 +477,7 @@ enum Permissions {
         }
 
         @objc private func recheck() {
-            refresh(manual: true)
+            refresh(recheck: true)
             let time = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
             caption.stringValue = "已于 \(time) 复查可检测的权限。"
             NSAccessibility.post(element: caption, notification: .valueChanged)

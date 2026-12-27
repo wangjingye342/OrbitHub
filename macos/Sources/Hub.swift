@@ -860,6 +860,7 @@ struct HubSnapshot {
     var canEnable = false
     var enabled: Int32 = 0
     var voiceEnabled = false
+    var voiceVolume = 100
 
     // The local type belongs in the header hint only. It must never
     // influence the appearance or availability of a sync preference.
@@ -1033,15 +1034,93 @@ final class HubFrameClock: NSObject {
         private var previous: CFTimeInterval = 0
         init(_ draw: @escaping (CFTimeInterval) -> Void) { self.draw = draw }
         @objc func tick(_ sender: AnyObject) {
-            let now = CACurrentMediaTime()
-            var target = now
             if #available(macOS 14.0, *), let link = sender as? CADisplayLink {
-                target = link.targetTimestamp
-            }
-            previous = HubFrameClock.frameTime(now: now, target: target, previous: previous)
+                frame(link.targetTimestamp)
+            } else { frame(CACurrentMediaTime()) }
+        }
+        func frame(_ target: CFTimeInterval) {
+            previous = HubFrameClock.frameTime(now:CACurrentMediaTime(), target:target, previous:previous)
             draw(previous)
         }
     }
+
+    // On mixed-refresh desktops AppKit can pace the main run loop's
+    // display link at 60 Hz even for a 160 Hz external screen. Observe
+    // only the display timestamps off-main. Keep at most one pending draw.
+    @available(macOS 14.0, *)
+    private final class FastFrames: NSObject, @unchecked Sendable {
+        private let lock = NSLock()
+        private var loop: CFRunLoop?
+        private var stopped = false
+        private var pending: CFTimeInterval?
+        // The view and relay are accessed only from main. The link is
+        // configured before thread startup and invalidated on its own loop.
+        private weak var view: NSView?
+        private let relay: Relay
+        private var link: CADisplayLink!
+
+        init(_ view: NSView, _ relay: Relay, range: CAFrameRateRange) {
+            self.view = view
+            self.relay = relay
+            super.init()
+            link = view.displayLink(target:self,selector:#selector(tick(_:)))
+            link.preferredFrameRateRange = range
+        }
+        func start() {
+            let thread = Thread { [self] in
+                autoreleasepool {
+                    lock.lock()
+                    loop = CFRunLoopGetCurrent()
+                    let cancelled = stopped
+                    lock.unlock()
+                    if !cancelled {
+                        link.add(to:.current,forMode:.default)
+                        CFRunLoopRun()
+                    }
+                    link.invalidate()
+                    link = nil
+                    lock.lock()
+                    loop = nil
+                    lock.unlock()
+                }
+            }
+            thread.name = "OrbitHub.frames"
+            thread.qualityOfService = .userInteractive
+            thread.start()
+        }
+        func stop() {
+            lock.lock()
+            stopped = true
+            let running = loop
+            lock.unlock()
+            if let running {
+                // Works even if cancellation races the first run-loop entry.
+                CFRunLoopPerformBlock(running,CFRunLoopMode.defaultMode.rawValue) {
+                    CFRunLoopStop(CFRunLoopGetCurrent())
+                }
+                CFRunLoopWakeUp(running)
+            }
+        }
+        @objc private func tick(_ link: CADisplayLink) {
+            lock.lock()
+            let submit = pending == nil && !stopped
+            pending = link.targetTimestamp
+            lock.unlock()
+            if submit { DispatchQueue.main.async { [weak self] in self?.deliver() } }
+        }
+        private func deliver() {
+            lock.lock()
+            let time = stopped ? nil : pending
+            pending = nil
+            lock.unlock()
+            guard let time, let view else { return }
+            relay.frame(time)
+            // A layer-backed child can have pending work even when its
+            // enclosing window reports no damage. Flush only this view.
+            if view.window?.isVisible == true { view.displayIfNeeded() }
+        }
+    }
+
     private var invalidate: (() -> Void)?
     var isRunning: Bool { invalidate != nil }
     static func interval(for rate: Int) -> TimeInterval {
@@ -1057,6 +1136,14 @@ final class HubFrameClock: NSObject {
         let relay = Relay(draw)
         let rate = view.window?.screen?.maximumFramesPerSecond ?? 0
         if #available(macOS 14.0, *) {
+            if rate > 60, view.window?.isVisible == true, !ProcessInfo.processInfo.isLowPowerModeEnabled,
+               ProcessInfo.processInfo.thermalState.rawValue < ProcessInfo.ThermalState.serious.rawValue {
+                let peak = Float(rate)
+                let frames = FastFrames(view,relay,range:CAFrameRateRange(minimum:60,maximum:peak,preferred:peak))
+                invalidate = { frames.stop() }
+                frames.start()
+                return
+            }
             let link = view.displayLink(target: relay, selector: #selector(Relay.tick(_:)))
             // Prefer the host screen's full cadence for these short transitions.
             // Leave room for variable refresh and the system's power policy.
@@ -1286,6 +1373,12 @@ final class HubSurface: NSView, NSDraggingSource {
     private var pressure: CGFloat = 0
     private var keyLevels = [ClipboardKind: CGFloat]()
     private var voiceLevel: CGFloat?
+    private var volumeTimer: Timer?
+    private var volumeGesture: Bool?
+    private var volumeRemainder: CGFloat = 0
+    private var volumeRipple: CGFloat = 0
+    private(set) var volumeFill: CGFloat?
+    var onVoiceVolume: ((Int) -> Void)?
     private var ports = [HubPort]()
     private var monitorKey = ""
     private var sourceLevels = [UInt16:CGFloat]()
@@ -1327,8 +1420,21 @@ final class HubSurface: NSView, NSDraggingSource {
             if oldValue.enabled != snapshot.enabled { animateKeyLevels(from: oldValue.enabled) }
             let voiceChanged = oldValue.voiceEnabled != snapshot.voiceEnabled
             if voiceChanged {
+                hideVolume()
                 if pressed?.action == .voice { pressed = nil }
                 animateVoice(from: oldValue.voiceEnabled)
+            }
+            if oldValue.voiceVolume != snapshot.voiceVolume {
+                // A settings slider and the wheel can update the same value.
+                // Keep a visible level in sync without opening it from Settings.
+                if let start = volumeFill {
+                    let target = CGFloat(snapshot.voiceVolume)/100
+                    animate(.volume,for:0.34) { [weak self] t in
+                        self?.volumeFill = start + (target-start)*HubMotion.easeOut(min(1,t*2.5))
+                        self?.volumeRipple = sin(t*2*CGFloat.pi)*(1-t)*2.4
+                    }
+                }
+                needsDisplay = true
             }
             // The model poll is independent of the frame clock. Refreshing
             // an unchanged snapshot must not repaint a stationary toolbar.
@@ -1366,6 +1472,7 @@ final class HubSurface: NSView, NSDraggingSource {
             outline = nil
             let interactive = progress >= HubMotion.interactive
             if interactive != (oldValue >= HubMotion.interactive) {
+                if !interactive { hideVolume() }
                 revealImages.removeAll()
                 updateMask()
             }
@@ -1402,6 +1509,7 @@ final class HubSurface: NSView, NSDraggingSource {
             return
         }
         snapTimer?.invalidate()
+        snapTimer = nil
         transitions[.scroll] = nil
         let keepRight = old.maxScroll > 0 && offset == old.maxScroll
         var next = keepRight ? layout.maxScroll : mi_hub_snap(layout,offset)
@@ -1430,6 +1538,7 @@ final class HubSurface: NSView, NSDraggingSource {
     }
 
     private func applyGeometry(_ newAnchor: HubAnchor) {
+        hideVolume()
         anchor = newAnchor
         let area = anchor.window
         if let panel = window as? HubPanel {
@@ -1452,7 +1561,7 @@ final class HubSurface: NSView, NSDraggingSource {
 
     // All simultaneous transitions share one frame, one clock read and one
     // invalidation. A new target replaces the pending track in-place.
-    private enum Track: CaseIterable { case reveal, resize, scroll, hover, release, source, levels, voice, page }
+    private enum Track: CaseIterable { case reveal, resize, scroll, hover, release, source, levels, voice, volume, page }
     private struct Transition {
         let began: CFTimeInterval
         let duration: TimeInterval
@@ -1485,6 +1594,8 @@ final class HubSurface: NSView, NSDraggingSource {
     }
     fileprivate func stopAnimations() {
         snapTimer?.invalidate()
+        snapTimer = nil
+        hideVolume()
         transitions.removeAll()
         revealImages.removeAll()
         clock.stop()
@@ -1583,6 +1694,7 @@ final class HubSurface: NSView, NSDraggingSource {
         let next = hit(viewport) ? (0..<slotCount).first { hit(section($0)) } : nil
         let orbit = hit(markRect)
         let action = pointer.flatMap { self.action(at: $0) }
+        if action != .voice { hideVolume() }
         let changed = action != hotAction
         guard next != hovered || orbit != overOrbit || changed else { return }
         needsDisplay = true
@@ -1652,6 +1764,7 @@ final class HubSurface: NSView, NSDraggingSource {
     }
     override func mouseDown(with event: NSEvent) {
         guard !resizing else { return }
+        hideVolume()
         if event.modifierFlags.contains(.control) { rightMouseDown(with:event); return }
         let p = convert(event.locationInWindow, from: nil)
         keyboardIndex = nil
@@ -1744,6 +1857,7 @@ final class HubSurface: NSView, NSDraggingSource {
         guard !trackingMenu, !isDragging, !resizing, progress >= HubMotion.interactive else { return }
         let commands = contextActions(at:point)
         guard !commands.isEmpty else { return }
+        hideVolume()
         let menu = SettingsTheme.menu()
         menu.font = NSFont.menuFont(ofSize:12)
         let originalDisplay = snapshot.model
@@ -1788,6 +1902,7 @@ final class HubSurface: NSView, NSDraggingSource {
     }
     private func setOffset(_ value: Double) {
         guard value != offset else { return }
+        hideVolume()
         offset = value
         pressed = nil
         updateHover()
@@ -1825,8 +1940,8 @@ final class HubSurface: NSView, NSDraggingSource {
         snapTimer = timer
         RunLoop.main.add(timer, forMode: .common)
     }
-    // The whole strip owns both axes. Only when every module already
-    // fits does the same gesture page through the visible file shelf.
+    // Outside the voice key the strip owns both axes. Once every module
+    // fits, the same gesture pages through the visible file shelf.
     func scrollShelf(delta: CGFloat, timestamp: TimeInterval) {
         guard geometry.maxScroll == 0, shelfIndex >= 0, !isDragging,
               delta != 0, timestamp-lastPageTurn > 0.32 else { return }
@@ -1845,15 +1960,81 @@ final class HubSurface: NSView, NSDraggingSource {
         needsDisplay = true
     }
     override func scrollWheel(with event: NSEvent) {
-        guard !resizing, progress >= HubMotion.interactive else { return }
-        let x = event.scrollingDeltaX, y = event.scrollingDeltaY
+        wheel(at:convert(event.locationInWindow,from:nil),x:event.scrollingDeltaX,y:event.scrollingDeltaY,
+              precise:event.hasPreciseScrollingDeltas,phase:event.phase,momentum:event.momentumPhase,
+              inverted:event.isDirectionInvertedFromDevice,timestamp:event.timestamp)
+    }
+
+    func wheel(at point:NSPoint, x:CGFloat, y:CGFloat, precise:Bool, phase:NSEvent.Phase = [],
+               momentum:NSEvent.Phase = [], inverted:Bool = false, timestamp:TimeInterval) {
+        guard !resizing, !isDragging, !trackingMenu, progress >= HubMotion.interactive else { return }
+        // Lock a trackpad gesture to its first moving axis and target. A
+        // strip scrolling underneath the pointer cannot become a volume dial.
+        let overVoice = action(at:point) == .voice && pressed == nil && transitions[.scroll] == nil && snapTimer == nil
+        if momentum.isEmpty {
+            if phase.contains(.began) || phase.contains(.mayBegin) {
+                volumeGesture = nil
+                volumeRemainder = 0
+            }
+            if phase.contains(.cancelled) || phase.contains(.ended) { return }
+            guard x != 0 || y != 0 else { return }
+            if phase.isEmpty || volumeGesture == nil { volumeGesture = overVoice && abs(y) > abs(x) }
+            if volumeGesture == true {
+                guard overVoice else { hideVolume(); return }
+                guard abs(y) > abs(x) else { return }
+                pointer = point
+                let delta = inverted ? -y : y
+                // A physical notch is one step regardless of wheel acceleration.
+                // High-resolution devices accumulate fractions of a percentage.
+                if precise { volumeRemainder += delta/3 }
+                else { volumeRemainder = delta > 0 ? 5 : -5 }
+                let step = Int(max(-100,min(100,volumeRemainder)))
+                volumeRemainder -= CGFloat(step)
+                adjustVolume(by:step)
+                return
+            }
+            hideVolume()
+        } else if volumeGesture == true { return }
         if geometry.maxScroll == 0 {
-            guard event.momentumPhase.isEmpty else { return }
-            scrollShelf(delta:abs(x)>abs(y) ? x : y, timestamp:event.timestamp)
+            guard momentum.isEmpty else { return }
+            scrollShelf(delta:abs(x)>abs(y) ? x : y, timestamp:timestamp)
             return
         }
-        scroll(horizontal:x, vertical:y, precise:event.hasPreciseScrollingDeltas)
+        scroll(horizontal:x, vertical:y, precise:precise)
     }
+
+    private func adjustVolume(by step:Int) {
+        let old = snapshot.voiceVolume
+        let next = max(0,min(100,old + step))
+        if (next == 0 && volumeRemainder < 0) || (next == 100 && volumeRemainder > 0) {
+            volumeRemainder = 0
+        }
+        if volumeFill == nil { volumeFill = CGFloat(old)/100; needsDisplay = true }
+        if old != next {
+            snapshot.voiceVolume = next
+            onVoiceVolume?(next)
+        }
+        volumeTimer?.invalidate()
+        let timer = Timer(timeInterval:1.2,repeats:false) { [weak self] _ in self?.hideVolume() }
+        volumeTimer = timer
+        RunLoop.main.add(timer,forMode:.common)
+    }
+
+    private func hideVolume() {
+        guard volumeFill != nil else { return }
+        volumeTimer?.invalidate()
+        volumeTimer = nil
+        volumeFill = nil
+        volumeRemainder = 0
+        volumeRipple = 0
+        transitions[.volume] = nil
+        if transitions.isEmpty { clock.stop() }
+        needsDisplay = true
+    }
+
+    #if HUB_PREVIEW
+    func expirePreviewVolume() { volumeTimer?.fire() }
+    #endif
     private func focus(_ index: Int32, animated: Bool = true) {
         keyboardIndex = index
         keyboardAction = index == -1 ? .settings : nil
@@ -2097,8 +2278,8 @@ final class HubSurface: NSView, NSDraggingSource {
     // refreshes on a 160 Hz display.
     func prepareReveal() {
         guard progress == 0, g.motion, !isDragging else { return }
-        revealImages[.body] = snapshotGroup { drawOverview() }
-        revealImages[.header] = snapshotGroup { drawHeader() }
+        revealImages[.body] = snapshotGroup(.body) { drawOverview() }
+        revealImages[.header] = snapshotGroup(.header) { drawHeader() }
         targets.removeAll(keepingCapacity:true)
         hoverHint = nil
         floatingHint = nil
@@ -2114,30 +2295,47 @@ final class HubSurface: NSView, NSDraggingSource {
     // Render each group once at the actual backing resolution, then discard
     // it before hit testing becomes live. No cached file or label survives
     // a model change, resize or window closure.
-    private func snapshotGroup(_ content: () -> Void) -> NSImage? {
+    private func snapshotGroup(_ group: RevealGroup, _ content: () -> Void) -> NSImage? {
         guard bounds.width > 0, bounds.height > 0 else { return nil }
         let scale = window?.backingScaleFactor ?? 1
-        let width = Int(ceil(frame.width * scale)), height = Int(ceil(frame.height * scale))
-        guard width > 0, height > 0, let rgb = CGColorSpace(name:CGColorSpace.sRGB),
+        let fullWidth = ceil(frame.width * scale)
+        guard fullWidth > 0 else { return nil }
+        // Without a camera, the header ends at the Orbit divider. Keep
+        // its original pixel pitch even on a scaled or narrow desktop.
+        let pitch = fullWidth/bounds.width
+        let crop = group == .header && camera == nil
+        let width = Int(crop ? min(fullWidth,ceil((viewport.minX+1)*pitch)) : fullWidth)
+        let height = Int(ceil(frame.height * scale))
+        let size = NSSize(width:crop ? CGFloat(width)/pitch : bounds.width,height:bounds.height)
+        // Match the window once, avoiding per-frame colour conversion.
+        let space = window?.colorSpace?.cgColorSpace
+        guard width > 0, height > 0, let rgb = space?.model == .rgb ? space : CGColorSpace(name:CGColorSpace.sRGB),
               let bitmap = CGContext(data:nil, width:width, height:height, bitsPerComponent:8,
                                      bytesPerRow:0, space:rgb,
-                                     bitmapInfo:CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+                                     bitmapInfo:CGBitmapInfo.byteOrder32Little.rawValue |
+                                         CGImageAlphaInfo.premultipliedFirst.rawValue) else { return nil }
         bitmap.translateBy(x:0,y:CGFloat(height))
-        bitmap.scaleBy(x:CGFloat(width)/bounds.width,y:-CGFloat(height)/bounds.height)
+        bitmap.scaleBy(x:pitch,y:-CGFloat(height)/bounds.height)
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = NSGraphicsContext(cgContext:bitmap,flipped:true)
         content()
         NSGraphicsContext.restoreGraphicsState()
         guard let image = bitmap.makeImage() else { return nil }
-        return NSImage(cgImage:image,size:bounds.size)
+        // NSImage(cgImage:size:) can round a fractional crop to a new
+        // point-sized raster. Preserve the original backing pixels.
+        let pixels = NSBitmapImageRep(cgImage:image)
+        pixels.size = size
+        let result = NSImage(size:size)
+        result.addRepresentation(pixels)
+        return result
     }
 
     private func drawGroup(_ group: RevealGroup, alpha: CGFloat, shift: CGFloat, content: () -> Void) {
         guard alpha > 0, let ctx = NSGraphicsContext.current?.cgContext else { return }
         if progress < HubMotion.interactive && !isDragging && !resizing {
-            if revealImages[group] == nil { revealImages[group] = snapshotGroup(content) }
+            if revealImages[group] == nil { revealImages[group] = snapshotGroup(group,content) }
             if let image = revealImages[group] {
-                image.draw(in:bounds.offsetBy(dx:0,dy:shift),from:.zero,operation:.sourceOver,
+                image.draw(in:NSRect(x:0,y:shift,width:image.size.width,height:image.size.height),from:.zero,operation:.sourceOver,
                            fraction:alpha,respectFlipped:true,hints:nil)
                 return
             }
@@ -2541,7 +2739,14 @@ final class HubSurface: NSView, NSDraggingSource {
         drawBoard(rect)
         let tile = HubRail.key(rect,index:0,count:1)
         let on = snapshot.voiceEnabled
-        target(tile,.voice,hint:(on ? "关闭" : "开启") + "智能体语音播报")
+        if let fill = volumeFill {
+            target(tile,.voice,hint:on ? "播报音量" : "播报音量 · 播报已关闭")
+            drawVolume(tile,fill:fill)
+            return
+        }
+        let action = (on ? "关闭" : "开启") + "智能体语音播报"
+        let levelHint = snapshot.voiceVolume == 0 ? "已静音" : "音量 \(snapshot.voiceVolume)%"
+        target(tile,.voice,hint:pointer == nil ? action : action + " · " + levelHint + " · 滚轮调节")
         let level = voiceLevel ?? (on ? 1 : 0)
         let color = 0x59d8b1
         let active = shade(0xd5dbe4,color,HubRail.clipTint)
@@ -2550,6 +2755,44 @@ final class HubSurface: NSView, NSDraggingSource {
         let face = glyphFrame(tile,.voice)
         HubVoiceGlyph.draw(at:HubRail.glyphCenter(face),scale:face.height/HubRail.keyHeight,level:level,ink:ink)
         lamp(tile,g.color(color),level:level,width:HubRail.lampWidth*0.5*(1+level))
+    }
+
+    private func drawVolume(_ tile:NSRect, fill:CGFloat) {
+        NSGraphicsContext.saveGraphicsState()
+        defer { NSGraphicsContext.restoreGraphicsState() }
+        let tank = tile.insetBy(dx:0.5,dy:0.5)
+        NSBezierPath(roundedRect:tank,xRadius:HubRail.keyRadius-0.5,yRadius:HubRail.keyRadius-0.5).addClip()
+        let text = "\(snapshot.voiceVolume)%" as NSString
+        let font = NSFont.monospacedDigitSystemFont(ofSize:13,weight:.semibold)
+        let size = text.size(withAttributes:[.font:font])
+        let origin = NSPoint(x:tile.midX-size.width/2,y:tile.midY-size.height/2)
+        func number(_ color:NSColor) { text.draw(at:origin,withAttributes:[.font:font,.foregroundColor:color]) }
+        number(g.color(0xecfff9))
+        guard fill > 0 else { return }
+        let y = tank.maxY-tank.height*fill
+        let amplitude = min(1,(1-fill)*14,fill*14)
+        let crest = (1.25+volumeRipple)*amplitude
+        let surface = NSBezierPath()
+        surface.move(to:NSPoint(x:tank.minX,y:y))
+        surface.curve(to:NSPoint(x:tank.maxX,y:y),
+                      controlPoint1:NSPoint(x:tank.minX+13,y:y-crest*3),
+                      controlPoint2:NSPoint(x:tank.maxX-13,y:y+crest*3))
+        let water = NSBezierPath()
+        water.append(surface)
+        water.line(to:NSPoint(x:tank.maxX,y:tank.maxY))
+        water.line(to:NSPoint(x:tank.minX,y:tank.maxY))
+        water.close()
+        water.addClip()
+        NSGradient(starting:g.color(0x85edcc),ending:g.color(0x45c6aa))?.draw(
+            from:NSPoint(x:tank.midX,y:y-3),to:NSPoint(x:tank.midX,y:tank.maxY),options:.drawsBeforeStartingLocation)
+        if fill < 1 {
+            surface.lineWidth = 1.8
+            g.color(0xe0fff6,0.62).setStroke()
+            surface.stroke()
+        }
+        // Paint the same glyphs through the water mask for contrast
+        // even when the surface passes through the middle of a digit.
+        number(g.color(0x0a3732))
     }
 
     private func drawClipboard(_ rect: NSRect) {
@@ -3134,6 +3377,7 @@ final class DesktopHub {
         onPresent()
         let surface = HubSurface(anchor: anchor)
         surface.onAction = { [weak self] action in self?.invoke(action) }
+        surface.onVoiceVolume = { value in AgentVoice.shared.update { $0.volume = value } }
         surface.onReentry = { [weak self] in
             guard let self, self.hoverActivated else { return }
             self.exitedAt = nil
@@ -3193,6 +3437,7 @@ final class DesktopHub {
         if surface.showsClipboard { data.currentClip = ImageClipboard.currentKind(on:.general) }
         data.enabled = ClipboardSync.mask
         data.voiceEnabled = AgentVoice.shared.preferences.enabled
+        data.voiceVolume = AgentVoice.shared.preferences.volume
         surface.snapshot = data
     }
 

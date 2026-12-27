@@ -30,7 +30,7 @@ struct AgentVoiceEvent: Codable, Equatable {
     }
     let agent: Agent
     let event: Kind
-    let title: String
+    private(set) var title: String
     let id: String
 
     init?(agent: String, event: String, title: String = "", id: String = "") {
@@ -48,6 +48,12 @@ struct AgentVoiceEvent: Codable, Equatable {
     func phrase(titles: Bool) -> String {
         let parts = titles && !title.isEmpty ? [agent.name, title, event.message] : [agent.name, event.message]
         return parts.joined(separator: "，")
+    }
+
+    func withoutTitle() -> Self {
+        var copy = self
+        copy.title = ""
+        return copy
     }
 
     static let hookLimit = 1024 * 1024
@@ -110,18 +116,24 @@ struct AgentVoicePreferences: Equatable {
     var titles = true
     var attention = true
     var automatic = false
+    // Preserve the old AVSpeechUtterance default on the first run after an update.
+    static let volumeKey = "AgentVoice.Volume"
+    var volume = 100
+    var speechVolume: Float { Float(min(100,max(0,volume))) / 100 }
     init() {}
     init(defaults: UserDefaults) {
         enabled = defaults.bool(forKey: "AgentVoice.Enabled")
         titles = !defaults.bool(forKey: "AgentVoice.HideTitles")
         attention = !defaults.bool(forKey: "AgentVoice.SkipAttention")
         automatic = defaults.bool(forKey: "AgentVoice.Automatic")
+        volume = min(100,max(0,defaults.object(forKey:Self.volumeKey) as? Int ?? 100))
     }
     func save(_ defaults: UserDefaults) {
         defaults.set(enabled, forKey: "AgentVoice.Enabled")
         defaults.set(!titles, forKey: "AgentVoice.HideTitles")
         defaults.set(!attention, forKey: "AgentVoice.SkipAttention")
         defaults.set(automatic, forKey: "AgentVoice.Automatic")
+        defaults.set(volume, forKey:Self.volumeKey)
     }
     func accepts(_ item: AgentVoiceEvent) -> Bool {
         enabled && (attention || item.event != .attention)
@@ -130,11 +142,15 @@ struct AgentVoicePreferences: Equatable {
 
 struct AgentVoiceRecent {
     private struct Entry {
-        let item: AgentVoiceEvent
+        var item: AgentVoiceEvent
         let time: TimeInterval
         var paired = false
     }
     private var seen: [Entry] = []
+
+    mutating func hideTitles() {
+        for i in seen.indices { seen[i].item = seen[i].item.withoutTitle() }
+    }
 
     mutating func accept(_ item: AgentVoiceEvent, now: TimeInterval) -> Bool {
         seen.removeAll { now < $0.time || now - $0.time > 120 }
@@ -146,7 +162,11 @@ struct AgentVoiceRecent {
             let weakID = item.id.hasPrefix("session:")
             let otherWeak = other.id.hasPrefix("session:")
             if item.id.isEmpty || other.id.isEmpty {
-                if item.title == other.title && age < 2.2 { return false }
+                guard item.title == other.title && age < 2.2 else { continue }
+                if item.id.isEmpty && other.id.isEmpty { return false }
+                // One anonymous callback can account for at most one
+                // identified turn. Remember its ID even when coalescing.
+                if !seen[i].paired && partner == nil { partner = i }
             } else if item.id == other.id {
                 if !weakID || age < 2.2 { return false }
             } else if weakID != otherWeak && age < 5 && !seen[i].paired && partner == nil {
@@ -354,7 +374,7 @@ private final class AgentVoiceWorker {
     private var receive: (([AgentVoiceEvent], String?) -> Void)?
 
     func update(_ next: AgentVoicePreferences, receive: @escaping ([AgentVoiceEvent], String?) -> Void) {
-        queue.async {
+        queue.async { [self] in
             if !next.enabled { self.reset(); return }
             self.receive = receive
             self.lastState = ""
@@ -435,7 +455,7 @@ private final class AgentVoiceWorker {
 // must never strand following turns in a synthesizer's private queue.
 struct AgentSpeechQueue {
     struct Request {
-        let event: AgentVoiceEvent
+        var event: AgentVoiceEvent
         let example: Bool
         let time: TimeInterval
     }
@@ -465,6 +485,20 @@ struct AgentSpeechQueue {
         return current
     }
 
+    // Apply a narrower content choice to pending speech without losing
+    // unrelated completions. Return true if the current utterance must stop.
+    mutating func restrictContent(titles: Bool, attention: Bool) -> Bool {
+        if !attention { waiting.removeAll { $0.event.event == .attention } }
+        if !titles {
+            for i in waiting.indices { waiting[i].event = waiting[i].event.withoutTitle() }
+        }
+        guard let item = current?.event,
+              (!titles && !item.title.isEmpty) || (!attention && item.event == .attention)
+        else { return false }
+        current = nil
+        return true
+    }
+
     mutating func reset() {
         current = nil
         waiting.removeAll()
@@ -482,13 +516,16 @@ final class AgentVoice: NSObject, AVSpeechSynthesizerDelegate {
     private var generation: UInt64 = 0
     private let worker = AgentVoiceWorker()
     private var synthesizer: AVSpeechSynthesizer?
+    private var currentUtterance: AVSpeechUtterance?
     private var watchdog: DispatchWorkItem?
     private var speech = AgentSpeechQueue()
     private var recent = AgentVoiceRecent()
     private var sourceState = ""
     var onStatus: ((String) -> Void)?
-    private(set) var status = "仅在这台 Mac 上使用系统语音。" {
-        didSet { onStatus?(status) }
+    private var playbackStatus = "仅在这台 Mac 上使用系统语音。"
+    private(set) var status: String {
+        get { preferences.volume == 0 ? "播报已静音。" : playbackStatus }
+        set { playbackStatus = newValue; onStatus?(status) }
     }
 
     var detectionDetail: String {
@@ -507,11 +544,31 @@ final class AgentVoice: NSObject, AVSpeechSynthesizerDelegate {
     func update(_ change: (inout AgentVoicePreferences) -> Void) {
         var next = preferences
         change(&next)
+        next.volume = min(100,max(0,next.volume))
         guard next != preferences else { return }
-        let cancelled = speech.current != nil && preferences.titles && !next.titles
-        if !next.enabled || (preferences.titles && !next.titles) {
+        var volumeOnly = preferences
+        volumeOnly.volume = next.volume
+        if next.volume == 0 && speech.current != nil {
+            cancelSpeech()
+            playbackStatus = next.enabled ? "等待本机任务。" : "仅在这台 Mac 上使用系统语音。"
+        }
+        if next == volumeOnly {
+            // Wheel events must not restart polling or discard the current baseline.
+            preferences = next
+            #if !HUB_PREVIEW
+            UserDefaults.standard.set(next.volume,forKey:AgentVoicePreferences.volumeKey)
+            #endif
+            onStatus?(status)
+            return
+        }
+        var cancelled = false
+        if !next.enabled {
             cancelSpeech()
             recent = AgentVoiceRecent()
+        } else if (preferences.titles && !next.titles) || (preferences.attention && !next.attention) {
+            if !next.titles { recent.hideTitles() }
+            cancelled = speech.restrictContent(titles:next.titles,attention:next.attention)
+            if cancelled { resetSynthesizer() }
         }
         if preferences.enabled != next.enabled || preferences.automatic != next.automatic {
             generation &+= 1
@@ -523,6 +580,7 @@ final class AgentVoice: NSObject, AVSpeechSynthesizerDelegate {
         preferences.save(.standard)
         #endif
         configure()
+        if cancelled { playNext() }
     }
 
     private func configure() {
@@ -540,7 +598,10 @@ final class AgentVoice: NSObject, AVSpeechSynthesizerDelegate {
                 } else if !state.isEmpty { self.status = state }
             }
             let now = Date().timeIntervalSince1970
-            for item in items where self.preferences.accepts(item) && self.recent.accept(item,now:now) {
+            for raw in items where self.preferences.accepts(raw) {
+                // A read can finish after the user disabled titles.
+                let item = self.preferences.titles ? raw : raw.withoutTitle()
+                guard self.recent.accept(item,now:now), self.preferences.volume > 0 else { continue }
                 self.speech.enqueue(item,example:false,now:now)
             }
             self.playNext()
@@ -550,6 +611,7 @@ final class AgentVoice: NSObject, AVSpeechSynthesizerDelegate {
 
     func test() {
         guard let example = AgentVoiceEvent(agent:"codex", event:"complete", title:"OrbitHub") else { return }
+        guard preferences.volume > 0 else { onStatus?(status); return }
         #if HUB_PREVIEW
         previewPhrase = example.phrase(titles:preferences.titles)
         #else
@@ -571,6 +633,8 @@ final class AgentVoice: NSObject, AVSpeechSynthesizerDelegate {
         }
         let utterance = AVSpeechUtterance(string:request.event.phrase(titles:preferences.titles))
         utterance.voice = voice
+        utterance.volume = preferences.speechVolume
+        currentUtterance = utterance
         status = request.example ? "正在试听…" : "正在播报 \(request.event.agent.name)…"
         armTimeout(seconds:10)
         synthesizer?.speak(utterance)
@@ -590,6 +654,7 @@ final class AgentVoice: NSObject, AVSpeechSynthesizerDelegate {
     }
 
     private func resetSynthesizer() {
+        currentUtterance = nil
         watchdog?.cancel()
         watchdog = nil
         synthesizer?.delegate = nil
@@ -608,9 +673,11 @@ final class AgentVoice: NSObject, AVSpeechSynthesizerDelegate {
         worker.stop()
     }
 
-    private func released(_ source: AVSpeechSynthesizer, finished: Bool) {
+    private func released(_ source: AVSpeechSynthesizer, _ utterance: AVSpeechUtterance, finished: Bool) {
         DispatchQueue.main.async { [weak self, weak source] in
-            guard let self, let source, self.synthesizer === source else { return }
+            guard let self, let source, self.synthesizer === source,
+                  self.currentUtterance === utterance else { return }
+            self.currentUtterance = nil
             let serial = self.speech.serial
             guard let request = self.speech.finish(serial) else { return }
             self.watchdog?.cancel()
@@ -631,14 +698,14 @@ final class AgentVoice: NSObject, AVSpeechSynthesizerDelegate {
     func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didStart utterance: AVSpeechUtterance) {
         DispatchQueue.main.async { [weak self, weak synthesizer] in
             guard let self, let synthesizer, self.synthesizer === synthesizer,
-                  self.speech.current != nil else { return }
+                  self.currentUtterance === utterance, self.speech.current != nil else { return }
             self.armTimeout(seconds:60)
         }
     }
     func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
-        released(synthesizer,finished:true)
+        released(synthesizer,utterance,finished:true)
     }
     func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
-        released(synthesizer,finished:false)
+        released(synthesizer,utterance,finished:false)
     }
 }

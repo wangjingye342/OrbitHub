@@ -8,6 +8,9 @@ static struct {
     int length, address, host;
     IOReturn longError, writeError, switchError, lastSlotError;
     bool staleOnly, noHost, includeID, delayed, otherOnly, sharedReceiver;
+    bool silentReceiver;
+    uint64_t mouseWakeNS;
+    int mouseQueries;
     int queries[2][2], pairReads, changes, failedDevice, otherStatus, otherChecks;
 } fixture;
 
@@ -67,6 +70,13 @@ static IOReturn IOHIDDeviceSetReport(IOHIDDeviceRef d, IOHIDReportType type,
     assert((id == 16 && n == 7) || (id == 17 && n == 20));
     assert(d->queue.inputs[id - 16]);
     uint8_t reply[20] = {q[0], q[1], q[2], q[3]};
+    if (d == &receiver && fixture.silentReceiver) {
+        if (q[2] != 0x83) {
+            assert(!q[2] && !(q[3] >> 4) && q[4] == 0x18 && q[5] == 0x14);
+            ++fixture.mouseQueries;
+        }
+        return kIOReturnSuccess;
+    }
     if (d == &receiver && q[2] == 0x83) {
         assert(n == 7 && q[1] == 255 && q[3] == 0xb5);
         assert(q[4] == 0x20 + fixture.pairReads && fixture.pairReads < 6);
@@ -124,6 +134,16 @@ static IOReturn IOHIDDeviceSetReport(IOHIDDeviceRef d, IOHIDReportType type,
     if (!q[2]) {
         assert(q[4] == 0x18 && q[5] == 0x14);
         reply[4] = (uint8_t)feature;
+        if (!keys && fixture.mouseWakeNS) {
+            ++fixture.mouseQueries;
+            // The receiver delivers both GetFeature replies together after
+            // the mouse wakes. Only the current software ID is valid.
+            if (fixture.mouseQueries == 1) reply[4] = 99;
+            enqueue(d, reply, false);
+            d->queue.delayed = true;
+            d->queue.readyNS = fixture.mouseWakeNS;
+            return kIOReturnSuccess;
+        }
     } else {
         assert(q[2] == feature);
         if (keys && fixture.noHost) return kIOReturnSuccess;
@@ -240,6 +260,20 @@ static void test_edges(void) {
 
 int main(void) {
     test_edges();
+    for (int send=0; send<=1; ++send) {
+        both(); fixture.mouseWakeNS = send ? 1100000000 : 700000000;
+        check(send, MI_HANDOFF_OK, 2*send);
+        assert(fixture.mouseQueries == 2 && tickNS == fixture.mouseWakeNS);
+    }
+    both(); fixture.mouseWakeNS = 2000000000;
+    MIHandoffResult asleep = mi_handoff_route(1,2,2,1,MI_VERTICAL,MI_K380,MI_HANDOFF_SEND);
+    assert(asleep.code == MI_HANDOFF_NO_MOUSE && fixture.mouseQueries == 2);
+    assert(tickNS < fixture.mouseWakeNS && !fixture.changes && !liveRefs);
+    // The six-slot fallback has just one extended wait for the whole receiver.
+    both(); fixture.silentReceiver = true;
+    MIHandoffResult silent = mi_handoff_route(1,2,2,1,MI_VERTICAL,MI_K380,MI_HANDOFF_SEND);
+    assert(silent.code == MI_HANDOFF_NO_MOUSE && fixture.mouseQueries == 12);
+    assert(tickNS < 4100000000ULL && !fixture.changes && !liveRefs);
     for (int folded=0; folded<=1; ++folded)
     for (int full=0; full<=1; ++full)
     for (int address=0; address<=255; address+=255)

@@ -396,13 +396,19 @@ struct Recent {
             if(e.agent!=old.agent || e.kind!=old.kind)continue;
             auto age=tick-old.tick;
             if(!e.id.empty() && e.id==old.id && (e.id.find(L"session:")!=0 || age<2200))return false;
+            if(age<2200 && old.title==e.title && (e.id.empty() || old.id.empty())){
+                if(e.id.empty() && old.id.empty())return false;
+                // Keep the identified alias even if we already spoke an
+                // anonymous callback. A second turn still gets its own notice.
+                if(!partner && !old.paired)partner=&old;
+                continue;
+            }
             if(partner || old.paired)continue;
             if(age<5000 && (e.id.find(L"session:")==0)!=(old.id.find(L"session:")==0)){
                 const auto& session=e.id.find(L"session:")==0?e.id:old.id;
                 const auto& turn=e.id.find(L"session:")==0?old.id:e.id;
                 if(turn.find(session.substr(8,session.find(L':',8)-8)+L":")==0)partner=&old;
             }
-            if(age<2200 && old.title==e.title && (e.id.empty() || old.id.empty()))return false;
             bool fromToast=e.id.find(L"toast:")==0,previousToast=old.id.find(L"toast:")==0;
             if(age<4500 && fromToast!=previousToast && (old.title==e.title || old.title.empty() || e.title.empty()))partner=&old;
         }

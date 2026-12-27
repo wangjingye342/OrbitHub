@@ -140,9 +140,53 @@ def test_immutable(home):
     assert snapshot(home) == before
 
 
+def test_turn_metadata(home):
+    with closing(sqlite3.connect(fixture(home, 0), isolation_level=None)) as db:
+        db.execute("""CREATE TABLE thread_turns(thread_id,turn_id,status,completed_at,
+                   final_agent_item_id,started_at)""")
+        for factor in (1, 1000, 10**6, 10**9):
+            for stamp in (NOW * factor, str(NOW * factor), str((NOW - 3600) * factor)):
+                db.execute("INSERT INTO thread_turns VALUES(?,?,'completed',?,?,?)",
+                           (SECRET, SECRET, stamp, SECRET, NOW))
+        db.execute("INSERT INTO thread_turns VALUES(?,?,'inProgress',NULL,NULL,?)",
+                   (SECRET, SECRET, str(NOW * 10**9)))
+    with closing(sqlite3.connect(fixture(home, 2), isolation_level=None)) as db:
+        db.execute("""CREATE TABLE conversation_summaries(conversation_id,status,not_fully_idle,
+                   killed,last_modified_time,last_user_input_step_index,last_user_input_time,nesting_depth)""")
+        for step, entered in ((-1, None), ("-2", None), (-1, 0), (-1, NOW), (0, None), (None, NOW)):
+            db.execute("INSERT INTO conversation_summaries VALUES(?,'CASCADE_RUN_STATUS_IDLE',0,0,?,?,?,0)",
+                       (SECRET, NOW, step, entered))
+    result = invoke(home, "--recent", "5")
+    assert "完成 8 ·" in result and "近期开始未写结束时间 1" in result
+    assert "主会话 6 ·" in result and "主会话无轮次信息 3" in result
+
+
+def test_untrusted_json_index(home):
+    # Model a json_extract implementation without SQLITE_INNOCUOUS even
+    # when the interpreter has a newer, compatible built-in implementation.
+    connect = sqlite3.connect
+
+    def legacy(*args, **kwargs):
+        db = connect(*args, **kwargs)
+        db.create_function("json_extract", 2, lambda *args: None, deterministic=True)
+        return db
+
+    with closing(legacy(fixture(home, 1))) as db:
+        db.execute("CREATE TABLE threads(id,archived,source)")
+        db.execute(f"CREATE INDEX {SECRET} ON threads(json_extract(source,'$.type'))")
+    before = snapshot(home)
+    with patch.object(sqlite3, "connect", legacy):
+        result = invoke(home)
+        assert "SQLite" in result and "/usr/bin/python3 -B tools/mac-agent-check.py" in result
+        assert "结构兼容" not in result and "unsafe use" not in result
+    assert snapshot(home) == before
+
+
 with tempfile.TemporaryDirectory(prefix="OrbitHub agent check # ") as tmp:
     root = Path(tmp)
     test_sources(root)
     test_immutable(root / "WAL")
+    test_turn_metadata(root / "units")
+    test_untrusted_json_index(root / "legacy")
 
 print("Synthetic Mac source diagnostics, anonymous counts and immutable snapshots passed.")

@@ -106,6 +106,7 @@ typedef struct {
     FakeRef ref;
     int running, scheduled;
     bool rejectElements, delayed;
+    uint64_t readyNS;
     IOHIDElementRef inputs[2];
     void (*callback)(void *, IOReturn, void *);
     void *context;
@@ -224,6 +225,8 @@ static SInt32 CFRunLoopRunInMode(CFStringRef mode, double seconds, bool once) {
     for (int i=0; i<attachedCount; ++i) {
         FakeQueue *q = &attached[i]->queue;
         if (q->running && q->scheduled && q->head < q->tail) {
+            if (q->readyNS > tickNS + (uint64_t)(seconds * 1e9)) continue;
+            if (q->readyNS > tickNS) tickNS = q->readyNS;
             q->delayed = false;
             q->callback(q->context, kIOReturnSuccess, q);
             return kCFRunLoopRunHandledSource;

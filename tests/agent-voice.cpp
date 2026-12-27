@@ -45,6 +45,12 @@ static void examples(){
     e.id=L"a";assert(!bursts.accept(e,105));
     e.id=L"b";assert(bursts.accept(e,110));
     e.id=L"a";assert(!bursts.accept(e,6000));
+    Recent callbacks;
+    e.id.clear();assert(callbacks.accept(e,100) && !callbacks.accept(e,115));
+    e.id=L"side";assert(!callbacks.accept(e,120));
+    e.id=L"main";assert(callbacks.accept(e,200));
+    e.id=L"side";assert(!callbacks.accept(e,8000));
+    e.id=L"main";assert(!callbacks.accept(e,8000));
     assert(!accept(e,OH_VOICE_ON) && !accept(e,OH_VOICE_ATTENTION));
     assert(accept(e,OH_VOICE_ON|OH_VOICE_ATTENTION));
     assert(!VoiceReceive(nullptr));

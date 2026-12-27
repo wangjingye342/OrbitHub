@@ -73,6 +73,9 @@ def watch(api, home):
 def locked(path):
     # Use a separate process: Python and the app can link different sqlite
     # builds, and POSIX record locks otherwise belong to the same process.
+    # Close the fixture writer before handing the file to this process.
+    # With Apple's system Python, leaving that extra handle in the reader
+    # process can produce SQLITE_IOERR_LOCK (EBADF) even after unlock.
     script = """
 import sqlite3, sys
 db = sqlite3.connect(sys.argv[1])
@@ -148,6 +151,7 @@ def test_codex(api, home):
                 codex(db, "late", "retry")
                 assert poll() == 0
                 meta.execute("INSERT INTO threads VALUES('late',0,'','desktop','更新',NULL)")
+                meta.close()
                 with locked(state):
                     assert poll() == -1
                 assert poll() == ("codex", "complete", "更新", "retry")
@@ -231,6 +235,7 @@ def test_codex_followups(api, home):
         write("a", "ended-only", final=None)
         assert poll() == 0  # Give name metadata a chance to arrive.
         time.sleep(3.05)
+        meta.close()
         with locked(state):
             assert poll() == -1 and poll.sources() == 0
         expected = {"r1", "r2", "ended-only"}
@@ -239,7 +244,8 @@ def test_codex_followups(api, home):
             assert item[:3] == ("codex", "complete", "")
             expected.remove(item[3])
         assert not expected and poll() == 0 and poll.sources() == 1
-        meta.execute("INSERT INTO threads VALUES('missing',0,'desktop','PRIVATE',NULL)")
+        with closing(sqlite3.connect(state, isolation_level=None)) as writer:
+            writer.execute("INSERT INTO threads VALUES('missing',0,'desktop','PRIVATE',NULL)")
         assert poll() == 0
 
 
@@ -298,6 +304,7 @@ def test_antigravity(api, home):
             gravity(db, "r", 6, RUNNING)
             assert poll() == 0
             gravity(db, "r", 6)
+            db.close()
             with locked(base / "conversation_summaries.db"):
                 assert poll() == -1
             assert poll() == ("antigravity", "complete", "测试对话", "r:6")
@@ -378,6 +385,7 @@ def test_antigravity_sources(api, home):
             assert poll() == ("antigravity", "complete", "IDE", "shared:3")
             assert poll() == 0
             write("from-ide", 1, db=ide)
+            app.close()
             with locked(home / ".gemini/antigravity/conversation_summaries.db"):
                 assert poll(False) == ("antigravity", "complete", "", "from-ide:1")
                 assert poll.clients() == 2
@@ -403,6 +411,12 @@ def test_antigravity_sources(api, home):
             assert poll() == ("antigravity", "complete", "", f"cli-first:t{now*1000}")
             write("cli-first", 0)
             assert poll() == 0
+            # A time-only event may be mirrored into BOTH indexed stores.
+            # Both copies of the same step must remain silent.
+            with closing(sqlite3.connect(home / ".gemini/antigravity/conversation_summaries.db",
+                                        isolation_level=None)) as mirror:
+                write("cli-first", 0, db=mirror)
+                assert poll() == 0
             write("cli-first", 1)
             assert poll() == ("antigravity", "complete", "IDE", "cli-first:1")
             cli.execute("""INSERT INTO conversation_summaries VALUES(
@@ -411,6 +425,171 @@ def test_antigravity_sources(api, home):
             assert item[:3] == ("antigravity", "complete", "") and item[3].startswith("via-cli:t")
             assert poll() == 0
         assert not (home / ".gemini/antigravity-backup").exists()
+
+
+def test_partial_summary(api, home):
+    base = home / ".gemini" / "antigravity"
+    base.mkdir(parents=True)
+    with watch(api, home) as poll, closing(sqlite3.connect(
+            base / "conversation_summaries.db", isolation_level=None)) as db:
+        db.execute("""CREATE TABLE conversation_summaries(conversation_id PRIMARY KEY,
+            status,not_fully_idle,killed,last_modified_time,last_user_input_time,
+            last_user_input_step_index,nesting_depth)""")
+        now = int(time.time())
+
+        def write(key, step, stamp, status=IDLE, age=0, killed=0):
+            db.execute("INSERT OR REPLACE INTO conversation_summaries VALUES(?,?,0,?,?,?,?,0)",
+                       (key, status, killed, now-age, stamp, step))
+
+        write("gone", 1, now-600, RUNNING, 600)
+        write("index", 1, None, RUNNING, 600)
+        write("time", None, now-600, RUNNING, 600)
+        write("blank", 0, None)
+        write("cancel", 0, None, killed=1)
+        write("late", 0, None)
+        write("rapid", 1, now)
+        assert poll() == 0
+        new = int(time.time())
+        db.execute("DELETE FROM conversation_summaries WHERE conversation_id='gone'")
+        write("blank", 0, new, RUNNING)
+        write("late", 0, new)  # idle timestamp backfill alone is not a run
+        write("cancel", 0, new, RUNNING)
+        write("rapid", None, now, RUNNING)
+        write("invalid", -1, None, RUNNING)
+        assert poll() == 0
+        write("gone", 1, now-600, age=600)
+        write("index", None, now-600, age=600)
+        write("time", 1, None, age=600)
+        write("blank", 0, new)
+        write("cancel", 0, new)
+        write("rapid", 2, now)
+        write("invalid", -1, None)
+        expected = {"gone:1", f"blank:0@{new*1000}", "rapid:2"}
+        for _ in range(3):
+            expected.remove(poll(False)[3])
+        assert not expected and poll() == 0
+        write("index", 1, now-600, age=600)
+        write("time", 1, now-600, age=600)
+        assert {poll()[3], poll()[3]} == {"index:1", "time:1"}
+        assert poll() == 0
+
+
+def test_gravity_backfill(api, home):
+    base = home / ".gemini" / "antigravity"
+    base.mkdir(parents=True)
+    with watch(api, home) as poll, closing(sqlite3.connect(
+            base / "conversation_summaries.db", isolation_level=None)) as db:
+        db.execute("""CREATE TABLE conversation_summaries(conversation_id PRIMARY KEY,
+            status,not_fully_idle,killed,last_modified_time,last_user_input_time,
+            last_user_input_step_index,nesting_depth)""")
+        now = int(time.time())
+
+        def write(key, step, stamp, status=IDLE, age=0, killed=0):
+            db.execute("INSERT OR REPLACE INTO conversation_summaries VALUES(?,?,0,?,?,?,?,0)",
+                       (key, status, killed, now-age, stamp, step))
+
+        for key in ("done", "cancel", "reused", "active"):
+            write(key, 1, now-300)
+        assert poll() == 0
+        # Some clients write the step before updating its user-input timestamp.
+        write("done", 2, now-300)
+        write("cancel", 2, now-300, killed=1)
+        write("reused", 1, now, RUNNING)
+        write("active", 2, now-300, RUNNING, age=300)
+        assert poll()[3] == "done:2" and poll() == 0
+        write("done", 2, now)
+        write("cancel", 2, now)
+        write("reused", 1, now)
+        # A live observation survives the timestamp correction even if
+        # last_modified_time is not refreshed on completion.
+        write("active", 2, now, age=300)
+        assert {poll()[3], poll()[3]} == {"active:2", f"reused:1@{now*1000}"}
+        assert poll() == 0 and poll() == 0
+        # An extra indexed turn within the same second is still distinct.
+        write("done", 3, now)
+        assert poll()[3] == "done:3" and poll() == 0
+        write("done", 3, now*1000+55)
+        assert poll() == 0 and poll() == 0
+        # A real run that reuses an index may follow immediately.
+        write("done", 3, now*1000+75, RUNNING)
+        assert poll() == 0
+        write("done", 3, now*1000+75)
+        assert poll()[3] == f"done:3@{now*1000+75}" and poll() == 0
+
+
+def test_closed_wal(api, home):
+    # macOS system SQLite may fail the first schema query if the last
+    # writer closed a WAL database and removed both sidecars.
+    cod = home / ".codex"
+    app = home / ".gemini" / "antigravity"
+    for folder in (cod, app):
+        folder.mkdir(parents=True)
+    history, state = cod / "thread_history_1.sqlite", cod / "state_5.sqlite"
+    summaries = app / "conversation_summaries.db"
+
+    @contextmanager
+    def writer(path):
+        with closing(sqlite3.connect(path, isolation_level=None)) as db:
+            yield db
+            assert db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone() == (0, 0, 0)
+        # Apple SQLite may retain an empty WAL and SHM on close. Build
+        # the sidecar-free fixture only in this synthetic test directory.
+        wal = Path(str(path) + "-wal")
+        assert not wal.exists() or wal.stat().st_size == 0
+        for suffix in ("-wal", "-shm"):
+            sidecar = Path(str(path) + suffix)
+            if sidecar.exists():
+                sidecar.unlink()
+
+    for path, schema in [
+        (history, "thread_turns(thread_id,turn_id,status,completed_at,final_agent_item_id)"),
+        (state, "threads(id PRIMARY KEY,archived,source,agent_path)"),
+        (summaries, """conversation_summaries(conversation_id PRIMARY KEY,status,
+                       not_fully_idle,killed,last_user_input_step_index,last_modified_time,
+                       title,parent_conversation_id,nesting_depth)"""),
+    ]:
+        with writer(path) as db:
+            assert db.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+            db.execute("CREATE TABLE " + schema)
+            if path == state:
+                db.execute("INSERT INTO threads VALUES('main',0,'desktop','/root')")
+            elif path == history:
+                codex(db, "main", "old")
+            else:
+                gravity(db, "r", 0)
+
+    def files():
+        return {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in home.rglob("*") if p.is_file()}
+
+    with watch(api, home) as poll:
+        before = files()
+        assert len(before) == 3 and poll() == 0 and poll.sources() == 3
+        assert files() == before
+        for i, scale in enumerate([1, 1000, 10**6, 10**9]):
+            with writer(history) as db:
+                stamp = int(time.time()) * scale
+                codex(db, "main", f"turn-{i}", when=str(stamp) if i == 0 else stamp)
+            before = files()
+            assert poll(False) == ("codex", "complete", "", f"turn-{i}")
+            assert poll() == 0 and files() == before
+        with writer(summaries) as db:
+            db.execute("PRAGMA wal_autocheckpoint=0")
+            gravity(db, "r", 1, RUNNING)
+            assert poll() == 0 and poll.clients() == 1
+            gravity(db, "r", 1, pending=1)
+            assert poll() == 0
+            gravity(db, "r", 1)
+            assert poll(False) == ("antigravity", "complete", "", "r:1")
+            gravity(db, "r", 2)
+        before = files()
+        assert poll(False) == ("antigravity", "complete", "", "r:2")
+        assert poll() == 0 and files() == before
+        # Sidecars indicate a possible live writer. Never ignore them to
+        # surface a stale completion from the main file.
+        journal = Path(str(summaries) + "-journal")
+        journal.write_bytes(b"")
+        before = files()
+        assert poll() == 0 and files() == before
 
 
 def test_batch(api, home):
@@ -462,6 +641,10 @@ with tempfile.TemporaryDirectory(prefix="OrbitHub event tests ") as tmp:
         test_codex(api, root / "用户 甲")
         test_antigravity(api, root / "用户 乙")
         test_antigravity_sources(api, root / "多来源")
+        test_partial_summary(api, root / "分段摘要")
+        test_gravity_backfill(api, root / "补写时间")
+        if sys.platform == "darwin":
+            test_closed_wal(api, root / "已关闭 # 100% ? 数据库")
         shutil.copytree(root / "用户 乙/.gemini", root / "用户 甲/.gemini")
         test_batch(api, root / "用户 甲")
         test_rollover(api, root / "用户 甲")

@@ -993,6 +993,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     func windowShouldClose(_ sender:NSWindow) -> Bool { finishActiveField() }
 
     func windowWillClose(_ notification: Notification) {
+        tabControl?.finishSelectionAnimation()
         window = nil
     }
 
@@ -2399,10 +2400,25 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         sources.font = .systemFont(ofSize:11)
         sources.textColor = .secondaryLabelColor
         sources.preferredMaxLayoutWidth = 275
-        service.onStatus = { [weak status, weak sources, weak enabled, weak detect, weak attention, weak service] value in
+        let volume = NSSlider(value:Double(options.volume),minValue:0,maxValue:100,
+                              target:self,action:#selector(changeVoiceVolume(_:)))
+        volume.setAccessibilityLabel("播报音量")
+        volume.widthAnchor.constraint(equalToConstant:120).isActive = true
+        volume.isContinuous = true
+        let percent = NSTextField(labelWithString:"\(options.volume)%")
+        percent.font = .monospacedDigitSystemFont(ofSize:12,weight:.medium)
+        percent.alignment = .right
+        percent.widthAnchor.constraint(equalToConstant:40).isActive = true
+        let volumeControl = NSStackView(views:[volume,percent])
+        volumeControl.spacing = 6
+        service.onStatus = { [weak status, weak sources, weak enabled, weak detect, weak attention,
+                              weak volume, weak percent, weak service] value in
             status?.stringValue = value
             sources?.stringValue = service?.detectionDetail ?? ""
-            guard let on = service?.preferences.enabled else { return }
+            guard let options = service?.preferences else { return }
+            let on = options.enabled
+            volume?.integerValue = options.volume
+            percent?.stringValue = "\(options.volume)%"
             enabled?.state = on ? .on : .off
             detect?.isEnabled = on
             attention?.isEnabled = on
@@ -2412,6 +2428,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             else { service.update { $0.enabled = on } }
         }
         card.addRow(makeSettingRow(title:"语音播报", subtitleView:status, control:enabled))
+        card.addRow(makeSettingRow(title:"播报音量",subtitle:"也可在工具台的机器人图标上滚动调节。",
+                                   control:volumeControl))
 
         detect.isEnabled = options.enabled
         detect.onToggle = { on in service.update { $0.automatic = on } }
@@ -2436,6 +2454,10 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     }
 
     @objc private func tryAgentVoice() { AgentVoice.shared.test() }
+
+    @objc private func changeVoiceVolume(_ slider:NSSlider) {
+        AgentVoice.shared.update { $0.volume = Int(slider.doubleValue.rounded()) }
+    }
 
     @objc private func agentVoiceGuide() {
         guard let window, window.attachedSheet == nil, let path = Bundle.main.executableURL?.path else { return }

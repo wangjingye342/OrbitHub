@@ -18,7 +18,7 @@
 #include <time.h>
 
 #define HANDOFF_MODE CFSTR("cn.monitorinput.switcher.handoff")
-enum { REPLY_MS = 250, BLUETOOTH_REPLY_MS = 450 };
+enum { REPLY_MS = 250, BLUETOOTH_REPLY_MS = 450, WAKE_RETRY_MS = 1000 };
 
 typedef struct {
     MIHandoff *scan;
@@ -26,7 +26,7 @@ typedef struct {
     IOHIDQueueRef queue;
     unsigned char request[20], reply[20];
     int opened, waiting, failed, denied, hint;
-    int reports, direct, occupied, timeouts, written, other_mouse;
+    int reports, direct, occupied, timeouts, written, other_mouse, wake_slot;
     IOReturn last_error;
 } Channel;
 
@@ -203,7 +203,13 @@ static int exchange(void *ctx, const unsigned char *out, int length,
     ++ch->written;
     if (!expect_reply) return 1;
 
-    const int read_ms = ch->direct ? BLUETOOTH_REPLY_MS : REPLY_MS;
+    // A sleeping MX Vertical can take > 500 ms to answer through Unifying.
+    // Only extend the existing GetFeature(0x1814) retry for the first slow
+    // slot. A silent receiver must not add a second to every fallback slot.
+    const int wake_query = !ch->direct && out[1] >= 1 && out[1] <= 6 &&
+        !out[2] && !(out[3] >> 4) && out[4] == 0x18 && out[5] == 0x14;
+    const int read_ms = ch->direct ? BLUETOOTH_REPLY_MS :
+        (wake_query && ch->wake_slot == out[1] ? WAKE_RETRY_MS : REPLY_MS);
     const double deadline = now_seconds() + read_ms * .001;
     // A fast reply may be queued before SetReport returns.
     responses(ch, kIOReturnSuccess, NULL);
@@ -214,7 +220,10 @@ static int exchange(void *ctx, const unsigned char *out, int length,
         if (ch->waiting && !ch->failed) responses(ch, kIOReturnSuccess, NULL);
         if (why == kCFRunLoopRunFinished || why == kCFRunLoopRunStopped) break;
     }
-    if (!ch->failed && ch->waiting) ++ch->timeouts;
+    if (!ch->failed && ch->waiting) {
+        ++ch->timeouts;
+        if (wake_query && !ch->wake_slot) ch->wake_slot = out[1];
+    }
     if (ch->failed || ch->waiting) { ch->waiting = 0; return 0; }
     memcpy(reply, ch->reply, sizeof ch->reply);
     return 1;

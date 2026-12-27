@@ -18,6 +18,11 @@ struct sqlite3_stmt;
 #else
 #include <sqlite3.h>
 #endif
+#ifdef __APPLE__
+#include <cerrno>
+#include <cstdio>
+#include <sys/stat.h>
+#endif
 
 namespace {
 using std::string;
@@ -53,11 +58,69 @@ struct SQLite {
 struct Database {
     SQLite& api;
     sqlite3* db=nullptr;
+#ifdef __APPLE__
+    string snapshotPath;
+    struct stat snapshotInfo{};
+    static bool standalone(const string& path,struct stat& info){
+        if(lstat(path.c_str(),&info) || !S_ISREG(info.st_mode))return false;
+        struct stat sidecar{};
+        for(auto suffix:{"-wal","-shm","-journal"}){
+            if(!lstat((path+suffix).c_str(),&sidecar) || errno!=ENOENT)return false;
+        }
+        return true;
+    }
+    void openStandaloneWAL(const string& path){
+        // Apple's read-only SQLite can open a cleanly closed WAL database
+        // but return CANTOPEN on the first schema read without its sidecars.
+        // Never bypass a live WAL, a recovery journal or a busy writer.
+        if(path.empty() || path.front()!='/' || !standalone(path,snapshotInfo))return;
+        unsigned char header[20]{};
+        auto file=std::fopen(path.c_str(),"rb");
+        if(!file)return;
+        auto bytes=std::fread(header,1,sizeof header,file);
+        std::fclose(file);
+        if(bytes!=sizeof header || std::memcmp(header,"SQLite format 3",16) ||
+                header[18]!=2 || header[19]!=2)return;
+        string uri="file:";
+        constexpr char hex[]="0123456789ABCDEF";
+        for(unsigned char c:path){
+            if(c=='%' || c=='?' || c=='#'){
+                uri+='%';uri+=hex[c>>4];uri+=hex[c&15];
+            }else uri+=c;
+        }
+        uri+="?mode=ro&immutable=1";
+        if(api.open_v2(uri.c_str(),&db,SQLITE_OPEN_READONLY|SQLITE_OPEN_URI,nullptr)!=SQLITE_OK){
+            if(db)api.close(db);
+            db=nullptr;
+        }else snapshotPath=path;
+    }
+#endif
     Database(SQLite& api,const string& path):api(api){
         if(api.ready && api.open_v2(path.c_str(),&db,1,nullptr)!=0){ // SQLITE_OPEN_READONLY
             if(db)api.close(db);
             db=nullptr;
         }
+#ifdef __APPLE__
+        if(db && sqlite3_exec(db,"PRAGMA schema_version",nullptr,nullptr,nullptr)==SQLITE_CANTOPEN){
+            api.close(db);
+            db=nullptr;
+            openStandaloneWAL(path);
+        }
+#endif
+    }
+    bool stable()const{
+#ifdef __APPLE__
+        // Reopen on every poll and discard the entire sample if a writer
+        // appeared or replaced the file while this one-off snapshot was read.
+        if(!snapshotPath.empty()){
+            struct stat info{};
+            return standalone(snapshotPath,info) && info.st_dev==snapshotInfo.st_dev &&
+                info.st_ino==snapshotInfo.st_ino && info.st_size==snapshotInfo.st_size &&
+                info.st_mtimespec.tv_sec==snapshotInfo.st_mtimespec.tv_sec &&
+                info.st_mtimespec.tv_nsec==snapshotInfo.st_mtimespec.tv_nsec;
+        }
+#endif
+        return true;
     }
     ~Database(){if(db)api.close(db);}
     Database(const Database&)=delete;
@@ -86,7 +149,8 @@ struct Event {string agent,kind,title,id;};
 struct GravityTurn {
     string step;
     long long input,eligibleUntil;
-    bool observed,settled,reused;
+    bool observed,settled,reused,cancelled,missing=false;
+    long long stampPendingUntil=0;
 };
 struct GravitySource {
     long long start=0,lastPoll=0;
@@ -127,7 +191,10 @@ struct Watch {
         // A running row is updated in place, sometimes after hundreds of
         // unrelated inserts. Filter on completion time before ordering.
         string query="SELECT thread_id,turn_id,status,"
-            "CASE WHEN completed_at>100000000000 THEN completed_at/1000 ELSE completed_at END AS finished,"
+            "CASE WHEN cast(completed_at AS INTEGER)>100000000000000000 THEN cast(completed_at AS INTEGER)/1000000000 "
+            "WHEN cast(completed_at AS INTEGER)>100000000000000 THEN cast(completed_at AS INTEGER)/1000000 "
+            "WHEN cast(completed_at AS INTEGER)>100000000000 THEN cast(completed_at AS INTEGER)/1000 "
+            "ELSE cast(completed_at AS INTEGER) END AS finished,"
             "final_agent_item_id IS NOT NULL,";
         query+=rootColumn.stmt ? "root_turn_id," : "NULL,";
         query+=endColumn.stmt ? "rollout_end_ordinal IS NOT NULL" : "0";
@@ -174,7 +241,7 @@ struct Watch {
             }
             seen.emplace(id,when);
         }
-        if(rc!=done)return false;
+        if(rc!=done || !history.stable() || !state.stable())return false;
         if(!codexStart)codexStart=now;
         // Retain IDs for the entire overlap window, including bursts of
         // same-second turns. Only commit the snapshot after a successful read.
@@ -220,6 +287,8 @@ struct Watch {
             while(input>100000000000000LL)input/=1000;
             if(input>0 && input<100000000000LL)input*=1000;
             if(input<0 || input>(now+5)*1000)input=0;
+            // Some clients use a negative index for "no user step".
+            if(rows.number(4)<0)step.clear();
             if(step.empty() && input)step="t"+std::to_string(input);
             if(id.empty() || id.size()+step.size()>139)continue;
 
@@ -230,10 +299,13 @@ struct Watch {
             // While the producer rewrites the summary both turn markers can
             // briefly be NULL. Do not lose a long run or re-arm history.
             // Never emit without a turn marker, even on a reported idle.
-            if(step.empty()){
+            // A step-only and a time-only write have no common key yet.
+            // Wait for a comparable update instead of settling the wrong turn.
+            if(step.empty() || (old && old->observed &&
+                     ((old->step.front()=='t' && !input) || (step.front()=='t' && !old->input)))){
                 if(old){
                     auto held=*old;
-                    if(cancelled){held.observed=false;held.settled=true;}
+                    if(cancelled){held.observed=false;held.settled=true;held.cancelled=true;}
                     if(source.lastPoll<now-90)held.observed=false;
                     snapshot[id]=held;
                 }
@@ -243,10 +315,22 @@ struct Watch {
             // input when its index is written later.
             bool same=old && (old->step==step || (input && input==old->input &&
                        (old->step.front()=='t' || step.front()=='t')));
-            const bool reused=same && old->input && input>old->input;
-            if(reused)same=false;
-            if(same && !input)input=old->input;
             bool running=status=="CASCADE_RUN_STATUS_RUNNING" || rows.number(2)!=0;
+            // A placeholder idle step (often zero) can precede its first
+            // timestamp. Require a live run, never a mere metadata backfill.
+            // Step and timestamp can land in either order. A step which
+            // initially kept its predecessor's stamp may receive one late
+            // correction. Keep a live run armed through that write, and
+            // never revive a cancelled turn on just an idle metadata edit.
+            const bool advanced=same && input>old->input;
+            const bool correction=advanced && (old->observed ||
+                (!running && (old->cancelled || old->stampPendingUntil>=now)));
+            const bool reused=advanced && !correction && (old->input ||
+                (old->settled && !old->cancelled && running && input/1000>=source.start));
+            if(reused)same=false;
+            if(same && input<old->input)input=old->input;
+            // Preserve the more precise index when two steps share a timestamp.
+            if(same && step.front()=='t')step=old->step;
             bool idle=status=="CASCADE_RUN_STATUS_IDLE" && !running;
             bool settled=cancelled || (same && old->settled);
             // Keep an observed run armed through intermediate statuses. A
@@ -265,7 +349,13 @@ struct Watch {
             // change. Wait for a second sample on a reused, still-idle step.
             bool finished=idle && !settled && !reused && (observed || (fresh && until>=now));
             snapshot[id]={step,input,until,!settled && !idle && (running || observed),
-                          settled || finished || (idle && until<now),reused || (same && old->reused)};
+                          settled || finished || (idle && until<now),reused || (same && old->reused),
+                          cancelled || (same && old->cancelled)};
+            if(old && !same && !reused && input && input==old->input && step.front()!='t')
+                snapshot[id].stampPendingUntil=now+5;
+            else if(same && !advanced)snapshot[id].stampPendingUntil=old->stampPendingUntil;
+            if(correction && old->settled && !old->cancelled && step.front()!='t')
+                aliases.push_back(id+":t"+std::to_string(input)+"#indexed");
             if(!finished)continue;
             auto key=id+":"+step;
             if(snapshot[id].reused)key+="@"+std::to_string(input);
@@ -279,7 +369,12 @@ struct Watch {
                     if(gravityEmitted.count(indexed))continue;
                 }else{
                     aliases.push_back(indexed);
-                    if(!gravityEmitted.count(indexed) && gravityEmitted.count(timeKey))continue;
+                    if(!gravityEmitted.count(indexed) && gravityEmitted.count(timeKey)){
+                        // The time-only source already delivered this step.
+                        // A third store can still mirror the indexed ID.
+                        aliases.push_back(key);
+                        continue;
+                    }
                 }
             }
             string title;
@@ -290,8 +385,16 @@ struct Watch {
             }
             updates.push_back({"antigravity","complete",title,key});
         }
-        if(rc!=done)return false;
+        if(rc!=done || !db.stable())return false;
         if(!source.start)source.start=now;
+        // A delete/insert rewrite can straddle a poll. Retain only armed
+        // rows for a single missing snapshot, never the entire history.
+        if(source.lastPoll>=now-90)for(const auto& [id,turn]:source.seen){
+            if(turn.observed && !turn.missing && !snapshot.count(id)){
+                snapshot[id]=turn;
+                snapshot[id].missing=true;
+            }
+        }
         source.lastPoll=now;
         source.seen.swap(snapshot);
         for(const auto& key:aliases)gravityEmitted[key]=now;
