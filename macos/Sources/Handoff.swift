@@ -620,6 +620,11 @@ final class HubHandoff {
         pending = nil
         previousButtons = nil
     }
+    private func observeLayout(_ current:Bool) {
+        guard mapped != current else { return }
+        mapped = current
+        resetGestures()
+    }
     private var needsPolling: Bool {
         plan.direct?.button != nil || (!screenList.isEmpty && (plan.edge != .off || plan.chordEdge != .off))
     }
@@ -687,8 +692,7 @@ final class HubHandoff {
             resetGestures()
             return
         }
-        let followLayout = mi_desk_layout() != 0
-        if followLayout != mapped { mapped = followLayout; resetGestures() }
+        observeLayout(mi_desk_layout() != 0)
         let point = NSEvent.mouseLocation
         let buttons = NSEvent.pressedMouseButtons
         let rawFlags = NSEvent.modifierFlags
@@ -769,10 +773,27 @@ final class HubHandoff {
               let binding = alias ? plan.extraDirect : plan.direct, binding.key != nil,
               !busy, pending == nil, now >= nextSwitch, NSApp.modalWindow == nil,
               NSEvent.pressedMouseButtons == 0 else { return }
-        // Carbon signals the main key release. Wait for all modifiers too.
-        pending = HandoffRelease(binding:binding,began:now,target:HandoffDestination(mi_desk_route(0,0,0)))
+        latchShortcut(binding,layout:mi_desk_layout() != 0)
         startTimer()
     }
+
+    private func latchShortcut(_ binding:HandoffBinding,layout:Bool) {
+        // Carbon can wake an idle, keyboard-only configuration before the
+        // first pointer poll. Discard the old layout's gestures *before*
+        // arming the release, then wait for its modifiers to come up.
+        observeLayout(layout)
+        pending = HandoffRelease(binding:binding,began:now,target:HandoffDestination(mi_desk_route(0,0,0)))
+    }
+
+    #if HUB_PREVIEW
+    // Exercise the Carbon-to-timer boundary without registering a shortcut
+    // or sampling the user's actual keyboard.
+    func previewShortcut(layout:Bool,firstPoll:Bool) -> HandoffRelease? {
+        latchShortcut(.defaultDirect,layout:layout)
+        observeLayout(firstPoll)
+        return pending
+    }
+    #endif
 
     private func missingTarget(_ side:HandoffEdge) {
         let reason = mi_desk_self() < 0 ? "等待载入共享配置。" :
@@ -828,12 +849,21 @@ final class HubHandoff {
                     }
                     self.probed = tested
                 }
-                let summary = Self.message(result,local:local,target:target,sending:!test,mouse:mouse,keyboard:keyboard)
+                var summary = Self.message(result,local:local,target:target,sending:!test,mouse:mouse,keyboard:keyboard)
                 switch result.code {
                 case Int32(MI_HANDOFF_WRONG_HOST): self.status = "\(summary)。通道不符，请核对上方设置。"
+                case Int32(MI_HANDOFF_NO_KEYBOARD), Int32(MI_HANDOFF_KEYBOARD_BUSY),
+                     Int32(MI_HANDOFF_KEYBOARD_INTERFACE), Int32(MI_HANDOFF_KEYBOARD_WRITE),
+                     Int32(MI_HANDOFF_KEYBOARD_REPLY):
+                    self.status = Self.keyboardDetail(result, summary:summary)
                 case Int32(MI_HANDOFF_PERMISSION):
-                    self.status = "请在「权限检查」中查看输入监控，授权后再检测设备。"
-                    Permissions.inputAccessDenied()
+                    if CGPreflightListenEventAccess() {
+                        summary = "键鼠访问受限"
+                        self.status = "请退出密码输入框后重试。仍受限时，请重新授权输入监控并重启 OrbitHub。"
+                    } else {
+                        self.status = "请在「权限检查」中开启输入监控，重启 OrbitHub 后再检测。"
+                        Permissions.inputAccessDenied()
+                    }
                 default: self.status = summary
                 }
                 self.onChange?()
@@ -843,6 +873,19 @@ final class HubHandoff {
             }
         }
     }
+    // Keep the floating pill short. Leave the verified mouse channel and
+    // the recovery step next to the Detect button in Settings.
+    static func keyboardDetail(_ result:MIHandoffResult,summary:String) -> String {
+        let hint:String
+        switch result.code {
+        case Int32(MI_HANDOFF_NO_KEYBOARD): hint = "请确认键盘已连接这台 Mac。"
+        case Int32(MI_HANDOFF_KEYBOARD_BUSY): hint = "请退出其他键鼠工具后重试。"
+        case Int32(MI_HANDOFF_KEYBOARD_REPLY): hint = "请轻按键盘上的 Shift 后再检测。"
+        default: hint = "请重新连接键盘蓝牙后再检测。"
+        }
+        let mouse = result.mouse_host > 0 ? "鼠标 \(result.mouse_host) · " : ""
+        return mouse + summary + "。\n" + hint
+    }
     static func message(_ result:MIHandoffResult,local:HandoffChannels,target:HandoffChannels,
                         sending:Bool,mouse:HandoffMouse,keyboard:HandoffKeyboard) -> String {
         let observed = HandoffChannels(mouse:result.mouse_host,keyboard:result.keyboard_host)
@@ -850,6 +893,10 @@ final class HubHandoff {
         case Int32(MI_HANDOFF_OK): return sending ? "已发送 · \(target.label)" : "\(observed.label) 已就绪"
         case Int32(MI_HANDOFF_NO_MOUSE): return "未找到 \(mouse.label)"
         case Int32(MI_HANDOFF_NO_KEYBOARD): return "未找到 \(keyboard.label)"
+        case Int32(MI_HANDOFF_KEYBOARD_BUSY): return "\(keyboard.label) 被占用"
+        case Int32(MI_HANDOFF_KEYBOARD_INTERFACE): return "\(keyboard.label) 无切换接口"
+        case Int32(MI_HANDOFF_KEYBOARD_REPLY): return "\(keyboard.label) 未返回通道"
+        case Int32(MI_HANDOFF_KEYBOARD_WRITE): return "无法访问 \(keyboard.label)"
         case Int32(MI_HANDOFF_NONE): return "未找到所选键鼠"
         case Int32(MI_HANDOFF_WRONG_HOST): return "实测 \(observed.label)"
         case Int32(MI_HANDOFF_DUPLICATE): return "请断开多余的同型号设备"

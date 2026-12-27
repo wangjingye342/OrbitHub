@@ -321,6 +321,26 @@ do {
     window.displayIfNeeded()
     content.cacheDisplay(in:content.bounds,to:bitmap)
     try bitmap.representation(using:.png,properties:[:])!.write(to:URL(fileURLWithPath:"mac-handoff-methods.png"))
+    // The diagnostic next to Detect must fit with both controls and the
+    // scroll view present. Use a synthetic result without accessing HID.
+    func deviceLabel(_ view:NSView) -> NSTextField? {
+        if let text = view as? NSTextField, text.stringValue == previewHub.handoff.status { return text }
+        for child in view.subviews {
+            if let text = deviceLabel(child) { return text }
+        }
+        return nil
+    }
+    let details = deviceLabel(content)!
+    let observation = MIHandoffResult(code:Int32(MI_HANDOFF_KEYBOARD_REPLY),mouse_host:1,keyboard_host:0)
+    let notice = HubHandoff.message(observation,local:HandoffChannels(mouse:1,keyboard:2),
+        target:HandoffChannels(mouse:2,keyboard:1),sending:false,mouse:.vertical,keyboard:.k380)
+    details.stringValue = HubHandoff.keyboardDetail(observation,summary:notice)
+    content.layoutSubtreeIfNeeded()
+    details.scrollToVisible(details.bounds.insetBy(dx:0,dy:-36))
+    window.displayIfNeeded()
+    precondition(details.bounds.height > 20 && !details.visibleRect.isEmpty)
+    content.cacheDisplay(in:content.bounds,to:bitmap)
+    try bitmap.representation(using:.png,properties:[:])!.write(to:URL(fileURLWithPath:"mac-handoff-detection.png"))
 }
 settings.show(section:.link)
 content.layoutSubtreeIfNeeded()

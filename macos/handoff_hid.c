@@ -1,11 +1,15 @@
 // Local Easy-Switch transport, used only for an explicit probe or handoff.
 // All device lifetimes and callbacks belong to the caller's serial worker.
 #include "../shared/handoff.h"
+#ifdef MI_HANDOFF_TEST_IOKIT
+#include "../tests/mac-handoff-stubs.h"
+#else
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/hid/IOHIDManager.h>
 #include <IOKit/hid/IOHIDQueue.h>
 #include <IOKit/hid/IOHIDKeys.h>
 #include <os/log.h>
+#endif
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -13,15 +17,15 @@
 #include <time.h>
 
 #define HANDOFF_MODE CFSTR("cn.monitorinput.switcher.handoff")
-enum { WRITE_MS = 200, REPLY_MS = 250, BLUETOOTH_REPLY_MS = 450 };
+enum { REPLY_MS = 250, BLUETOOTH_REPLY_MS = 450 };
 
 typedef struct {
     MIHandoff *scan;
     IOHIDDeviceRef device;
     IOHIDQueueRef queue;
     unsigned char request[20], reply[20];
-    int writing, waiting, failed;
-    int reports, direct, occupied, timeouts;
+    int opened, waiting, failed, hint;
+    int reports, direct, occupied, timeouts, written;
     IOReturn last_error;
 } Channel;
 
@@ -44,14 +48,6 @@ static void note_error(Channel *ch, IOReturn status) {
         ch->scan->permission = 1;
     ch->failed = 1;
     ch->last_error = status;
-}
-
-static void written(void *ctx, IOReturn status, void *sender, IOHIDReportType type,
-                    uint32_t reportID, uint8_t *report, CFIndex length) {
-    (void)sender; (void)type; (void)reportID; (void)report; (void)length;
-    Channel *ch = ctx;
-    if (status != kIOReturnSuccess) note_error(ch, status);
-    ch->writing = 0;
 }
 
 // A vendor element normally contains only the payload. Some interfaces
@@ -84,50 +80,88 @@ static void responses(void *ctx, IOReturn status, void *sender) {
 static int exchange(void *ctx, const unsigned char *out, int length,
                     unsigned char *reply, int expect_reply) {
     Channel *ch = ctx;
-    if (ch->failed || ch->writing || !out || (expect_reply && !reply) ||
+    if (ch->failed || !out || (expect_reply && !reply) ||
         !((out[0] == 0x10 && length == 7) || (out[0] == 0x11 && length == 20))) return 0;
     ch->waiting = 0;
     responses(ch, kIOReturnSuccess, NULL); // discard earlier vendor notifications
     if (ch->failed) return 0;
     memcpy(ch->request, out, (size_t)length);
     ch->waiting = expect_reply;
-    ch->writing = 1;
-    // IOKit takes a timeout in milliseconds, CFRunLoop takes seconds.
-    // Match the Windows wake-up allowance for Bluetooth keyboards without
-    // charging that delay to USB slots or ever repeating a switch command.
+
+    // Bluetooth can deliver the reply without ever completing the async
+    // SetReport callback. Write synchronously on the serial HID worker,
+    // never on the main thread. Only read-only discovery can try another
+    // format. A ChangeHost must never be replayed after radio disconnect.
+    IOReturn result = IOHIDDeviceSetReport(ch->device, kIOHIDReportTypeOutput,
+                                           out[0], ch->request, length);
+    if (result != kIOReturnSuccess) {
+        ch->waiting = 0;
+        if (expect_reply && ch->direct && (result == kIOReturnUnsupported ||
+            result == kIOReturnBadArgument || result == kIOReturnTimeout)) {
+            ch->last_error = result;
+        } else note_error(ch, result);
+        return 0;
+    }
+    ++ch->written;
+    if (!expect_reply) return 1;
+
     const int read_ms = ch->direct ? BLUETOOTH_REPLY_MS : REPLY_MS;
-    const double deadline = now_seconds() + (expect_reply ? read_ms : WRITE_MS) * .001;
-    IOReturn result = IOHIDDeviceSetReportWithCallback(ch->device, kIOHIDReportTypeOutput,
-        out[0], ch->request, length, WRITE_MS, written, ch);
-    if (result != kIOReturnSuccess) { note_error(ch, result); return 0; }
-    while (!ch->failed && (ch->writing || ch->waiting)) {
+    const double deadline = now_seconds() + read_ms * .001;
+    // A fast reply may be queued before SetReport returns.
+    responses(ch, kIOReturnSuccess, NULL);
+    while (!ch->failed && ch->waiting) {
         double remaining = deadline - now_seconds();
         if (remaining <= 0) break;
         SInt32 why = CFRunLoopRunInMode(HANDOFF_MODE, remaining, true);
+        if (ch->waiting && !ch->failed) responses(ch, kIOReturnSuccess, NULL);
         if (why == kCFRunLoopRunFinished || why == kCFRunLoopRunStopped) break;
     }
-    // Never recycle the buffer for a pending write. Missing replies from
-    // unused receiver slots, in contrast, must not block the next slot.
-    if (ch->writing) note_error(ch, kIOReturnTimeout);
     if (!ch->failed && ch->waiting) ++ch->timeouts;
-    if (ch->failed || ch->waiting) return 0;
-    if (expect_reply) memcpy(reply, ch->reply, sizeof ch->reply);
+    if (ch->failed || ch->waiting) { ch->waiting = 0; return 0; }
+    memcpy(reply, ch->reply, sizeof ch->reply);
     return 1;
 }
 
 static void close_channel(Channel *ch) {
-    if (!ch->queue) return;
-    CFRunLoopRef loop = CFRunLoopGetCurrent();
-    IOHIDQueueStop(ch->queue);
-    IOHIDQueueUnscheduleFromRunLoop(ch->queue, loop, HANDOFF_MODE);
-    IOHIDDeviceUnscheduleFromRunLoop(ch->device, loop, HANDOFF_MODE);
-    CFRelease(ch->queue);
-    IOHIDDeviceClose(ch->device, kIOHIDOptionsTypeNone);
+    if (ch->queue) {
+        CFRunLoopRef loop = CFRunLoopGetCurrent();
+        IOHIDQueueStop(ch->queue);
+        IOHIDQueueUnscheduleFromRunLoop(ch->queue, loop, HANDOFF_MODE);
+        IOHIDDeviceUnscheduleFromRunLoop(ch->device, loop, HANDOFF_MODE);
+        CFRelease(ch->queue);
+        ch->queue = NULL;
+    }
+    if (ch->opened) IOHIDDeviceClose(ch->device, kIOHIDOptionsTypeNone);
+    ch->opened = 0;
+}
+
+static int open_device(Channel *ch) {
+    if (ch->opened) return 1;
+    IOReturn status = IOHIDDeviceOpen(ch->device, kIOHIDOptionsTypeNone);
+    // IOHIDLib considers an exclusive-access response an open connection,
+    // but drops input until the seizing client leaves. Never seize it.
+    ch->opened = status == kIOReturnSuccess || status == kIOReturnExclusiveAccess;
+    if (status != kIOReturnSuccess) note_error(ch, status);
+    return status == kIOReturnSuccess;
+}
+
+static int complete_element(uint32_t id, uint32_t bits, uint32_t count) {
+    // Apple IOHIDElementPrivate::valueElement can fold all the bytes into
+    // reportSize while IOHIDElementGetReportCount still returns rawReportCount.
+    // For a long HID++ value both (8,19) and (152,19) denote 19 bytes.
+    // Validate the actual byte length and request ID again in responses().
+    unsigned payload = id == 0x11 ? 19 : 6;
+    uint64_t total = (uint64_t)bits * count;
+    if (total == payload * 8 || total == (payload + 1) * 8) return 1;
+    return (bits == payload * 8 && count == payload) ||
+           (bits == (payload + 1) * 8 && count == payload + 1);
 }
 
 static int open_channel(Channel *ch) {
-    // Match report elements, not primary usage. A composite Bluetooth
-    // device may advertise the mouse or keyboard collection first.
+    // For an exact Bluetooth model, check the open result first. A denied
+    // CopyMatchingElements just returns NULL and hides the permission error.
+    // For a USB receiver never open its ordinary mouse/keyboard interfaces.
+    if (ch->direct && !open_device(ch)) return 0;
     CFArrayRef all = IOHIDDeviceCopyMatchingElements(ch->device, NULL, 0);
     if (!all) return 0;
     unsigned input = 0, output = 0;
@@ -140,46 +174,51 @@ static int open_channel(Channel *ch) {
         IOHIDElementType type = IOHIDElementGetType(e);
         if (type == kIOHIDElementTypeOutput) output |= 1u << ix;
         if (type < kIOHIDElementTypeInput_Misc || type > kIOHIDElementTypeInput_ScanCodes) continue;
-        uint32_t bits = IOHIDElementGetReportSize(e), count = IOHIDElementGetReportCount(e);
-        uint32_t payload = ix ? 19 : 6;
-        uint64_t total = (uint64_t)bits * count;
-        if (total != payload*8 && total != (payload+1)*8) continue;
-        reports[ix] = e;
+        uint32_t bits = IOHIDElementGetReportSize(e);
+        if (!complete_element(id, bits, IOHIDElementGetReportCount(e))) continue;
+        // A usage range can also expose individual bytes with the raw count.
+        // Prefer a single, complete element regardless of enumeration order.
+        if (!reports[ix] || bits > IOHIDElementGetReportSize(reports[ix])) reports[ix] = e;
         input |= 1u << ix;
     }
-    if (input & output) {
-        IOReturn status = IOHIDDeviceOpen(ch->device, kIOHIDOptionsTypeNone);
-        if (status != kIOReturnSuccess) note_error(ch, status);
-        else {
-            ch->queue = IOHIDQueueCreate(kCFAllocatorDefault, ch->device, 24, 0);
-            if (ch->queue) {
-                for (int i = 0; i < 2; ++i)
-                    if (reports[i]) IOHIDQueueAddElement(ch->queue, reports[i]);
-                CFRunLoopRef loop = CFRunLoopGetCurrent();
-                IOHIDDeviceScheduleWithRunLoop(ch->device, loop, HANDOFF_MODE);
-                IOHIDQueueRegisterValueAvailableCallback(ch->queue, responses, ch);
-                IOHIDQueueScheduleWithRunLoop(ch->queue, loop, HANDOFF_MODE);
-                IOHIDQueueStart(ch->queue);
-            } else IOHIDDeviceClose(ch->device, kIOHIDOptionsTypeNone);
+    if ((input & output) && open_device(ch)) {
+        ch->queue = IOHIDQueueCreate(kCFAllocatorDefault, ch->device, 24, 0);
+        if (ch->queue) {
+            for (int i = 0; i < 2; ++i) {
+                if (!reports[i]) continue;
+                IOHIDQueueAddElement(ch->queue, reports[i]);
+                if (!IOHIDQueueContainsElement(ch->queue, reports[i])) input &= ~(1u << i);
+            }
+            CFRunLoopRef loop = CFRunLoopGetCurrent();
+            IOHIDDeviceScheduleWithRunLoop(ch->device, loop, HANDOFF_MODE);
+            IOHIDQueueRegisterValueAvailableCallback(ch->queue, responses, ch);
+            IOHIDQueueScheduleWithRunLoop(ch->queue, loop, HANDOFF_MODE);
+            IOHIDQueueStart(ch->queue);
         }
     }
     CFRelease(all);
-    if (!ch->queue) return 0;
+    if (!ch->queue || !(input & output)) return 0;
     ch->reports = (int)(input & output);
-    return (input & output & 2) ? 20 : 7;
+    return (ch->reports & 2) ? 20 : 7;
 }
 
 static void probe(Channel *ch) {
     const int hint = mi_handoff_model(number(ch->device, CFSTR(kIOHIDProductIDKey)));
     MIHandoff *scan = ch->scan;
     if (hint < 0 || !mi_handoff_accepts(scan, hint)) return;
+    ch->hint = hint;
     ch->direct = hint != 0;
     int length = open_channel(ch);
-    if (!length) return;
+    if (!length) { close_channel(ch); return; }
     if (hint) {
-        int slot = hint == MI_K380 ? 0 : 255;
-        if (!mi_handoff_offer(scan, ch, exchange, slot, length, hint) && !ch->failed)
-            mi_handoff_offer(scan, ch, exchange, 255-slot, length, hint);
+        const int first = hint == MI_K380 ? 0 : 255;
+        // Prefer the same format as Windows. Some Bluetooth stacks advertise
+        // both sizes but only deliver replies to the short form. Retain the
+        // exact length and address that returned a verified current channel.
+        for (int n = length; n && !ch->failed; n = n == 20 && (ch->reports & 1) ? 7 : 0) {
+            if (mi_handoff_offer(scan, ch, exchange, first, n, hint)) return;
+            if (!ch->failed && mi_handoff_offer(scan, ch, exchange, 255-first, n, hint)) return;
+        }
     } else {
         ch->occupied = mi_handoff_receiver(scan, ch, exchange, length, ch->reports == 3);
     }
@@ -215,6 +254,23 @@ void mi_handoff_scan(MIHandoff *scan) {
             scan->error = scan->permission ? MI_HANDOFF_PERMISSION : MI_HANDOFF_FAILED;
     }
     mi_handoff_finish(scan);
+    if (scan->result == MI_HANDOFF_NO_KEYBOARD && channels) {
+        // Report the furthest point reached on any matching interface. A
+        // sibling lacking vendor reports is not evidence of disconnection.
+        int seen = 0, busy = 0, writes = 0, replies = 0;
+        for (CFIndex i = 0; i < count; ++i) {
+            const Channel *ch = &channels[i];
+            if (ch->hint != scan->keyboard) continue;
+            seen = 1;
+            busy |= ch->last_error == kIOReturnExclusiveAccess;
+            writes |= ch->reports != 0 || ch->last_error != kIOReturnSuccess;
+            replies |= ch->written != 0;
+        }
+        if (replies) scan->result = MI_HANDOFF_KEYBOARD_REPLY;
+        else if (busy) scan->result = MI_HANDOFF_KEYBOARD_BUSY;
+        else if (writes) scan->result = MI_HANDOFF_KEYBOARD_WRITE;
+        else if (seen) scan->result = MI_HANDOFF_KEYBOARD_INTERFACE;
+    }
     if (scan->result != MI_HANDOFF_OK) {
         int direct = 0, receivers = 0, slots = 0, fallback = 0, timeouts = 0;
         unsigned error = 0;

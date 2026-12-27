@@ -36,6 +36,8 @@ jobs:
           ./hub-layout
           clang -std=c11 -O2 tests/handoff.c shared/handoff.c -o handoff-test
           ./handoff-test
+          clang -std=c11 -Wall -Wextra -Werror -O2 tests/mac-handoff-io.c shared/handoff.c -o mac-handoff-test
+          ./mac-handoff-test
           clang -O2 tests/pair.c shared/pair.c shared/wire.c shared/monocypher/monocypher.c -o pair-test
           ./pair-test
 
@@ -212,6 +214,8 @@ jobs:
           ./hub-layout.exe
           gcc -std=c11 -O2 tests/handoff.c shared/handoff.c -o handoff-test.exe
           ./handoff-test.exe
+          gcc -std=c11 -Wall -Wextra -Werror -O2 tests/mac-handoff-io.c shared/handoff.c -o mac-handoff-test.exe
+          ./mac-handoff-test.exe
           g++ -std=c++17 -O2 -static tests/handoff-gate.cpp -o handoff-gate.exe
           ./handoff-gate.exe
           g++ -std=c++17 -O2 -static tests/handoff-windows.cpp -o handoff-control.exe -luser32

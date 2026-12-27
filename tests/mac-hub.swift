@@ -390,6 +390,19 @@ do {
         precondition(release(hold,1.1,0,[],false,false) == .cancelled)
         precondition(hold.state(at:1.2,point:.zero,buttons:0,modifiers:[],mainKeyDown:false,
                                 atEdge:true,newKeyPress:true) == .cancelled)
+        // With both edges off there is no poll before the first Carbon
+        // release. A layout already active at release must not cancel it.
+        do {
+            let handoff = HubHandoff()
+            for layout in [true,false] {
+                let first = handoff.previewShortcut(layout:layout,firstPoll:layout)!
+                precondition(release(first,first.began+0.02,0,.option) == .waiting)
+                precondition(release(first,first.began+0.04) == .ready)
+            }
+            // An actual layout change while modifiers are held still cancels.
+            precondition(handoff.previewShortcut(layout:true,firstPoll:false) == nil)
+            precondition(handoff.previewShortcut(layout:false,firstPoll:true) == nil)
+        }
         func notice(_ code:Int32, _ send:Bool, _ m:Int32, _ k:Int32) -> String {
             let result = MIHandoffResult(code:code,mouse_host:m,keyboard_host:k)
             return HubHandoff.message(result,local:local,target:HandoffChannels(mouse:2,keyboard:1),
@@ -401,6 +414,21 @@ do {
         precondition(notice(4,true,0,1) == "实测 鼠标 未知 · 键盘 1")
         precondition(notice(7,true,1,2) == "请手动切回鼠标 1、键盘 2")
         precondition(notice(1,false,0,2).contains("MX Master 3"))
+        precondition(notice(2,false,1,0).contains("未找到 K380"))
+        precondition(notice(11,false,1,0).contains("K380 被占用"))
+        precondition(notice(12,false,1,0).contains("K380 无切换接口"))
+        precondition(notice(13,true,1,0).contains("K380 未返回通道"))
+        precondition(notice(14,true,1,0).contains("无法访问 K380"))
+        for code in [2,11,12,13,14].map(Int32.init) {
+            let summary = notice(code,true,1,0)
+            let detail = HubHandoff.keyboardDetail(MIHandoffResult(code:code,mouse_host:1,keyboard_host:0),summary:summary)
+            precondition(detail.hasPrefix("鼠标 1 · " + summary) && detail.contains("\n请"))
+            for enlarged in [false,true] {
+                let font = NSFont.monospacedDigitSystemFont(ofSize:enlarged ? 15 : 13,weight:.medium)
+                let w = (summary as NSString).size(withAttributes:[.font:font]).width
+                precondition(w <= (enlarged ? 176 : 155))
+            }
+        }
         let third = HandoffChannels(mouse:3,keyboard:3)
         precondition(HubHandoff.message(MIHandoffResult(code:0,mouse_host:1,keyboard_host:2),
             local:local,target:third,sending:true,mouse:.vertical,keyboard:.mxKeys) == "已发送 · 鼠标 3 · 键盘 3")
