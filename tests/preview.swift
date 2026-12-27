@@ -82,6 +82,12 @@ do {
     precondition(clients.update(2) == "Codex 未检测到 · Antigravity 可用")
     precondition(clients.update(3) == "Codex 可用 · Antigravity 可用")
 
+    var active = AgentVoiceSources()
+    precondition(active.update(3,clients:2) == "Codex 可用 · Antigravity IDE 可读")
+    for _ in 0..<2 { precondition(active.update(3,clients:1).contains("App/IDE 可读")) }
+    precondition(active.update(3,clients:1) == "Codex 可用 · Antigravity App 可读")
+    precondition(active.update(3,clients:7).contains("App/IDE/CLI 可读"))
+
     // Enqueue repeated turns from one session without speaking. Simulate
     // recovery after the first delegate stalls and reject its late timeout.
     var playback = AgentSpeechQueue()
@@ -500,7 +506,7 @@ for dark in [false,true] {
             var unavailable = AgentVoiceSources()
             let details = AgentVoice.shared.detectionDetail.components(separatedBy:"\n")
             precondition(details.count == 2)
-            for line in details + [unavailable.update(0), "下午 08:55:21 · 已播报 Antigravity · 需要你确认"] {
+            for line in details + [unavailable.update(0), unavailable.update(2,clients:7), "下午 08:55:21 · 已播报 Antigravity · 需要你确认"] {
                 precondition((line as NSString).size(withAttributes:[.font:NSFont.systemFont(ofSize:11)]).width <= 275)
             }
             attention.onToggle?(false)

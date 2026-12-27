@@ -117,7 +117,9 @@ struct Watch {
         string lookup="SELECT ";
         lookup+=titles && nameColumn.stmt ? "substr(name,1,80)" : "NULL";
         lookup+=",archived,coalesce(source,'') LIKE '%subagent%'";
-        if(pathColumn.stmt)lookup+=" OR coalesce(agent_path,'')<>''";
+        // Desktop root threads may identify themselves explicitly. Keep
+        // nested paths, subagent sources and spawned threads excluded.
+        if(pathColumn.stmt)lookup+=" OR coalesce(agent_path,'') NOT IN ('','/root')";
         lookup+=" FROM threads WHERE id=?1";
         Query schema(state,(lookup+" LIMIT 0").c_str());
         if(!schema.stmt)return false;
@@ -213,14 +215,30 @@ struct Watch {
         while((rc=rows.next())==row){
             auto id=rows.text(0),status=rows.text(1),step=rows.text(4);
             auto modified=rows.number(5),input=rows.number(6);
-            if(modified>100000000000LL)modified/=1000;
+            // Numeric timestamps may arrive as seconds, ms, us or ns.
+            while(modified>100000000000LL)modified/=1000;
+            while(input>100000000000000LL)input/=1000;
             if(input>0 && input<100000000000LL)input*=1000;
             if(input<0 || input>(now+5)*1000)input=0;
             if(step.empty() && input)step="t"+std::to_string(input);
-            if(id.empty() || step.empty() || id.size()+step.size()>139)continue;
+            if(id.empty() || id.size()+step.size()>139)continue;
 
             auto prev=source.seen.find(id);
             const GravityTurn* old=prev==source.seen.end()?nullptr:&prev->second;
+            bool cancelled=rows.number(3)!=0 || status=="CASCADE_RUN_STATUS_CANCELLED" ||
+                status=="CASCADE_RUN_STATUS_CANCELED" || status=="CASCADE_RUN_STATUS_FAILED";
+            // While the producer rewrites the summary both turn markers can
+            // briefly be NULL. Do not lose a long run or re-arm history.
+            // Never emit without a turn marker, even on a reported idle.
+            if(step.empty()){
+                if(old){
+                    auto held=*old;
+                    if(cancelled){held.observed=false;held.settled=true;}
+                    if(source.lastPoll<now-90)held.observed=false;
+                    snapshot[id]=held;
+                }
+                continue;
+            }
             // A temporary null step must not re-announce the same user
             // input when its index is written later.
             bool same=old && (old->step==step || (input && input==old->input &&
@@ -228,8 +246,6 @@ struct Watch {
             const bool reused=same && old->input && input>old->input;
             if(reused)same=false;
             if(same && !input)input=old->input;
-            bool cancelled=rows.number(3)!=0 || status=="CASCADE_RUN_STATUS_CANCELLED" ||
-                status=="CASCADE_RUN_STATUS_CANCELED" || status=="CASCADE_RUN_STATUS_FAILED";
             bool running=status=="CASCADE_RUN_STATUS_RUNNING" || rows.number(2)!=0;
             bool idle=status=="CASCADE_RUN_STATUS_IDLE" && !running;
             bool settled=cancelled || (same && old->settled);
@@ -292,12 +308,15 @@ struct Watch {
             if(it->second<now-120)it=gravityEmitted.erase(it);
             else ++it;
         }
-        bool ready=false;
-        for(auto folder:{"antigravity","antigravity-ide","antigravity-cli"})
-            if(gravitySource(gravitySources[folder],folder,titles,now))ready=true;
-        return ready;
+        int bit=1;
+        gravityClients=0;
+        for(auto folder:{"antigravity","antigravity-ide","antigravity-cli"}){
+            if(gravitySource(gravitySources[folder],folder,titles,now))gravityClients|=bit;
+            bit<<=1;
+        }
+        return gravityClients!=0;
     }
-    int available=0;
+    int available=0,gravityClients=0;
     int poll(bool titles,char* agent,char* kind,char* title,char* id){
         if(pending.empty()){
             auto now=nowSeconds();
@@ -321,6 +340,7 @@ void* oh_agents_open(const char* home){
 }
 void oh_agents_close(void* p){delete static_cast<Watch*>(p);}
 int oh_agents_sources(void* p){return p?static_cast<Watch*>(p)->available:0;}
+int oh_agents_gravity_sources(void* p){return p?static_cast<Watch*>(p)->gravityClients:0;}
 int oh_agents_poll(void* p,int titles,char* agent,char* kind,char* title,char* id){
     if(!agent || !kind || !title || !id)return -1;
     *agent=*kind=*title=*id=0;

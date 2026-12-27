@@ -34,6 +34,8 @@ def native(folder):
         api.oh_agents_close.restype = None
         api.oh_agents_sources.argtypes = [c.c_void_p]
         api.oh_agents_sources.restype = c.c_int
+        api.oh_agents_gravity_sources.argtypes = [c.c_void_p]
+        api.oh_agents_gravity_sources.restype = c.c_int
         api.oh_agents_poll.argtypes = [c.c_void_p, c.c_int] + [c.POINTER(c.c_char)] * 4
         api.oh_agents_poll.restype = c.c_int
         yield api
@@ -60,6 +62,7 @@ def watch(api, home):
         return tuple(b.value.decode("utf-8") for b in buffers)
 
     poll.sources = lambda: api.oh_agents_sources(handle)
+    poll.clients = lambda: api.oh_agents_gravity_sources(handle)
     try:
         yield poll
     finally:
@@ -195,6 +198,28 @@ def test_codex_followups(api, home):
             assert poll() == ("codex", "complete", "", key)
             assert poll() == 0
 
+        # A separate chat can finish first while the top-level agent is
+        # running. Explicit /root metadata does not indicate a subagent.
+        meta.execute("ALTER TABLE threads ADD COLUMN agent_path")
+        for key, path, source in [("main", "/root", "desktop"),
+                                  ("side", "", "desktop"),
+                                  ("worker", "/root/worker", "desktop"),
+                                  ("subroot", "/root", "subagent"),
+                                  ("spawnroot", "/root", "desktop")]:
+            meta.execute("INSERT INTO threads VALUES(?,0,?,'PRIVATE',?)", (key, source, path))
+        meta.execute("INSERT INTO thread_spawn_edges VALUES('spawnroot')")
+        write("main", "main-turn", status="inProgress", final=None, end=None)
+        for key in ("worker", "subroot", "spawnroot"):
+            write(key, key)
+        write("main", "worker-turn", root="main-turn")
+        write("side", "side-turn")
+        assert poll() == ("codex", "complete", "", "side-turn")
+        assert poll() == 0
+        db.execute("""UPDATE thread_turns SET status='completed', completed_at=?,
+            final_agent_item_id='out' WHERE turn_id='main-turn'""", (int(time.time()),))
+        assert poll() == ("codex", "complete", "", "main-turn")
+        assert poll() == 0
+
         write("missing", "r1")
         write("missing", "r2")
         write("archived", "bad1")
@@ -214,7 +239,7 @@ def test_codex_followups(api, home):
             assert item[:3] == ("codex", "complete", "")
             expected.remove(item[3])
         assert not expected and poll() == 0 and poll.sources() == 1
-        meta.execute("INSERT INTO threads VALUES('missing',0,'desktop','PRIVATE')")
+        meta.execute("INSERT INTO threads VALUES('missing',0,'desktop','PRIVATE',NULL)")
         assert poll() == 0
 
 
@@ -243,6 +268,17 @@ def test_antigravity(api, home):
                 assert poll() == 0
                 gravity(db, thread, step)
                 assert poll() == 0
+            # A split write may briefly omit the step. Retain the observed
+            # long-running task, and never re-announce a settled one.
+            gravity(db, "long", 5, RUNNING, age=3600)
+            assert poll() == 0
+            gravity(db, "long", None, age=3600)
+            gravity(db, "r", None)
+            assert poll() == 0
+            gravity(db, "long", 5, age=3600)
+            gravity(db, "r", 3)
+            assert poll() == ("antigravity", "complete", "测试对话", "long:5")
+            assert poll() == 0
             gravity(db, "r", 4)  # a complete turn between polls
             assert poll(False) == ("antigravity", "complete", "", "r:4")
             assert poll() == 0
@@ -293,12 +329,18 @@ def test_antigravity_sources(api, home):
         write("previous", 1)
         write("long", 5, RUNNING, now-3600, now-3600)
         assert poll() == 0
+        assert poll.clients() == 2
         now = int(time.time())
         write("first", 0, modified=now * 1000)
         write("child", 0, parent="first")
         write("imported", 2, entered=now-3600)
         assert poll() == ("antigravity", "complete", "IDE", "first:0")
         assert poll() == 0
+        for scale in (10**6, 10**9):
+            stamp = now * scale
+            write("high-res", scale, modified=stamp, entered=stamp)
+            assert poll() == ("antigravity", "complete", "IDE", f"high-res:{scale}")
+            assert poll() == 0
         write("delayed", None)
         assert poll() == ("antigravity", "complete", "IDE", f"delayed:t{now*1000}")
         write("delayed", 0)
@@ -328,6 +370,7 @@ def test_antigravity_sources(api, home):
         with closing(connect("antigravity", ", last_user_input_step_index, title")) as app:
             write("late-history", 1, db=app)
             assert poll() == 0
+            assert poll.clients() == 3
             # The same summary can be mirrored in more than one data root.
             now = int(time.time())
             write("shared", 3, db=ide)
@@ -337,9 +380,11 @@ def test_antigravity_sources(api, home):
             write("from-ide", 1, db=ide)
             with locked(home / ".gemini/antigravity/conversation_summaries.db"):
                 assert poll(False) == ("antigravity", "complete", "", "from-ide:1")
+                assert poll.clients() == 2
                 assert poll() == 0
         with closing(connect("antigravity-cli", "")) as cli:
             assert poll() == 0
+            assert poll.clients() == 7
             # The CLI starts after an IPC/locking test and has its own
             # baseline. Never timestamp a new CLI task before that baseline.
             now = int(time.time())

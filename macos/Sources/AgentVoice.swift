@@ -168,13 +168,17 @@ struct AgentVoiceRecent {
 // Report compatible metadata per client. Ignore two transient read
 // failures (for example an exclusive write) before changing a live label.
 struct AgentVoiceSources {
-    private var misses = [3,3]
-    mutating func update(_ mask: Int32) -> String {
+    private var misses = [3,3,3,3,3]
+    mutating func update(_ sources: Int32, clients: Int32 = 0) -> String {
+        let mask = (sources & 3) | ((clients & 7) << 2)
         for i in misses.indices {
             misses[i] = (mask & (1 << i)) != 0 ? 0 : min(3,misses[i]+1)
         }
         let codex = misses[0] < 3 ? "可用" : "未检测到"
-        let gravity = misses[1] < 3 ? "可用" : "未检测到"
+        let names = ["App", "IDE", "CLI"]
+        let readable = names.indices.filter { misses[$0+2] < 3 }.map { names[$0] }
+        let gravity = readable.isEmpty ? (misses[1] < 3 ? "可用" : "未检测到")
+                                       : readable.joined(separator:"/") + " 可读"
         return "Codex \(codex) · Antigravity \(gravity)"
     }
 }
@@ -410,7 +414,7 @@ private final class AgentVoiceWorker {
                     items.append(item)
                 }
             }
-            state = sources.update(oh_agents_sources(database))
+            state = sources.update(oh_agents_sources(database), clients:oh_agents_gravity_sources(database))
         } else if inbox == nil {
             state = "无法打开本机事件目录，请检查访问权限。"
         }
