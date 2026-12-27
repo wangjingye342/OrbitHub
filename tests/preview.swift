@@ -335,8 +335,14 @@ for (width, height, scale, expected) in [(2560,1080,1,true), (3840,1080,1,true),
 }
 // Capture every settings page with sample names, addresses and permissions.
 UserDefaults.standard.register(defaults:["SharedDisplay":"LHC907D","LinkEnabled":true])
-if let info = NSDictionary(contentsOfFile:"macos/Info.plist"),
-   let version = info["OrbitHubReleaseVersion"] as? String { Link.version = version }
+// Local previews render in a fresh output directory. Read the exact bundle
+// just built, or use the source plist when running from the repository.
+let previewPlist = ProcessInfo.processInfo.environment["ORBITHUB_PREVIEW_PLIST"] ?? "macos/Info.plist"
+guard let previewInfo = NSDictionary(contentsOfFile:previewPlist),
+      let previewVersion = previewInfo["OrbitHubReleaseVersion"] as? String, !previewVersion.isEmpty else {
+    fatalError("Missing OrbitHubReleaseVersion in preview Info.plist")
+}
+Link.version = previewVersion
 // Change the host appearance, never the windows under test. The initial
 // open, live changes and independently opened panels must all stay dark.
 let originalAppearance = app.appearance
@@ -469,6 +475,7 @@ for dark in [false,true] {
         if section == .hub { precondition(!labels.contains("设备与屏幕") && !labels.contains("剪贴板同步")) }
         if section == .general {
             let buttons = allButtons(content)
+            precondition(labels.contains("当前版本 v\(previewVersion)"))
             let test = buttons.first { $0.title == "试听" }!
             precondition(buttons.contains { $0.title == "接入智能体" })
             func voiceControls(_ view:NSView) -> [NSControl] {
@@ -753,7 +760,14 @@ let restartButton = guideButtons.first { $0.title == "重启复查…" }!
 precondition(guideButtons.contains { $0.title == "在访达中显示" })
 var observedAccess = [Bool]()
 Permissions.inputChecked = { observedAccess.append($0.canListen) }
+// A first request followed by a denial must not hide the repair action
+// forever. This preview never contacts System Settings or resets a grant.
+let inputSettings = guideButtons.first { $0.identifier?.rawValue == Permissions.Pane.input.rawValue }!
+Permissions.previewAccess = .init(policy: .unknown, canListen: false)
+inputSettings.performClick(nil)
 Permissions.previewAccess = .init(policy: .denied, canListen: false)
+precondition(Permissions.refreshIfVisible())
+precondition(visibleLabels(privacy).contains { $0.contains("若列表中没有应用") })
 recheckButton.performClick(nil)
 precondition(observedAccess.last == false && visibleLabels(privacy).contains("访问受限"))
 privacy.layoutSubtreeIfNeeded()

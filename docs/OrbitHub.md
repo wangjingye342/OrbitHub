@@ -10,12 +10,12 @@
 
 **已安装 OrbitHub 3.x**　点工具台左侧的星环，选择「通用 → 检查更新」。建议在每台电脑上完成更新后再启用设置同步。若刚发布时还看不到新版，稍后再试，或直接下载安装包。
 
-**手动安装**　从 [v3.3.1 发布页](https://github.com/wangjingye342/OrbitHub/releases/tag/v3.3.1) 下载对应安装包和 [SHA256SUMS.txt](https://github.com/wangjingye342/OrbitHub/releases/download/v3.3.1/SHA256SUMS.txt)。Windows 安装程序未签名，Mac 应用使用临时签名，未经 Apple 公证，系统可能显示安全警告。请确认下载来源，在下载目录运行对应命令，将输出与校验文件中同名条目逐位比对。若不一致，请勿安装。
+**手动安装**　从 [v3.3.2 发布页](https://github.com/wangjingye342/OrbitHub/releases/tag/v3.3.2) 下载对应安装包和 [SHA256SUMS.txt](https://github.com/wangjingye342/OrbitHub/releases/download/v3.3.2/SHA256SUMS.txt)。Windows 安装程序未签名，Mac 应用使用临时签名，未经 Apple 公证，系统可能显示安全警告。请确认下载来源，在下载目录运行对应命令，将输出与校验文件中同名条目逐位比对。若不一致，请勿安装。
 
 **Windows 10 / 11 x64** 在 PowerShell 中运行
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\OrbitHub-Setup-3.3.1.exe
+Get-FileHash -Algorithm SHA256 .\OrbitHub-Setup-3.3.2.exe
 ```
 
 运行安装程序，升级时沿用原安装目录。主程序文件仍为 `MonitorInput.exe`，保留原来的 `inputs.ini` 和开机启动选择。
@@ -23,13 +23,13 @@ Get-FileHash -Algorithm SHA256 .\OrbitHub-Setup-3.3.1.exe
 **Apple Silicon Mac，macOS 12 或更高版本** 在终端中运行
 
 ```shell
-shasum -a 256 OrbitHub-3.3.1.dmg
+shasum -a 256 OrbitHub-3.3.2.dmg
 ```
 
 - **首次安装**　打开 DMG，将 `OrbitHub.app` 拖到「应用程序」，从这里启动。请勿从磁盘映像运行或更新。
 - **手动升级**　先退出旧版。如果「应用程序」中只有原来的 `MonitorInput.app`，请先将它改名为 `OrbitHub.app`，再从 DMG 拖入新版，确认替换自己的旧版。如果已有两个副本，请先核对位置和版本，只保留要使用的一份。不要覆盖其他同名应用。打开新版后，已开启的登录项会更新路径，原来关闭的仍会关闭。macOS 可能要求重新授予输入监控或文件访问权限。
 
-`OrbitHub-3.3.1-macOS.zip` 和 `OrbitHub-3.3.1.zip` 分别供新版和旧版更新器使用。手动安装只需 DMG。
+`OrbitHub-3.3.2-macOS.zip` 和 `OrbitHub-3.3.2.zip` 分别供新版和旧版更新器使用。手动安装只需 DMG。
 
 **从 MonitorInput 2.x 升级**时，请在每台电脑上手动安装一次。新旧版本共用安装标识和偏好，请勿同时运行。升级后先检查显示器、联动设备及剪贴板授权。后续在「左侧星环 → 通用 → 检查更新」获取新版。在「通用」也能设置开机启动。
 
@@ -47,7 +47,7 @@ shasum -a 256 OrbitHub-3.3.1.dmg
 
 选择「打开设置」，在对应页面找到 OrbitHub 并授权。返回时会自动复查，也可以点「重新检查」。部分系统只能打开「隐私与安全性」主页，请按项目名查找。列表中没有 OrbitHub 时，请先使用一次对应功能。系统没有独立开关的项目会标为「无需设置」。
 
-可随时从「左侧星环 → 通用 → 权限检查」重新打开，也可从「设备与同步」或「键鼠切换」进入。「重新检查」会显示复查时间，不会重新申请权限或重启应用。
+可随时从「左侧星环 → 通用 → 权限检查」重新打开，也可从「设备与同步」或「键鼠切换」进入。「重新检查」会显示复查时间，不会重新申请权限或重启应用。如果首次申请后系统拒绝了输入监控，手动复查会恢复「重新授权」入口。
 
 **输入监控已打开，但键鼠仍切不过去**
 
@@ -290,6 +290,6 @@ Windows 优先识别系统新通知。若应用只发提示音或不说明状态
 ## 构建与测试
 
 - Windows 安装支持 C++17 的 MinGW-w64 工具链，在仓库根目录运行 `windows\build.bat`，或在 Git Bash 中执行 `bash windows/build.sh`。自定义显示器配置 `inputs.ini` 位于程序目录。
-- Mac 安装 Xcode 命令行工具，在仓库根目录运行 `/bin/bash macos/build.sh`，默认构建 arm64。运行 `/bin/bash macos/preview.command` 可按本机架构编译、验证签名、执行暂存区和 AppKit 界面测试，再打开产物目录。该脚本不会安装或启动应用。
+- Mac 安装 Xcode 命令行工具，在仓库根目录运行 `/bin/bash macos/build.sh`，默认构建 arm64。运行 `/bin/bash macos/preview.command` 可按本机架构编译、验证签名、执行暂存区和 AppKit 界面测试，再打开产物目录。该脚本不会安装或启动应用。若要在终端里查看产物路径且不打开访达，可运行 `/bin/bash macos/preview.command --no-open`。预览设置页显示的是这次生成的应用版本。
 - Mac 正式签名使用同一 Apple 团队的 Developer ID Application 证书，保留原应用标识。参见 [Apple 对跨版本签名身份的说明](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements/)。本机构建指定 `ORBITHUB_SIGNING_TEAM` 与钥匙串证书指纹 `ORBITHUB_SIGNING_IDENTITY`。GitHub 构建使用同名团队变量及 `ORBITHUB_SIGNING_P12_BASE64`、`ORBITHUB_SIGNING_P12_PASSWORD` 两项仓库密钥。不要把证书或口令写入仓库。未配置时仍可构建临时签名版，无法保证升级沿用旧授权。一旦使用团队签名，内置更新会拒绝不同团队或退回临时签名的安装包。
 - `shared/hub_layout.h` 定义模块布局，`shared/shelf.h` 是两端共用的暂存区接口。`tests/hub-layout.c` 检查排列和滚动边界，`tests/shelf-store.cpp` 使用临时目录验证存储限制，`tests/shelf-sync.cpp` 在本地回环网络模拟多台设备。跨系统拖放、权限和实际显示器兼容性仍需真机验证。

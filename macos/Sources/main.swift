@@ -535,6 +535,7 @@ enum Config {
             base = [InputSource(code: 0x0F,title: "DisplayPort",short: "DP"),
                     base[1], base[2], InputSource(code: 0x10,title: "DisplayPort 2",short: "DP2")]
         }
+        #if !HUB_PREVIEW
         let path = ("~/Library/Application Support/MonitorInput/inputs.conf" as NSString)
             .expandingTildeInPath
         if let text = try? String(contentsOfFile: path, encoding: .utf8) {
@@ -558,6 +559,7 @@ enum Config {
             }
             if !parsed.isEmpty { base = parsed }
         }
+        #endif
 
         // 设置窗口里改过的名字优先
         let over = Store.inputOverrides(for:key,defaults:defaults)
@@ -1024,6 +1026,7 @@ enum Link {
 
     /// 配置文件里的 port=，缺省 47823（要和 Windows 的 port= 一致）
     static var port: UInt16 {
+        #if !HUB_PREVIEW
         // 设置窗口里改的优先
         let stored = Store.linkPort
         if stored != defaultPort { return stored }
@@ -1042,6 +1045,7 @@ enum Link {
                 return p
             }
         }
+        #endif
         return defaultPort
     }
 

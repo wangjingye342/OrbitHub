@@ -437,9 +437,13 @@ enum Permissions {
         private let restart = NSButton(title: "重启复查…", target: nil, action: nil)
         private let repair = NSButton(title: "重新授权…", target: nil, action: nil)
 
-        func refresh() {
+        func refresh(manual: Bool = false) {
             let input = Permissions.inputAccess
             lastCheck = input
+            // A declined prompt can leave the panel waiting indefinitely.
+            // On explicit recheck, show the existing repair action again.
+            // Never reset or request anything as part of this read.
+            if manual && input.canRepair { waitingForConsent = false }
             if input.policy == .granted {
                 Permissions.resetFailed = false
                 waitingForConsent = false
@@ -471,7 +475,7 @@ enum Permissions {
         }
 
         @objc private func recheck() {
-            refresh()
+            refresh(manual: true)
             let time = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
             caption.stringValue = "已于 \(time) 复查可检测的权限。"
             NSAccessibility.post(element: caption, notification: .valueChanged)
@@ -528,14 +532,16 @@ enum Permissions {
         }
 
         func requestInputIfNeeded(afterReset: Bool = false) {
-            #if !HUB_PREVIEW
             let initial = Permissions.inputAccess
             guard initial.shouldRequest else { refresh(); return }
             // Request on the installed app itself. System Settings owns consent.
             // An old denial should not hide the explicit reauthorization action.
             waitingForConsent = afterReset || initial.policy == .unknown
+            #if !HUB_PREVIEW
             _ = IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)
+            #endif
             refresh()
+            #if !HUB_PREVIEW
             if Permissions.inputAccess.policy != .granted { showSystemSettings(.input) }
             #endif
         }

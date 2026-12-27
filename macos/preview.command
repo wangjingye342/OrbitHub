@@ -2,6 +2,11 @@
 # Local-only build for the preview archive. Never starts or replaces an app.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+case "${1:-}" in
+    ""|--no-open) ;;
+    *) echo "Usage: bash macos/preview.command [--no-open]" >&2; exit 2 ;;
+esac
+if [[ $# -gt 1 ]]; then echo "Expected at most one option" >&2; exit 2; fi
 if ! xcrun --find swiftc >/dev/null 2>&1; then
     echo "需要 Xcode 命令行工具。请在终端运行 xcode-select --install 后重试。"
     exit 1
@@ -43,6 +48,6 @@ xcrun swiftc -D HUB_PREVIEW -import-objc-header shared/wire.h "$work"/*.o "$work
     macos/Sources/{DisplayMemory,Permissions,AgentVoice,ClipboardItems,ImageClipboard,ClipboardHUD,Glass,Hub,Handoff,Settings,Update}.swift \
     -lc++ -lsqlite3 -framework AVFoundation -framework Carbon -framework ImageIO -framework Cocoa -framework IOKit -framework CoreGraphics -lz -o "$work/render"
 mkdir "$out/Previews"
-(cd "$out/Previews" && "$work/render")
-printf '\n已完成。未安装或启动应用。请先退出旧版，再打开新生成的 OrbitHub.app。\n%s\n' "$out"
-open "$out"
+(cd "$out/Previews" && ORBITHUB_PREVIEW_PLIST="$out/OrbitHub.app/Contents/Info.plist" "$work/render")
+printf '\n已生成预览，未安装或启动应用。生成的 OrbitHub.app 会共用正式版设置，启动时可能更新登录项路径。\n%s\n' "$out"
+if [[ ${1:-} != --no-open ]]; then open "$out"; fi

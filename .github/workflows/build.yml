@@ -46,12 +46,17 @@ jobs:
           done
           swiftc -D HUB_PREVIEW -import-objc-header shared/wire.h "$tmp"/*.o "$tmp/main.swift" \
             macos/Sources/{DisplayMemory,Permissions,AgentVoice,ClipboardItems,ImageClipboard,ClipboardHUD,Glass,Hub,Handoff,Settings,Update}.swift -lc++ -lsqlite3 -framework AVFoundation -framework Carbon -framework ImageIO -framework Cocoa -framework IOKit -framework CoreGraphics -lz -o "$tmp/render"
+          mkdir -p "$tmp/shared/art"
+          cp shared/art/orbit-arc.png "$tmp/shared/art/"
+          export ORBITHUB_PREVIEW_PLIST="$PWD/macos/Info.plist"
+          mkdir "$RUNNER_TEMP/OrbitHubPreviews"
+          cd "$RUNNER_TEMP/OrbitHubPreviews"
           "$tmp/render"
       - uses: actions/upload-artifact@v4
         if: always() && !cancelled()
         with:
           name: AppKit-preview
-          path: mac-*.png
+          path: ${{ runner.temp }}/OrbitHubPreviews/mac-*.png
 
       - name: Test shared protocol
         run: |
