@@ -35,8 +35,11 @@ jobs:
             exit 0
           fi
           swiftc macos/Sources/Update.swift tests/mac-update.swift -o update-test
-          ./update-test --online "$tag"
-          ./update-test --live "$tag"
+          # Exercise both routes even if one fails, but require both to pass.
+          failed=0
+          ./update-test --online "$tag" || failed=1
+          ./update-test --live "$tag" || failed=1
+          exit "$failed"
       - name: Check published upgrades from earlier stable and beta versions in temporary directories
         run: |
           ver="$(python3 tests/release-version.py)"

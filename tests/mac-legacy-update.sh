@@ -1,5 +1,5 @@
 #!/bin/bash
-# From the repo root: bash tests/mac-legacy-update.sh 3.0.2 [--live]
+# From the repo root: bash tests/mac-legacy-update.sh 3.1.1 [--live]
 # Run the released updaters against isolated installs. Never launch either app.
 set -euo pipefail
 mode=local
@@ -116,9 +116,9 @@ standard="$TEST_DEST"
 test ! -e "$standard/Contents/Resources/OrbitHub.zip"
 test ! -e "$standard/Contents/MacOS/MonitorInput"
 
-# Exercise both the last public release and the beta on the same core.
+# Exercise previous stable releases and the 3.1.0 beta.
 # The previous clients must accept the final tag and unpack the same app.
-for previous in 3.0.2 3.1.0-beta.1; do
+for previous in 3.0.2 3.1.0-beta.1 3.1.0; do
     if [[ "$previous" == "$version" ]]; then continue; fi
     exercise_update "$previous" STANDARD_UPDATE OrbitHub
     cmp "$standard/Contents/MacOS/OrbitHub" "$TEST_DEST/Contents/MacOS/OrbitHub"

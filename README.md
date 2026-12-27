@@ -6,16 +6,16 @@
 
 ![OrbitHub 工具台，左侧为文件暂存区，右侧为显示器和剪贴板](docs/hub-preview.png)
 
-**[下载 v3.1.0 正式版](https://github.com/wangjingye342/OrbitHub/releases/tag/v3.1.0)**　·　[使用指南](docs/OrbitHub.md)　·　[本版说明](docs/releases/v3.1.0.md)　·　[反馈问题](https://github.com/wangjingye342/OrbitHub/issues)
+**[下载 v3.1.1 正式版](https://github.com/wangjingye342/OrbitHub/releases/tag/v3.1.1)**　·　[使用指南](docs/OrbitHub.md)　·　[本版说明](docs/releases/v3.1.1.md)　·　[反馈问题](https://github.com/wangjingye342/OrbitHub/issues)
 
 ## 下载与升级
 
 | 平台 | 安装包 | 呼出工具台 |
 | --- | --- | --- |
-| Windows 10 / 11 x64 | [下载安装程序](https://github.com/wangjingye342/OrbitHub/releases/download/v3.1.0/OrbitHub-Setup-3.1.0.exe) | `Ctrl + Alt + 空格` |
-| macOS 12 及以上 · Apple Silicon | [下载 DMG](https://github.com/wangjingye342/OrbitHub/releases/download/v3.1.0/OrbitHub-3.1.0.dmg) | `Control + Option + 空格` |
+| Windows 10 / 11 x64 | [下载安装程序](https://github.com/wangjingye342/OrbitHub/releases/download/v3.1.1/OrbitHub-Setup-3.1.1.exe) | `Ctrl + Alt + 空格` |
+| macOS 12 及以上 · Apple Silicon | [下载 DMG](https://github.com/wangjingye342/OrbitHub/releases/download/v3.1.1/OrbitHub-3.1.1.dmg) | `Control + Option + 空格` |
 
-**已安装 OrbitHub 3.x**　点左侧星环，进入「通用 → 检查更新」。要让几台电脑共用设置，先把它们都升级到 v3.1.0，再到[设备与同步](docs/OrbitHub.md#设备与同步)中选择创建或加入配置。之后每台电脑都能修改共享设置。
+**已安装 OrbitHub 3.x**　点左侧星环，进入「通用 → 检查更新」。要让几台电脑共用设置，建议把它们都升级到 v3.1.1，再到[设备与同步](docs/OrbitHub.md#设备与同步)中选择创建或加入配置。之后每台电脑都能修改共享设置。
 
 Windows 安装程序未签名，Mac 应用使用临时签名，未经 Apple 公证。请在安装前[核对来源和 SHA-256](docs/OrbitHub.md#安装与升级)。
 

@@ -12,17 +12,19 @@ if not re.fullmatch(r"v\d+\.\d+\.\d+(?:-beta\.\d+)?", target):
 if sys.argv[1:] not in ([], ["--live"]):
     raise SystemExit("Usage: windows-legacy-update.py [--live]")
 
-# These releases shipped the same updater. Check that before compiling it
-# once and testing every installed version against the exact candidate feed.
-versions = ("3.0.0", "3.0.1", "3.0.2", "3.1.0-beta.1")
-with tempfile.TemporaryDirectory(prefix="OrbitHub upgrade ") as tmp:
+# v3.1.0 changed the installer and local replacement paths. Build each
+# distinct released client with its own original header and transport mock.
+clients = (("3.0.0", "3.0.1", "3.0.2", "3.1.0-beta.1"), ("3.1.0",))
+
+
+def verify(tmp, versions):
     for path in ("windows/update.c", "windows/update.h", "tests/update.c"):
         originals = {
             subprocess.check_output(["git", "show", f"v{version}:{path}"], cwd=ROOT)
             for version in versions
         }
         if len(originals) != 1:
-            raise SystemExit(f"Expected identical 3.0.x and 3.1.0-beta.1 sources for {path}")
+            raise SystemExit(f"Expected identical {path} for {versions}")
         out = Path(tmp) / path
         out.parent.mkdir(exist_ok=True)
         out.write_bytes(originals.pop())
@@ -66,5 +68,11 @@ int main(int argc, char **argv) {
     exe = Path(tmp) / "legacy.exe"
     subprocess.run(["gcc", "-O2", "-static", test, "-o", exe,
                     "-lwinhttp", "-lbcrypt", "-lshell32", "-ladvapi32"], check=True)
-    origins = [v for v in versions if f"v{v}" != target]
-    subprocess.run([exe, target, sys.argv[1] if sys.argv[1:] else "--offline", *origins], check=True)
+    subprocess.run([exe, target, sys.argv[1] if sys.argv[1:] else "--offline", *versions], check=True)
+
+
+for group in clients:
+    origins = [v for v in group if f"v{v}" != target]
+    if origins:
+        with tempfile.TemporaryDirectory(prefix="OrbitHub upgrade ") as tmp:
+            verify(tmp, origins)

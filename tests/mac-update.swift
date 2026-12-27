@@ -200,6 +200,34 @@ struct UpdateTests {
         }
     }
 
+    // Live checks run on hosted Macs. Identify the failing hop without
+    // writing any signed download URLs, query strings or bodies to CI logs.
+    static func tracedFetch(_ request: URLRequest, limit: Int) async throws -> Update.Reply {
+        let url = request.url!
+        let step = url == Update.channel ? "channel" : url == Update.api ? "api"
+                 : url.host == "github.com" ? url.lastPathComponent : "release CDN"
+        func trace(_ line: String) {
+            FileHandle.standardError.write(Data("Update check [\(step)] \(line)\n".utf8))
+        }
+        let output: Update.Reply
+        do { output = try await Update.fetch(request, limit: limit) }
+        catch {
+            trace("transport error \((error as NSError).domain) code \((error as NSError).code)")
+            throw error
+        }
+        let response = output.response
+        trace("HTTP \(response.statusCode), \(output.data.count) bytes, URL matched \(url == response.url)")
+        if url == Update.channel || url == Update.api {
+            trace("tag \(Update.Info(channel:output.data)?.tag ?? "unavailable")")
+        }
+        if let location = response.value(forHTTPHeaderField: "Location") {
+            let parts = URLComponents(string:location)
+            let path = parts?.percentEncodedPath.split(separator:"/") ?? []
+            trace("redirect round trip \(parts?.url?.absoluteString == location), repository matched \(path.count == 3 && path[1] == Update.repositoryID)")
+        }
+        return output
+    }
+
     static func main() async throws {
         let suite = "OrbitHub.UpdateTests." + UUID().uuidString
         let defaults = UserDefaults(suiteName: suite)!
@@ -208,7 +236,7 @@ struct UpdateTests {
         if fallback || CommandLine.arguments.contains("--online") {
             let client = Update.Client(defaults: defaults, transport: { request, limit in
                 if fallback && request.url == Update.channel { return reply(request, 503) }
-                return try await Update.fetch(request, limit: limit)
+                return try await tracedFetch(request, limit: limit)
             })
             guard let latest = try await client.check(current: "0.0.0") else { fatalError("No release") }
             if CommandLine.arguments.count > 2 {
