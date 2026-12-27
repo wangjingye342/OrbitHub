@@ -485,7 +485,14 @@ Permissions.previewAccess = .init(policy: .granted, canListen: false)
 recheckButton.performClick(nil)
 precondition(observedAccess.last == false && !restartButton.isHidden && visibleLabels(privacy).contains("待生效"))
 Permissions.inputChecked = nil
-for dark in [false, true] {
+for (dark, policy, canListen, filename) in [
+    (false, Permissions.InputAccess.Policy.granted, false, "mac-permissions.png"),
+    (true, .granted, false, "mac-permissions-dark.png"),
+    (false, .denied, false, "mac-permissions-inactive.png"),
+    (true, .granted, true, "mac-permissions-allowed.png")
+] {
+    Permissions.previewAccess = .init(policy: policy, canListen: canListen)
+    precondition(Permissions.refreshIfVisible() && restartButton.isHidden == canListen)
     guide.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
     privacy.wantsLayer = true
     privacy.effectiveAppearance.performAsCurrentDrawingAppearance {
@@ -504,9 +511,12 @@ for dark in [false, true] {
             precondition(privacy.bounds.contains(action.convert(action.bounds, to: privacy)))
         }
     }
+    for action in guideButtons where !action.isHidden && action.identifier == nil {
+        precondition(action.visibleRect.width > 36 && action.visibleRect.height >= 16, action.title)
+        precondition(privacy.bounds.contains(action.convert(action.bounds, to: privacy)), action.title)
+    }
     let guidePreview = privacy.bitmapImageRepForCachingDisplay(in: privacy.bounds)!
     privacy.cacheDisplay(in: privacy.bounds, to: guidePreview)
-    let filename = dark ? "mac-permissions-dark.png" : "mac-permissions.png"
     try guidePreview.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: filename))
 }
 guideButtons.first { $0.title == "完成" }!.performClick(nil)

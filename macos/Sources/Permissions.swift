@@ -114,7 +114,7 @@ enum Permissions {
             if policy == .granted {
                 return "输入监控已获允许，当前应用还不能监听按键。请点「重启复查」。"
             }
-            return "按键触边需要输入监控，请在系统设置中核对 OrbitHub。\n如果已开启，请点「重启复查」。仅关闭此窗口不会退出应用。"
+            return "按住普通键触边需要输入监控，请在系统设置中核对 OrbitHub。\n如果已开启，请点「重启复查」。仅关闭此窗口不会退出应用。"
         }
     }
 
@@ -155,11 +155,16 @@ enum Permissions {
         }
     }
 
+    static func networkStatus(online: Bool, restricted: Bool, supported: Bool) -> Status {
+        guard supported else { return .unavailable }
+        return online ? .connected : (restricted ? .restricted : .review)
+    }
+
     static func status(_ pane: Pane, online: Bool, input: InputAccess, clipboard: Status,
                        restricted: Bool, supported: Bool) -> Status {
         guard supported else { return .unavailable }
         switch pane {
-        case .network: return online ? .connected : (restricted ? .restricted : .review)
+        case .network: return networkStatus(online: online, restricted: restricted, supported: supported)
         case .clipboard: return clipboard
         case .input: return input.state
         case .files: return restricted ? .restricted : .perFolder
@@ -303,9 +308,8 @@ enum Permissions {
 
         func refreshNetwork() {
             if Link.online { blocked.remove(.network) }
-            set(.network, Permissions.status(.network, online: Link.online,
-                input: .init(policy: .unknown, canListen: false),
-                clipboard: .review, restricted: blocked.contains(.network), supported: Pane.network.hasSettings))
+            set(.network, Permissions.networkStatus(online: Link.online, restricted: blocked.contains(.network),
+                                                    supported: Pane.network.hasSettings))
         }
 
         private func set(_ pane: Pane, _ state: Status) {
