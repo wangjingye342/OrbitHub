@@ -4,6 +4,7 @@
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
 #include <cassert>
+#include <atomic>
 #include <cstdio>
 #include <cwchar>
 static ULONGLONG raw;
@@ -32,6 +33,7 @@ static UINT dataFake(HRAWINPUT,UINT command,LPVOID data,PUINT size,UINT header){
 }
 static HANDLE mouseA=reinterpret_cast<HANDLE>(11),mouseB=reinterpret_cast<HANDLE>(12),source;
 static int calls,sendMode,mouseModel,mouseFrom,keyboardFrom,tips;
+static std::atomic<int> preflights{0},authorizations{0};
 static LSTATUS readFake(HKEY,LPCWSTR,LPCWSTR,DWORD,LPDWORD type,LPVOID out,LPDWORD n) {
     assert(*n>=bytes && type); *type=bytes==4?REG_DWORD:REG_QWORD;
     *n=bytes;memcpy(out,&raw,bytes);return 0;
@@ -69,13 +71,32 @@ bool OrbitHandoff::recordBinding(HWND,bool,Binding &key){
     assert(ctl.recording && !bound && !rawMouse && !ctl.releaseBy);
     key={keyChoice,keyMods};return picked;
 }
-extern "C" BOOL Hub_AllowsHandoff(HMONITOR){return allowed;}
+static bool inHub=false;
+extern "C" int Hub_HandoffBlock(HMONITOR,const RECT*,POINT){
+    return inHub?MI_EDGE_QUIET:allowed?MI_EDGE_CLEAR:MI_EDGE_NOT_SELECTED;
+}
+static int (*watching)();
+static int location,mouseOnlyTips,explanations;
+static HMONITOR lastMonitor;
+static WCHAR lastHud[96];
+static bool lastWarning;
+extern "C" void mi_desk_k380_watch(int (*read)()){watching=read;}
+extern "C" int mi_handoff_k380_presence(){return MI_K380_UNKNOWN;}
+extern "C" int mi_desk_k380_location(int target){assert(target==1);return location;}
 static int rolePick=-1,roleWarnings,mouseWarnings;
 extern "C" void ClipHud_Handoff(const WCHAR *text,BOOL warning){
     assert(*text);
     if(warning && wcsstr(text,L"仅发现"))++mouseWarnings;
     else if(warning){assert(rolePick==0 && wcsstr(text,L"设备与同步"));++roleWarnings;}
     else ++tips;
+}
+extern "C" void ClipHud_HandoffAt(const WCHAR *text,BOOL warning,HMONITOR monitor){
+    lastMonitor=monitor;
+    lastWarning=warning;
+    lstrcpynW(lastHud,text,96);
+    if(wcsstr(text,L"仅鼠标"))++mouseOnlyTips;
+    else if(warning && wcsstr(text,L"未切换 · "))++explanations;
+    else ClipHud_Handoff(text,warning);
 }
 static MIHandoffResult simulated{0,2,1};
 static MIDeskRoute route{1,2,2,1,1,2,1};
@@ -109,11 +130,17 @@ extern "C" int mi_desk_triggers(MIDeskTriggers *data){
 }
 extern "C" int PickBox(HWND,const WCHAR *, const WCHAR *const *,int,int){return rolePick;}
 extern "C" void SettingsDesk(HWND,int){}
-extern "C" MIHandoffResult mi_handoff_route_from(int m,int k,int mt,int kt,int model,int keyboard,int send,const void *from){
+extern "C" MIHandoffResult mi_handoff_route_guarded(int m,int k,int mt,int kt,int model,int keyboard,int send,const void *from,
+                                                         int (*confirm)(void *),void *context){
     ++calls;mouseFrom=m;keyboardFrom=k;sendMode=send;mouseModel=model;
     mouseTo=mt;keyboardTo=kt;keyboardModel=keyboard;
     source=from?*static_cast<const HANDLE *>(from):nullptr;
     if(source==mouseB)return MIHandoffResult{MI_HANDOFF_OTHER_MOUSE,0,0};
+    if(confirm){
+        ++preflights;
+        if(!confirm(context))return MIHandoffResult{MI_HANDOFF_CANCELLED,0,0};
+        ++authorizations;
+    }
     return simulated;
 }
 static void drain(){
@@ -124,6 +151,26 @@ static void drain(){
         else Sleep(1);
         assert(GetTickCount64()<until);
     }
+}
+static BOOL canStartEdge(HMONITOR at,const RECT *r,POINT p) {
+    // Query only. The sampler alone arms a gesture and performs a switch.
+    const auto &o=ctl.options;
+    if(!at || !r || !available(GetTickCount64()) || (!o.edge && !o.chordEdge) ||
+       !ctl.motionSource || mainButton() || !EqualRect(r,&ctl.screen))return FALSE;
+    bool mapped=mi_desk_layout()!=0;
+    for(int side=Left;side<=Bottom;++side){
+        auto d=EdgePosition::at(side,*r,p);
+        if(d.distance!=0 || d.corner<MI_EDGE_CORNER_SIZE)continue;
+        if(ctl.releaseBy)return ctl.waitScreen==at && ctl.waitSide==side;
+        auto owns=[&](int selected,const Gate &gate,bool chord){
+            return selected && (mapped || selected==side) && gate.armed &&
+                   gate.monitor==at && gestureHeld(o,chord);
+        };
+        return (owns(o.edge,ctl.gate[side-1],false) ||
+                owns(o.chordEdge,ctl.chord[side-1],true)) &&
+               eligible(at,*r,side,p) && mi_desk_route(side,p.x,p.y).slot>=0;
+    }
+    return FALSE;
 }
 int main(){
     HWND win=CreateWindowExW(0,L"STATIC",L"",0,0,0,0,0,HWND_MESSAGE,nullptr,GetModuleHandleW(nullptr),nullptr);
@@ -145,7 +192,7 @@ int main(){
     pressed=true;SendMessageW(ctl.receiver,WM_HOTKEY,shortcut,0);
     sample();assert(calls==1 && ctl.releaseBy);
     pressed=false;sample();drain();
-    assert(calls==2 && mouseFrom==2 && keyboardFrom==1 && sendMode==1 && mouseModel==1 && tips==1 && !source);
+    assert(calls==2 && mouseFrom==2 && keyboardFrom==1 && sendMode==MI_HANDOFF_SEND_WITH_FALLBACK && mouseModel==1 && tips==1 && !source);
     assert(!wcscmp(HandoffStatus(),L"已发送 · 鼠标 1 · 键盘 2"));
     SendMessageW(ctl.receiver,WM_HOTKEY,shortcut,0);assert(!ctl.releaseBy);
     route={3,2,1,2,2,1,1};
@@ -174,18 +221,26 @@ int main(){
         if(rawMouse && pointer.y!=y)mouseMoved(mouseA,t);
         pointer={700,y};edges(screen,desktop[i],pointer,t);
     };
-    auto owns=[&](int i,int y){return !!HandoffOwnsEdge(screen,&desktop[i],{700,y});};
+    auto owns=[&](int i,int y){return !!canStartEdge(screen,&desktop[i],{700,y});};
     hit(1,500,10);assert(!owns(1,1079));hit(1,1079,100);hit(1,1079,200); // internal seam
     assert(!ctl.worker && !ctl.releaseBy);
+    assert(explanations==1 && lastMonitor==screen && wcsstr(lastHud,L"桌面外沿"));
     hit(2,1800,300);
     assert(owns(2,2159) && !owns(2,2158));
     mockDown[VK_LBUTTON]=true;assert(!owns(2,2159));mockDown[VK_LBUTTON]=false;
     allowed=false;assert(!owns(2,2159));allowed=true;
     route.slot=-1;assert(!owns(2,2159));route.slot=1;
-    hit(2,2159,350);hit(2,2159,449);assert(!ctl.worker);
+    hit(2,2159,350);hit(2,2159,381);assert(!ctl.worker);
+    hit(2,2159,382);assert(preparing());
+    auto deadline=GetTickCount64()+2000;
+    while(!preflights && GetTickCount64()<deadline)Sleep(1);
+    assert(preflights==1 && !authorizations);
+    hit(2,2159,449);assert(preparing() && !authorizations);
     hit(2,2159,450);drain();assert(calls==4 && tips==2 && source==mouseA);
+    assert(authorizations==1);
     allowed=false;hit(2,1600,500);hit(2,2159,600);hit(2,2159,750);
     assert(!ctl.worker);allowed=true;
+    assert(explanations==2 && wcsstr(lastHud,L"未启用触边"));
     ctl.cooldown=0;
     auto now=GetTickCount64();
     hit(0,-500,now);assert(!owns(0,-800));
@@ -263,7 +318,7 @@ int main(){
     hit(1,500,300);hit(1,1079,320);hit(1,1079,440); // local seam
     assert(!ctl.worker && calls==9);
     hit(2,1800,500);assert(owns(2,2159));hit(2,2159,520);hit(2,2159,625);drain();
-    assert(calls==10 && sendMode && mouseTo==3 && keyboardTo==1 && keyboardModel==MI_MX_KEYS);
+    assert(calls==10 && sendMode==MI_HANDOFF_SEND && mouseTo==3 && keyboardTo==1 && keyboardModel==MI_MX_KEYS);
     assert(!wcscmp(HandoffStatus(),L"已发送 · 鼠标 3 · 键盘 1"));
     ctl.cooldown=0;
     pressed=true;SendMessageW(ctl.receiver,WM_HOTKEY,shortcut,0);
@@ -302,7 +357,7 @@ int main(){
     rolePick=2;HandoffDeskPrompt(win);assert(roleWarnings==1 && !ctl.recording);
     route.slot=-1;HandoffProbe();assert(!ctl.worker && calls==10);
     // Edge gestures follow the latest moving pointer. An auxiliary mouse
-    // does not replace a manual result, take the cooldown or show a pill.
+    // explains the rejection without erasing a probe or taking the cooldown.
     route.slot=1;HandoffTriggers(win,0,Bottom,1);
     assert(rawMouse && bound);
     HandoffProbe();drain();assert(!source && !sendMode && ctl.probed);
@@ -320,6 +375,7 @@ int main(){
     now=GetTickCount64();int shown=tips;
     edge(0,-450,now);edge(0,-800,now+10);edge(0,-800,now+115);drain();
     assert(calls==12 && source==mouseB && !mouseWarnings && tips==shown && !ctl.cooldown && ctl.probed);
+    assert(wcsstr(lastHud,L"所选鼠标") && lastMonitor==screen);
     pressed=true;
     edge(2,1800,now+120);edge(2,2159,now+140);edge(2,2159,now+193);
     assert(ctl.releaseBy);pressed=false;sample();drain();
@@ -344,7 +400,75 @@ int main(){
     move(mouseB);SendMessageW(ctl.receiver,WM_HOTKEY,shortcut,0);
     assert(ctl.releaseBy);sample();drain();
     assert(calls==15 && !source && sendMode && mouseWarnings==1);
-    HandoffShutdown();assert(!rawMouse && !bound);
+    // Hovering the Hub is not a switch attempt. A true blocked contact
+    // explains itself once, and a fresh approach can send just the mouse.
+    route={MI_MASTER3,MI_K380,2,1,1,2,1};simulated={MI_HANDOFF_MOUSE_ONLY,2,0};
+    int before=explanations;
+    auto approach=[&](){
+        ctl.cooldown=0;HandoffResetGesture();move(mouseA);now=GetTickCount64();
+        edge(0,-450,now);edge(0,-800,now+10);edge(0,-800,now+115);
+    };
+    inHub=true;approach();inHub=false;
+    assert(!ctl.worker && explanations==before && calls==15);
+    route.slot=-1;approach();edge(0,-800,now+300);
+    assert(!ctl.worker && explanations==before+1 && wcsstr(lastHud,L"没有相邻电脑"));
+    route.slot=1;location=MI_K380_AT_TARGET;approach();drain();
+    assert(sendMode==MI_HANDOFF_SEND_WITH_FALLBACK && watching && mouseOnlyTips==1 && lastMonitor==screen);
+    assert(!lastWarning && !wcscmp(lastHud,L"已发送 · 仅鼠标 1 · 目标端已检测到 K380"));
+    // Returning just eight pixels after a send must explain why the next
+    // push was rejected, without arming a second device operation.
+    ctl.cooldown=0;move(mouseA);now=GetTickCount64();
+    edge(0,-792,now);edge(0,-800,now+10);edge(0,-800,now+115);
+    assert(!ctl.worker && mouseOnlyTips==1 && wcsstr(lastHud,L"移回屏内"));
+    location=MI_K380_ALL_DISCONNECTED;approach();drain();
+    assert(lastWarning && mouseOnlyTips==2 && wcsstr(lastHud,L"K380 未连接"));
+    location=MI_K380_LOCATION_UNKNOWN;approach();drain();
+    assert(lastWarning && mouseOnlyTips==3 && wcsstr(lastHud,L"K380 位置未知"));
+    approach();pointer.y=-400;drain();
+    assert(mouseOnlyTips==3 && wcsstr(lastHud,L"已取消"));
+    approach();route.mt=3;drain();route.mt=1;
+    assert(mouseOnlyTips==3 && wcsstr(lastHud,L"目标或通道已变更"));
+    int prior=explanations;
+    approach();inHub=true;drain();inHub=false;
+    assert(mouseOnlyTips==3 && explanations==prior);
+    // Every automatic delay starts reads once; the full dwell and then a
+    // final UI confirmation are mandatory even with instantaneous replies.
+    auto prepare=[&](){
+        HandoffResetGesture();ctl.cooldown=0;
+        now=GetTickCount64();mouseMoved(mouseA,now);
+        int start=mi_edge_prepare_ms(ctl.options.delay());
+        edge(0,-450,now);edge(0,-800,now+10);
+        edge(0,-800,now+10+start-1);assert(!ctl.worker);
+        edge(0,-800,now+10+start);assert(preparing());
+    };
+    for(int index=0;index<4;++index){
+        HandoffDeskDwell(index);
+        int observed=preflights.load(),sent=authorizations.load();
+        prepare();
+        const int delay=ctl.options.delay();
+        edge(0,-800,now+9+delay);assert(preparing() && authorizations==sent);
+        edge(0,-800,now+10+delay);drain();
+        assert(preflights==observed+1 && authorizations==sent+1);
+    }
+    HandoffDeskDwell(1);
+    int committed=authorizations.load();
+    prepare();edge(0,-400,now+100);drain();
+    assert(wcsstr(lastHud,L"停留时间不足"));
+    prepare();route.mt=3;edge(0,-800,now+90);route.mt=1;drain();
+    assert(wcsstr(lastHud,L"目标或通道已变更"));
+    prepare();move(mouseB);move(mouseA);drain();
+    assert(wcsstr(lastHud,L"所选鼠标"));
+    prior=explanations;
+    prepare();inHub=true;edge(0,-800,now+100);inHub=false;drain();
+    prepare();mockDown[VK_LBUTTON]=true;edge(0,-800,now+100);mockDown[VK_LBUTTON]=false;drain();
+    assert(explanations==prior);
+    prepare();HandoffResetGesture();drain();
+    prepare();edge(0,-800,now+1000);drain();
+    prepare();edge(0,-800,now+190);pointer.y=-400;drain(); // left during final check
+    assert(authorizations==committed && !ctl.cooldown);
+    prepare(); // closing with the read in flight cannot authorize a send
+    HandoffShutdown();assert(!rawMouse && !bound && !watching);
+    assert(authorizations==committed);
     // A stale direct binding conflict must not disable the independent edge listener.
     Options conflict;
     conflict.enabled=1;conflict.chordEdge=Top;conflict.chordKey=conflict.directKey;

@@ -1,5 +1,5 @@
-// Easy-Switch I/O stays on the caller's serial worker. The optional pointer
-// source observer lives on the main run loop and passes only a value snapshot.
+// Only discovery overlaps across independent transports. ChangeHost stays
+// on the caller's serial worker. The main loop passes a pointer snapshot.
 #include "../shared/handoff.h"
 #ifdef MI_HANDOFF_TEST_IOKIT
 #include "../tests/mac-handoff-stubs.h"
@@ -10,6 +10,7 @@
 #include <IOKit/hid/IOHIDKeys.h>
 #include <IOKit/hid/IOHIDUsageTables.h>
 #include <os/log.h>
+#include <dispatch/dispatch.h>
 #endif
 #include <stdbool.h>
 #include <stdint.h>
@@ -18,14 +19,14 @@
 #include <time.h>
 
 #define HANDOFF_MODE CFSTR("cn.monitorinput.switcher.handoff")
-enum { REPLY_MS = 250, BLUETOOTH_REPLY_MS = 450, WAKE_RETRY_MS = 1000 };
+enum { PAIR_TABLE_MS = 16, REPLY_MS = 250, BLUETOOTH_REPLY_MS = 450, WAKE_RETRY_MS = 1000 };
 
 typedef struct {
     MIHandoff *scan;
     IOHIDDeviceRef device;
     IOHIDQueueRef queue;
     unsigned char request[20], reply[20];
-    int opened, waiting, failed, denied, hint;
+    int opened, waiting, failed, denied, hint, scheduled;
     int reports, direct, occupied, timeouts, written, other_mouse, wake_slot;
     IOReturn last_error;
 } Channel;
@@ -208,7 +209,11 @@ static int exchange(void *ctx, const unsigned char *out, int length,
     // slot. A silent receiver must not add a second to every fallback slot.
     const int wake_query = !ch->direct && out[1] >= 1 && out[1] <= 6 &&
         !out[2] && !(out[3] >> 4) && out[4] == 0x18 && out[5] == 0x14;
-    const int read_ms = ch->direct ? BLUETOOTH_REPLY_MS :
+    // Receiver-local 0x83/b5 normally takes 2–3 ms. macOS can coalesce
+    // identical empty-slot errors. Switch to live slot queries promptly;
+    // never infer "empty" from a timeout or shorten the radio wake budget.
+    const int table = !ch->direct && out[1] == 255 && out[2] == 0x83 && out[3] == 0xb5;
+    const int read_ms = table ? PAIR_TABLE_MS : ch->direct ? BLUETOOTH_REPLY_MS :
         (wake_query && ch->wake_slot == out[1] ? WAKE_RETRY_MS : REPLY_MS);
     const double deadline = now_seconds() + read_ms * .001;
     // A fast reply may be queued before SetReport returns.
@@ -229,12 +234,26 @@ static int exchange(void *ctx, const unsigned char *out, int length,
     return 1;
 }
 
+static void schedule_channel(Channel *ch) {
+    CFRunLoopRef loop = CFRunLoopGetCurrent();
+    IOHIDDeviceScheduleWithRunLoop(ch->device, loop, HANDOFF_MODE);
+    IOHIDQueueScheduleWithRunLoop(ch->queue, loop, HANDOFF_MODE);
+    IOHIDQueueStart(ch->queue);
+    ch->scheduled = 1;
+}
+
+static void unschedule_channel(Channel *ch) {
+    if (!ch->scheduled) return;
+    CFRunLoopRef loop = CFRunLoopGetCurrent();
+    IOHIDQueueStop(ch->queue);
+    IOHIDQueueUnscheduleFromRunLoop(ch->queue, loop, HANDOFF_MODE);
+    IOHIDDeviceUnscheduleFromRunLoop(ch->device, loop, HANDOFF_MODE);
+    ch->scheduled = 0;
+}
+
 static void close_channel(Channel *ch) {
     if (ch->queue) {
-        CFRunLoopRef loop = CFRunLoopGetCurrent();
-        IOHIDQueueStop(ch->queue);
-        IOHIDQueueUnscheduleFromRunLoop(ch->queue, loop, HANDOFF_MODE);
-        IOHIDDeviceUnscheduleFromRunLoop(ch->device, loop, HANDOFF_MODE);
+        unschedule_channel(ch);
         CFRelease(ch->queue);
         ch->queue = NULL;
     }
@@ -296,11 +315,8 @@ static int open_channel(Channel *ch) {
                 IOHIDQueueAddElement(ch->queue, reports[i]);
                 if (!IOHIDQueueContainsElement(ch->queue, reports[i])) input &= ~(1u << i);
             }
-            CFRunLoopRef loop = CFRunLoopGetCurrent();
-            IOHIDDeviceScheduleWithRunLoop(ch->device, loop, HANDOFF_MODE);
             IOHIDQueueRegisterValueAvailableCallback(ch->queue, responses, ch);
-            IOHIDQueueScheduleWithRunLoop(ch->queue, loop, HANDOFF_MODE);
-            IOHIDQueueStart(ch->queue);
+            schedule_channel(ch);
         }
     }
     CFRelease(all);
@@ -332,6 +348,70 @@ static void probe(Channel *ch) {
         ch->occupied = mi_handoff_receiver(scan, ch, exchange, length, ch->reports == 3);
         ch->other_mouse = scan->other_mouse;
         if (!ch->other_mouse) scan->other_mouse = other;
+    }
+}
+
+// All collections of a receiver stay together. A direct Bluetooth keyboard
+// is independent and can wake while we read the receiver and mouse. Keep
+// the request counters, response queues and run loops private to each pass.
+typedef struct {
+    Channel *channels;
+    CFIndex count;
+    MIHandoff *scan[2];
+} Discovery;
+
+static void discover(void *context, size_t index) {
+    Discovery *job = context;
+    MIHandoff *scan = job->scan[index];
+    for (CFIndex i = 0; i < job->count; ++i) {
+        Channel *ch = &job->channels[i];
+        if (ch->scan != scan) continue;
+        probe(ch);
+        unschedule_channel(ch);
+    }
+}
+
+static void discover_devices(MIHandoff *scan, Channel *channels, CFIndex count, const void **refs) {
+    MIHandoff keyboard = *scan;
+    Discovery job = {channels, count, {scan, &keyboard}};
+    int has[2] = {0};
+    for (CFIndex i = 0; i < count; ++i) {
+        IOHIDDeviceRef device = (IOHIDDeviceRef)refs[i];
+        if (number(device, CFSTR(kIOHIDVendorIDKey)) != 0x046d) continue;
+        int hint = mi_handoff_model(number(device, CFSTR(kIOHIDProductIDKey)));
+        if (hint < 0) continue;
+        int index = hint == scan->keyboard;
+        channels[i].device = device;
+        channels[i].scan = job.scan[index];
+        has[index] = 1;
+    }
+    if (!has[0] || !has[1]) {
+        for (CFIndex i = 0; i < count; ++i) if (channels[i].scan) {
+            channels[i].scan = scan;
+            probe(&channels[i]);
+        }
+        return;
+    }
+#ifdef MI_HANDOFF_TEST_IOKIT
+    // The fake IOKit transport uses a single virtual clock.
+    discover(&job, 0);
+    discover(&job, 1);
+#else
+    dispatch_apply_f(2, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &job, discover);
+#endif
+    if (keyboard.found & scan->found) scan->error = MI_HANDOFF_DUPLICATE;
+    if (keyboard.error) scan->error = keyboard.error;
+    if (keyboard.found & 2) scan->devices[1] = keyboard.devices[1];
+    scan->found |= keyboard.found;
+    scan->keyboard_blocked |= keyboard.keyboard_blocked;
+    scan->request += keyboard.request;
+    for (CFIndex i = 0; i < count; ++i) channels[i].scan = scan;
+    // Restore just the selected queues on the serial caller before writes.
+    if (scan->send != MI_HANDOFF_PROBE && !scan->error) {
+        for (int i = 0; i < 2; ++i) {
+            Channel *ch = scan->devices[i].ctx;
+            if (ch && ch->queue && !ch->scheduled) schedule_channel(ch);
+        }
     }
 }
 
@@ -382,6 +462,67 @@ static int missing_access(const MIHandoff *scan, const Channel *channels, CFInde
     return (denied & ~scan->found & ~inspected) != 0;
 }
 
+static CFSetRef copy_logitech_devices(IOHIDManagerRef manager) {
+    if (!manager) return NULL;
+    const int vid = 0x046d;
+    CFNumberRef vendor = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &vid);
+    const void *keys[] = { CFSTR(kIOHIDVendorIDKey) }, *values[] = { vendor };
+    CFDictionaryRef match = vendor ? CFDictionaryCreate(kCFAllocatorDefault, keys, values, 1,
+        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks) : NULL;
+    if (match) IOHIDManagerSetDeviceMatching(manager, match);
+    CFSetRef devices = match ? IOHIDManagerCopyDevices(manager) : NULL;
+    if (match) CFRelease(match);
+    if (vendor) CFRelease(vendor);
+    return devices;
+}
+
+int mi_handoff_k380_presence(void) {
+    IOHIDManagerRef manager = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDManagerOptionIndependentDevices);
+    CFSetRef devices = copy_logitech_devices(manager);
+    CFIndex count = devices ? CFSetGetCount(devices) : 0;
+    const void **refs = count ? calloc((size_t)count, sizeof *refs) : NULL;
+    int result = devices && (!count || refs) ? 1 : 0;
+    if (refs) {
+        CFSetGetValues(devices, refs);
+        for (CFIndex i = 0; i < count; ++i) {
+            IOHIDDeviceRef d = (IOHIDDeviceRef)refs[i];
+            if (number(d, CFSTR(kIOHIDVendorIDKey)) != 0x046d ||
+                mi_handoff_model(number(d, CFSTR(kIOHIDProductIDKey))) != MI_K380) continue;
+            CFTypeRef transport = IOHIDDeviceGetProperty(d, CFSTR(kIOHIDTransportKey));
+            if (transport && CFEqual(transport, CFSTR("Virtual"))) continue;
+            result = 2;
+            break;
+        }
+    }
+    free(refs);
+    if (devices) CFRelease(devices);
+    if (manager) CFRelease(manager);
+    return result;
+}
+
+// An enumerated keyboard can briefly linger after a Bluetooth handoff.
+// Missing reports alone are not proof of disconnection: retain the more
+// specific diagnostics for a busy, inaccessible or incompatible interface.
+static int keyboard_diagnosis(MIHandoff *scan, const Channel *channels, CFIndex count) {
+    int seen = 0, busy = 0, writes = 0, replies = 0, unavailable = 0;
+    for (CFIndex i = 0; i < count; ++i) {
+        const Channel *ch = &channels[i];
+        if (ch->hint != scan->keyboard) continue;
+        seen = 1;
+        busy |= ch->last_error == kIOReturnExclusiveAccess;
+        writes |= ch->reports != 0 || ch->last_error != kIOReturnSuccess;
+        replies |= ch->written != 0;
+        unavailable |= ch->timeouts || ch->last_error == kIOReturnTimeout ||
+            ch->last_error == kIOReturnNotAttached || ch->last_error == kIOReturnNoDevice ||
+            ch->last_error == kIOReturnNotResponding || ch->last_error == kIOReturnOffline;
+    }
+    if (seen && (busy || !unavailable)) scan->keyboard_blocked = 1;
+    if (replies) return MI_HANDOFF_KEYBOARD_REPLY;
+    if (busy) return MI_HANDOFF_KEYBOARD_BUSY;
+    if (writes) return MI_HANDOFF_KEYBOARD_WRITE;
+    return seen ? MI_HANDOFF_KEYBOARD_INTERFACE : MI_HANDOFF_NO_KEYBOARD;
+}
+
 void mi_handoff_scan(MIHandoff *scan) {
     const MIHandoffPointer *source = scan->source;
     if (source && source->product) {
@@ -392,25 +533,14 @@ void mi_handoff_scan(MIHandoff *scan) {
         }
     }
     const double started = now_seconds();
-    const int vid = 0x046d;
     IOHIDManagerRef manager = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDManagerOptionIndependentDevices);
-    CFNumberRef vendor = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &vid);
-    const void *keys[] = { CFSTR(kIOHIDVendorIDKey) }, *values[] = { vendor };
-    CFDictionaryRef match = vendor ? CFDictionaryCreate(kCFAllocatorDefault, keys, values, 1,
-        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks) : NULL;
-    if (manager && match) IOHIDManagerSetDeviceMatching(manager, match);
-    CFSetRef devices = manager && match ? IOHIDManagerCopyDevices(manager) : NULL;
+    CFSetRef devices = copy_logitech_devices(manager);
     CFIndex count = devices ? CFSetGetCount(devices) : 0;
     const void **refs = count ? calloc((size_t)count, sizeof *refs) : NULL;
     Channel *channels = count ? calloc((size_t)count, sizeof *channels) : NULL;
     if (refs && channels) {
         CFSetGetValues(devices, refs);
-        for (CFIndex i = 0; i < count; ++i) {
-            channels[i].scan = scan;
-            channels[i].device = (IOHIDDeviceRef)refs[i];
-            if (number(channels[i].device, CFSTR(kIOHIDVendorIDKey)) == vid)
-                probe(&channels[i]);
-        }
+        discover_devices(scan, channels, count, refs);
     }
     if (channels && other_pointer(source, scan, channels, count)) {
         scan->result = MI_HANDOFF_OTHER_MOUSE;
@@ -427,31 +557,17 @@ void mi_handoff_scan(MIHandoff *scan) {
     // different model. Never let it override a failure on a selected route.
     if (!scan->error && channels && missing_access(scan, channels, count))
         scan->error = MI_HANDOFF_PERMISSION;
+    int diagnosis = scan->found == 1 && channels ?
+        keyboard_diagnosis(scan, channels, count) : MI_HANDOFF_NO_KEYBOARD;
     mi_handoff_finish(scan);
     // A denied first ChangeHost is distinct from a timeout. Once the
     // keyboard has switched, preserve PARTIAL so the user can recover.
-    Channel *keyboard = scan->devices[1].ctx;
-    if (scan->result == MI_HANDOFF_FAILED && !scan->error && keyboard && keyboard->denied)
+    Channel *first = scan->devices[scan->found == 3 ? 1 : 0].ctx;
+    if (scan->result == MI_HANDOFF_FAILED && !scan->error && first && first->denied)
         scan->result = MI_HANDOFF_PERMISSION;
-    if (scan->result == MI_HANDOFF_NO_KEYBOARD && channels) {
-        // Report the furthest point reached on any matching interface. A
-        // sibling lacking vendor reports is not evidence of disconnection.
-        int seen = 0, busy = 0, writes = 0, replies = 0;
-        for (CFIndex i = 0; i < count; ++i) {
-            const Channel *ch = &channels[i];
-            if (ch->hint != scan->keyboard) continue;
-            seen = 1;
-            busy |= ch->last_error == kIOReturnExclusiveAccess;
-            writes |= ch->reports != 0 || ch->last_error != kIOReturnSuccess;
-            replies |= ch->written != 0;
-        }
-        if (replies) scan->result = MI_HANDOFF_KEYBOARD_REPLY;
-        else if (busy) scan->result = MI_HANDOFF_KEYBOARD_BUSY;
-        else if (writes) scan->result = MI_HANDOFF_KEYBOARD_WRITE;
-        else if (seen) scan->result = MI_HANDOFF_KEYBOARD_INTERFACE;
-    }
+    if (scan->result == MI_HANDOFF_NO_KEYBOARD) scan->result = diagnosis;
     if (scan->result != MI_HANDOFF_OK && scan->result != MI_HANDOFF_OTHER_MOUSE &&
-        scan->result != MI_HANDOFF_CANCELLED) {
+        scan->result != MI_HANDOFF_CANCELLED && scan->result != MI_HANDOFF_MOUSE_ONLY) {
         int direct = 0, receivers = 0, slots = 0, fallback = 0, timeouts = 0;
         unsigned error = 0;
         if (channels) for (CFIndex i = 0; i < count; ++i) {
@@ -477,8 +593,6 @@ cleanup:
     if (channels) for (CFIndex i = 0; i < count; ++i) close_channel(&channels[i]);
     if (devices) CFRelease(devices);
     if (manager) CFRelease(manager);
-    if (match) CFRelease(match);
-    if (vendor) CFRelease(vendor);
     free(channels);
     free(refs);
 }

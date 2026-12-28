@@ -18,6 +18,7 @@
 #include "handoff.h"
 #include "cliphud.h"
 #include "../shared/desk.h"
+#include "../shared/handoff_feedback.h"
 #include "motion_clock.h"
 #include "glass.h"
 #include "clipitems.h"
@@ -1893,7 +1894,7 @@ void poll() {
         MONITORINFO m={};m.cbSize=sizeof m;
         if(!mon || !GetMonitorInfoW(mon,&m) ||
            !inTrigger(m.rcMonitor,ui.edge,panelScale(m,monitorDpi(mon)),p,trigger.span(),trigger.depth()) ||
-           !trigger.allowed(mon) || HandoffOwnsEdge(mon,&m.rcMonitor,p)) {
+           !trigger.allowed(mon)) {
             ui.lockout=false;ui.entered=0;return;
         }
         if(ui.lockout)return;
@@ -2167,11 +2168,17 @@ extern "C" void Hub_ChooseEdge(HWND owner) {triggerMenu(owner,true);}
 extern "C" const WCHAR *Hub_SizeName(void) {return trigger.sizeName();}
 extern "C" const WCHAR *Hub_ScreensName(void) {return trigger.screensName();}
 extern "C" const WCHAR *Hub_HandoffScreensName(void) {return handoffTrigger.screensName();}
-extern "C" BOOL Hub_AllowsHandoff(HMONITOR monitor) {
+extern "C" int Hub_HandoffBlock(HMONITOR monitor,const RECT *frame,POINT point) {
     if(!ui.hwnd || ui.visible || ui.busy || ui.dragging || ui.dropping ||
-       !IsWindowEnabled(ui.owner) || !handoffTrigger.allowed(monitor))return FALSE;
-    POINT p;
-    return GetCursorPos(&p) && MonitorFromPoint(p,MONITOR_DEFAULTTONULL)==monitor;
+       !IsWindowEnabled(ui.owner))return MI_EDGE_QUIET;
+    // The toolbar owns its whole trigger even before its hover delay expires.
+    MONITORINFO m={};m.cbSize=sizeof(m);
+    if(!GetMonitorInfoW(monitor,&m) || !EqualRect(frame,&m.rcMonitor))return MI_EDGE_CHANGED;
+    if(ui.edge!=Off && trigger.allowed(monitor)) {
+        if(inTrigger(*frame,ui.edge,panelScale(m,monitorDpi(monitor)),point,trigger.span(),trigger.depth()))
+            return MI_EDGE_QUIET;
+    }
+    return handoffTrigger.allowed(monitor)?MI_EDGE_CLEAR:MI_EDGE_NOT_SELECTED;
 }
 static void chooseTrigger(HWND owner,bool screens,bool handoff=false) {
     if(!ui.hwnd || ui.busy || ui.dragging || ui.dropping)return;

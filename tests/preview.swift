@@ -1218,6 +1218,83 @@ notifyHUD(7, Int32(MI_CLIP_DONE), .files, Int32(MI_CLIP_CANCELLED))
 precondition(answers == [false, true] && hudWindow.ignoresMouseEvents && pill.notice?.message == "已取消文件发送")
 hud.clear(through: 7)
 
+do {
+    let laptop = NSRect(x:0,y:0,width:1470,height:956)
+    let external = NSRect(x:-296,y:956,width:2048,height:1152)
+    let moved = NSPoint(x:30,y:30)
+    for overshoot:CGFloat in [0,0.25,0.5] {
+        let trigger = NSPoint(x:external.midX,y:external.maxY+overshoot)
+        precondition(ClipboardHUD.displayIndex([laptop,external],source:trigger,pointer:moved) == 1)
+        precondition(ClipboardHUD.displayIndex([laptop],source:trigger,pointer:moved) == 0)
+        precondition(ClipboardHUD.displayIndex([laptop,external],source:nil,pointer:trigger) == 1)
+    }
+    precondition(ClipboardHUD.displayIndex([],source:nil,pointer:moved) == nil)
+    let sent = "已发送 · 鼠标 1 · 键盘 2"
+    let waiting = "已发送 · 仅鼠标 1 · 目标端已检测到 K380"
+    let warning = "已发送 · 仅鼠标 1 · K380 未连接"
+    let examples = [(sent,false), (waiting,false), (warning,true), ("未切换 · 请在权限检查中开启辅助功能",true)]
+    for wide in [false,true] {
+        let long = ClipboardPill.handoffSize(waiting,enlarged:wide)
+        let short = ClipboardPill.handoffSize(sent,enlarged:wide)
+        precondition(long.width > short.width && long.height == short.height)
+        precondition(long.width > ClipboardPill.canvasSize(enlarged:wide).width)
+        let sizes = examples.map { ClipboardPill.handoffSize($0.0,enlarged:wide) }
+        let grid = NSSize(width:sizes.map { $0.width }.max()!, height:short.height*CGFloat(sizes.count))
+        let scale = wide ? 1 : 2
+        let rep = NSBitmapImageRep(bitmapDataPlanes:nil,pixelsWide:Int(grid.width)*scale,pixelsHigh:Int(grid.height)*scale,
+                                   bitsPerSample:8,samplesPerPixel:4,hasAlpha:true,isPlanar:false,
+                                   colorSpaceName:.deviceRGB,bytesPerRow:0,bitsPerPixel:0)!
+        rep.size = grid
+        NSGraphicsContext.saveGraphicsState()
+        let ctx = NSGraphicsContext(bitmapImageRep:rep)!
+        NSGraphicsContext.current = ctx
+        ctx.cgContext.clear(NSRect(origin:.zero,size:grid))
+        for (index,example) in examples.enumerated() {
+            let tile = ClipboardPill(frame:NSRect(origin:.zero,size:sizes[index]))
+            tile.notice = ClipboardNotice(handoff:example.0,warning:example.1)
+            ctx.cgContext.saveGState()
+            ctx.cgContext.translateBy(x:(grid.width-tile.bounds.width)/2,y:CGFloat(examples.count-1-index)*short.height)
+            tile.draw(tile.bounds)
+            ctx.cgContext.restoreGState()
+        }
+        NSGraphicsContext.restoreGraphicsState()
+        let filename = wide ? "mac-handoff-pill-wide.png" : "mac-handoff-pill.png"
+        try rep.previewPNG().write(to:URL(fileURLWithPath:filename))
+    }
+    // A pending clipboard event used to swallow this result, and a
+    // later reset could close it before a single frame was visible.
+    notifyHUD(8, Int32(MI_CLIP_PREPARING), .files)
+    hud.showHandoff(sent,warning:false,at:NSEvent.mouseLocation)
+    let hardware = app.windows.first { $0 !== hudWindow && $0.isVisible && $0.contentView is ClipboardStage }!
+    let result = (hardware.contentView as! ClipboardStage).pill
+    precondition(result.notice?.message == sent && result.notice?.icon == .success)
+    precondition(hardware.ignoresMouseEvents && !hardware.canBecomeKey && !hardware.canBecomeMain)
+    precondition(hardware.styleMask.contains(.nonactivatingPanel))
+    precondition(hardware.collectionBehavior.contains(.fullScreenAuxiliary))
+    hud.clear(through:8)
+    precondition(hardware.isVisible && result.notice?.message == sent)
+    // Test both arrival orders. Neither window can take over the consent
+    // buttons or terminate the other's timer.
+    hud.confirm(token:9,count:1,bytes:threshold+1) { answers.append($0) }
+    precondition(hardware.isVisible && hudWindow.isVisible && !hardware.frame.intersects(hudWindow.frame))
+    hud.showHandoff(waiting,warning:false)
+    precondition(result.notice?.message == waiting && pill.notice?.icon == .confirmation)
+    precondition(!hardware.frame.intersects(hudWindow.frame))
+    hud.showHandoff(warning,warning:true)
+    precondition(result.notice?.icon == .warning && !hardware.frame.intersects(hudWindow.frame))
+    precondition(answers == [false,true] && !hudWindow.ignoresMouseEvents && hardware.ignoresMouseEvents)
+    pill.subviews.compactMap { $0 as? NSButton }.first { $0.title == "取消" }!.performClick(nil)
+    precondition(answers == [false,true,false] && !hudWindow.isVisible && hardware.isVisible)
+    notifyHUD(10, Int32(MI_CLIP_SENDING), .files)
+    RunLoop.main.run(until:Date(timeIntervalSinceNow:ClipboardPose.enter + 0.08))
+    precondition(pill.notice?.icon == .progress && hardware.contentView?.alphaValue == 1)
+    hud.showHandoff(sent,warning:false)
+    precondition(result.notice?.message == sent && !hardware.frame.intersects(hudWindow.frame))
+    hud.clear(through:10)
+    precondition(hardware.isVisible && !hudWindow.isVisible)
+}
+print("Handoff source display, independent passive results, clipboard coexistence and standard/wide previews passed.")
+
 let examples: [(Int32, ClipboardKind, Int32, Int32, String)] = [
     (Int32(MI_CLIP_PREPARING), .image, -1, 0, "正在处理图片"),
     (Int32(MI_CLIP_SENDING), .image, 42, 0, "正在发送图片 42%"),

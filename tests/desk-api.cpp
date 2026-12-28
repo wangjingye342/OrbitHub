@@ -8,10 +8,23 @@
 #include "../shared/handoff.h"
 #include "../shared/hub_layout.h"
 #include "../shared/shelf_sync.hpp"
+#include <atomic>
 #include <cassert>
+#include <chrono>
 #include <filesystem>
 #include <iostream>
 #include <fstream>
+#include <thread>
+
+static std::atomic<int> sampling{0};
+static int keyboardSample(){
+    // Re-enter the API to verify metadata enumeration never holds the desk
+    // mutex. Disabling while in flight must cancel this old observation.
+    assert(mi_desk_self()==1);
+    mi_desk_k380_watch(nullptr);
+    ++sampling;
+    return MI_K380_CONNECTED;
+}
 
 int main(){
     namespace fs=std::filesystem;
@@ -23,6 +36,8 @@ int main(){
         mi_desk_configure(root.c_str(),secret.c_str(),"","MacBook",MI_VERTICAL,1,2,binding);
     };
     configure("");
+    mi_desk_k380_report(MI_K380_CONNECTED);
+    assert(mi_desk_k380_location(1)==MI_K380_LOCATION_UNKNOWN);
     assert(mi_desk_self()==0 && !mi_desk_prompt() && mi_desk_count()==2);
     MIDeskPrefs p{MI_HUB_DEFAULT_ORDER,2,1,0,1};
     assert(!mi_desk_prefs(&p));
@@ -257,6 +272,15 @@ int main(){
     assert(peer.set(desk::ClipImage,{1}) && peer.set(desk::ClipFiles,{0}));
     seed(peer,false);
     configure(key);
+    auto activated=desk::Clock::now();
+    mi_desk_k380_watch(keyboardSample);
+    for(int i=0;i<400 && !sampling;i++){
+        mi_desk_k380_watch(keyboardSample); // repeated configuration is idempotent
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    assert(sampling==1 && desk::Clock::now()-activated>=std::chrono::milliseconds(500));
+    mi_desk_k380_watch(nullptr);
+    assert(mi_desk_k380_location(0)==MI_K380_LOCATION_UNKNOWN);
     assert(mi_desk_clip_shared(binding) && mi_desk_clip_sync(4,binding)==1);
     assert(mi_desk_clip_sync(6,binding)==3);
     // Shared controls on an unpaired member do not grant content access.

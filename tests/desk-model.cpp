@@ -357,6 +357,68 @@ void clipboard(){
     }
 }
 
+void keyboardPresence() {
+    using namespace std::chrono_literals;
+    Model host=device('a',1,2),peer=device('b',2,1);
+    host.changeRole(MI_DESK_HOST,trust);
+    peer.changeRole(MI_DESK_FOLLOW,trust);
+    peer.reportK380(MI_K380_CONNECTED);
+    assert(peer.payload().find("K1")==string::npos);
+    assert(host.receive(peer.payload()) && peer.receive(host.payload()));
+    assert(host.receive(peer.payload()));
+    // An unfilled slot does not count toward "all disconnected".
+    assert(host.set(Count,{3}) && peer.receive(host.payload()));
+    assert(host.locateK380(1)==MI_K380_LOCATION_UNKNOWN);
+    auto old=peer.payload(), local=host.payload();
+    auto revision=host.revision;
+    host.dirty=false;
+    auto now=Clock::now();
+    peer.reportK380(MI_K380_CONNECTED,now);
+    auto connected=peer.payload(now);
+    assert(connected==old+"\nK1 2" && peer.payload(now+6s)==old);
+    assert(host.receive(connected) && host.locateK380(1)==MI_K380_AT_TARGET);
+    assert(host.payload()==local && !host.dirty && host.revision==revision);
+    assert(host.locateK380(1,Clock::now()+6s)==MI_K380_LOCATION_UNKNOWN);
+    assert(host.locateK380(0)==0 && host.locateK380(2)==0 && host.locateK380(-1)==0);
+    for(const auto* bad:{"\nK1 0","\nK1 3","\nK1 1 extra","\nK1 2\nK1 1","\nK1 02"})
+        rejected(host,old+bad);
+    assert(host.locateK380(1)==MI_K380_AT_TARGET);
+    assert(host.receive(old) && host.locateK380(1)==MI_K380_LOCATION_UNKNOWN);
+    peer.reportK380(MI_K380_DISCONNECTED);
+    assert(host.receive(peer.payload()) && host.locateK380(1)==MI_K380_ALL_DISCONNECTED);
+    assert(host.receive(connected) && host.receive(old.substr(0,old.find('\n'))));
+    assert(host.locateK380(1)==MI_K380_LOCATION_UNKNOWN);
+    assert(host.receive(connected));
+    host.seen[1]={};
+    assert(host.locateK380(1)==MI_K380_LOCATION_UNKNOWN);
+    assert(host.receive(connected));
+    host.cfg.ids[1]=string(32,'f');
+    assert(host.locateK380(1)==MI_K380_LOCATION_UNKNOWN);
+    host.changeRole(MI_DESK_LOCAL,"");
+    assert(host.locateK380(1)==MI_K380_LOCATION_UNKNOWN && host.payload().empty());
+
+    Group g;
+    assert(g.a.set(Keyboard,{MI_K380}));
+    g.converge();
+    g.b.reportK380(MI_K380_DISCONNECTED);
+    g.c.reportK380(MI_K380_CONNECTED);
+    assert(g.a.receive(g.b.payload()) && g.a.locateK380(1)==MI_K380_LOCATION_UNKNOWN);
+    assert(g.a.receive(g.c.payload()) && g.a.locateK380(1)==MI_K380_ELSEWHERE);
+    assert(g.a.locateK380(2)==MI_K380_AT_TARGET);
+    assert(g.b.receive(g.a.payload()) && g.b.locateK380(2)==MI_K380_LOCATION_UNKNOWN); // no relay
+    g.b.reportK380(MI_K380_CONNECTED);
+    assert(g.a.receive(g.b.payload()) && g.a.locateK380(1)==MI_K380_LOCATION_UNKNOWN);
+    g.b.reportK380(MI_K380_DISCONNECTED);
+    g.c.reportK380(MI_K380_DISCONNECTED);
+    assert(g.a.receive(g.b.payload()) && g.a.receive(g.c.payload()));
+    assert(g.a.locateK380(1)==MI_K380_ALL_DISCONNECTED);
+    g.c.reportK380(MI_K380_UNKNOWN);
+    assert(g.a.receive(g.c.payload()) && g.a.locateK380(1)==MI_K380_LOCATION_UNKNOWN);
+    assert(g.a.set(Keyboard,{MI_MX_KEYS}) && g.a.set(Keyboard,{MI_K380}));
+    g.c.reportK380(MI_K380_DISCONNECTED);
+    assert(g.a.receive(g.c.payload()) && g.a.locateK380(1)==MI_K380_LOCATION_UNKNOWN);
+}
+
 void localVoice() {
     assert(Document{}.values[Order][0]==0x321);
     assert(sharedOrder(MI_HUB_DEFAULT_ORDER)==0x321);
@@ -377,6 +439,7 @@ void localVoice() {
 } // namespace
 
 int main() {
+    keyboardPresence();
     localVoice();
     clipboard();
     routing();

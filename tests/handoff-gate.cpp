@@ -42,10 +42,17 @@ int main(){
     assert(EdgePosition::at(Left,above,{-320,-1}).corner==0);
     for(int ms:{100,180,300,500}){
         Gate dwell;
+        const auto start=mi_edge_prepare_ms(ms);
+        assert(start>=32 && ms-start<=240);
         assert(!dwell.sample(screen,50,50,false,10,ms));
         assert(!dwell.sample(screen,0,50,false,20,ms));
+        assert(!dwell.preparing(ms));
+        assert(!dwell.sample(screen,0,50,false,20+start-1,ms) && !dwell.preparing(ms));
+        assert(!dwell.sample(screen,0,50,false,20+start,ms) && dwell.preparing(ms));
         assert(!dwell.sample(screen,0,50,false,20+ms-1,ms));
+        assert(dwell.preparing(ms));
         assert(dwell.sample(screen,0,50,false,20+ms,ms));
+        assert(!dwell.preparing(ms));
     }
     // Two computers can share an edge. Require the new route's full
     // dwell even if only a remote channel or model changed.
@@ -55,6 +62,7 @@ int main(){
     assert(!mapped.sample(screen,0,250,false,20,180,target));
     target.slot=2;
     assert(!mapped.sample(screen,0,250,false,190,180,target));
+    assert(!mapped.preparing(180));
     target.kt=3;
     assert(!mapped.sample(screen,0,250,false,360,180,target));
     target.mouse=3;

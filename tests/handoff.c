@@ -268,7 +268,7 @@ static void three_channels(void) {
     route(0,3,1,2,MI_VERTICAL,MI_MX_KEYS,1,MI_HANDOFF_UNSUPPORTED,0);
     route(3,3,1,2,MI_VERTICAL,MI_MASTER3,1,MI_HANDOFF_UNSUPPORTED,0);
     route(3,3,1,2,MI_MX_KEYS,MI_K380,1,MI_HANDOFF_UNSUPPORTED,0);
-    route(3,3,1,2,MI_VERTICAL,MI_MX_KEYS,2,MI_HANDOFF_UNSUPPORTED,0);
+    route(3,3,1,2,MI_VERTICAL,MI_MX_KEYS,MI_HANDOFF_SEND_WITH_FALLBACK,MI_HANDOFF_UNSUPPORTED,0);
     assert(scans==before);
     // Check the reported capacity of *both* devices before writing either.
     mouse.channel=1;keyboard.channel=2;
@@ -289,6 +289,51 @@ static void three_channels(void) {
     route(1,2,3,3,MI_VERTICAL,MI_MX_KEYS,1,MI_HANDOFF_FAILED,1);
     keyboard.failure=0;mouse.failure=1;
     route(1,2,3,3,MI_VERTICAL,MI_MX_KEYS,1,MI_HANDOFF_PARTIAL,2);
+}
+// The UI explicitly opts in to independent mouse return for K380.
+// Probes and the original SEND still require both devices.
+static void quick_return(void) {
+    const int send=MI_HANDOFF_SEND_WITH_FALLBACK;
+    keyboard_hint=MI_K380;
+    unknown=0;
+    keyboard=(Fake){0,0,20,2,3,7,0,"Keyboard K380"};
+    for(int model=MI_VERTICAL;model<=MI_MASTER3;model+=2) {
+        mouse=(Fake){1,4,20,1,3,10,0,model==MI_VERTICAL?"MX Vertical":"MX Master 3"};
+        for(int target=2;target<=3;target++) {
+            route(1,2,target,1,model,MI_K380,MI_HANDOFF_PROBE,MI_HANDOFF_NO_KEYBOARD,0);
+            route(1,2,target,1,model,MI_K380,MI_HANDOFF_SEND,MI_HANDOFF_NO_KEYBOARD,0);
+            count=0;expected[0]=target;expected[1]=0;
+            int before=scans;
+            MIHandoffResult r=mi_handoff_route(1,2,target,1,model,MI_K380,send);
+            assert(scans==before+1 && r.code==MI_HANDOFF_MOUSE_ONLY && r.mouse_host==1 && !r.keyboard_host);
+            assert(count==1 && attempts[0]==1);
+            mouse.failure=1;
+            count=0;
+            r=mi_handoff_route(1,2,target,1,model,MI_K380,send);
+            assert(r.code==MI_HANDOFF_FAILED && count==1 && attempts[0]==1);
+            mouse.failure=0;
+        }
+        count=0;
+        MIHandoffResult wrong=mi_handoff_route(2,2,3,1,model,MI_K380,send);
+        assert(wrong.code==MI_HANDOFF_WRONG_HOST && wrong.mouse_host==1 && !wrong.keyboard_host && !count);
+        route(1,2,1,1,model,MI_K380,send,MI_HANDOFF_UNSUPPORTED,0);
+        route(1,2,3,2,model,MI_K380,send,MI_HANDOFF_UNSUPPORTED,0);
+        mouse.feature=0;route(1,2,3,1,model,MI_K380,send,MI_HANDOFF_NONE,0);mouse.feature=10;
+        mouse.channel=4;route(1,2,3,1,model,MI_K380,send,MI_HANDOFF_UNSUPPORTED,0);mouse.channel=1;
+        mouse.hosts=2;route(1,2,3,1,model,MI_K380,send,MI_HANDOFF_UNSUPPORTED,0);mouse.hosts=3;
+        duplicate=1;route(1,2,3,1,model,MI_K380,send,MI_HANDOFF_DUPLICATE,0);duplicate=0;
+        denied=1;route(1,2,3,1,model,MI_K380,send,MI_HANDOFF_PERMISSION,0);denied=0;
+        mouse.present=0;route(1,2,3,1,model,MI_K380,send,MI_HANDOFF_NONE,0);mouse.present=1;
+        keyboard.present=1;
+        keyboard.channel=4;route(1,2,3,1,model,MI_K380,send,MI_HANDOFF_UNSUPPORTED,0);keyboard.channel=2;
+        keyboard.feature=0;route(1,2,3,1,model,MI_K380,send,MI_HANDOFF_NO_KEYBOARD,0);keyboard.feature=7;
+        route(1,2,3,1,model,MI_K380,send,MI_HANDOFF_OK,2);
+        route(1,1,3,2,model,MI_K380,send,MI_HANDOFF_WRONG_HOST,0);
+        duplicate_keyboard=1;route(1,2,3,1,model,MI_K380,send,MI_HANDOFF_DUPLICATE,0);duplicate_keyboard=0;
+        keyboard.failure=1;route(1,2,3,1,model,MI_K380,send,MI_HANDOFF_FAILED,1);keyboard.failure=0;
+        mouse.failure=1;route(1,2,3,1,model,MI_K380,send,MI_HANDOFF_PARTIAL,2);mouse.failure=0;
+        keyboard.present=0;
+    }
 }
 int main(void) {
     // A direct Bluetooth product ID should give the same useful mismatch
@@ -345,5 +390,6 @@ int main(void) {
     }
     three_channels();
     receiver_paths();
-    puts("Handoff: three channels, Unifying slots, Bluetooth return path, legacy mode and failures passed.");
+    quick_return();
+    puts("Handoff: three channels, Unifying slots, Bluetooth and mouse-only return, legacy mode and failures passed.");
 }

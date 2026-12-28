@@ -20,6 +20,7 @@ struct Event {
     uint64_t bytes=0;
     WCHAR notice[48]{};
     bool warning=false;
+    float measuredLabel=0;
     bool handoff() const { return notice[0]!=0; }
     bool asking() const { return count!=0; }
     bool done() const { return phase==MI_CLIP_DONE; }
@@ -125,6 +126,7 @@ enum class Button {none,cancel,send};
 struct Metrics {
     float height,font,minWidth,numberWidth,iconSpace,padding,promptWidth,buttonWidth;
     float textWidth(const Event &e) const {
+        if(e.handoff() && e.measuredLabel>0)return e.measuredLabel;
         float width=0;
         for(const WCHAR *c=label(e);*c;c++){
             // Channel labels have several separators. Full-width estimates
@@ -134,11 +136,13 @@ struct Metrics {
         }
         return font*width;
     }
+    float iconGap(const Event &e) const { return e.handoff() && height==42?28.f:iconSpace; }
     // Reserve the whole number field so progress never shifts the label.
     float groupWidth(const Event &e) const {
-        return iconSpace+textWidth(e)+(e.measured()?numberWidth:0.f);
+        return iconGap(e)+textWidth(e)+(e.measured()?numberWidth:0.f);
     }
     float width(const Event &e) const {
+        if(e.handoff())return std::max(minWidth,2.f*ceilf((34.f+groupWidth(e))/2.f));
         return e.asking()?promptWidth:std::max(minWidth,padding+groupWidth(e));
     }
     float pillHeight(const Event &e) const { return height+(e.asking()?4.f:0.f); }
@@ -169,10 +173,11 @@ void paint(Graphics &g,const Event &e,float spin,const Metrics &m,
     for(int i=9;i>0;i--)
         flat(g,RectF(-i*.9f,3-i*.75f,w+i*1.8f,height+i*1.5f),cy+i*.75f,
              rgb(0x0b1019,(BYTE)(10-i)));
-    flat(g,RectF(.5f,.5f,w-1,height-1),cy,rgb(0x202329,243),rgb(0xffffff,40));
+    const BYTE alpha=e.handoff()?(transparent()?242:255):243;
+    flat(g,RectF(.5f,.5f,w-1,height-1),cy,rgb(0x202329,alpha),rgb(0xffffff,e.handoff()?41:40));
 
     const float left=e.asking()?16:(w-m.groupWidth(e))/2;
-    const float textStart=left+m.iconSpace;
+    const float textStart=left+m.iconGap(e);
     const float iconScale=(m.iconSpace-9)/16;
     const auto state=g.Save();
     g.TranslateTransform(left+8*iconScale,cy);
@@ -240,30 +245,32 @@ void paint(Graphics &g,const Event &e,float spin,const Metrics &m,
     }
 }
 
-HWND pill;
+// Size the handoff capsule to the actual system font. This includes narrow
+// separators, decimal channel numbers and mixed Latin/CJK keyboard names.
+void measureHandoff(Event &event,const Metrics &m) {
+    event.measuredLabel=0;
+    if(!event.handoff())return;
+    Bitmap sample(1,1,PixelFormat32bppPARGB);
+    Graphics g(&sample);
+    g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
+    Font font(L"Microsoft YaHei UI",m.font,FontStyleRegular,UnitPixel);
+    StringFormat fmt(StringFormat::GenericTypographic());
+    fmt.SetFormatFlags(StringFormatFlagsNoWrap|StringFormatFlagsNoClip|StringFormatFlagsNoFitBlackBox);
+    RectF bounds;
+    if(g.MeasureString(label(event),-1,&font,PointF(0,0),&fmt,&bounds)==Ok)
+        event.measuredLabel=ceilf(bounds.Width);
+}
+
 HMONITOR (*chooseMonitor)(void);
 ULONG_PTR gdi;
-Event current{};
-Button hover=Button::none,pressed=Button::none;
-RECT work,screenBounds;
-float scale=1;
-Metrics metrics=standard;
-void updateDensity(UINT dpi) {
-    scale=dpi?dpi/96.f:1.f;
-    metrics=metricsFor(screenBounds,dpi);
-}
 constexpr UINT frameMessage=WM_APP+64;
-OrbitMotion::FrameClock frameClock;
 // Only the animation uses the performance counter. The original transport
 // deadline and the time checks for a complete confirmation click stay intact.
 constexpr double enterMs=160,exitMs=130;
-double appeared=0,fadeEnd=0;
-bool animate;
 
 struct Pose {
     float opacity=0,drop=12;
 };
-Pose origin;
 Pose samplePose(double elapsed,double remaining,bool motionEnabled,Pose from={}) {
     if(!motionEnabled)return {1,0};
     const float rise=float(std::clamp(1-elapsed/enterMs,0.,1.));
@@ -275,28 +282,6 @@ Pose samplePose(double elapsed,double remaining,bool motionEnabled,Pose from={})
 bool needsFrames(const Event &e,double elapsed,double remaining,bool motionEnabled) {
     return motionEnabled && (elapsed<enterMs || remaining<=exitMs ||
                             (!e.done() && !e.asking() && !e.measured()));
-}
-
-Button hitButton(POINT pt) {
-    if(!current.asking())return Button::none;
-    const PointF dip(pt.x/scale-margin,pt.y/scale-margin);
-    for(Button b:{Button::cancel,Button::send}) {
-        const RectF r=metrics.button(b);
-        const float radius=r.Height/2;
-        const float dx=dip.X-std::max(r.X+radius,std::min(r.GetRight()-radius,dip.X));
-        const float dy=dip.Y-r.Y-radius;
-        if(dx*dx+dy*dy<=radius*radius)return b;
-    }
-    return Button::none;
-}
-
-POINT mousePoint(LPARAM lp) {
-    return {(short)LOWORD(lp),(short)HIWORD(lp)};
-}
-
-void resetButtons() {
-    hover=pressed=Button::none;
-    if(pill && GetCapture()==pill)ReleaseCapture();
 }
 
 POINT location(RECT area,SIZE size,int lift) {
@@ -333,9 +318,68 @@ struct PillSurface {
         size=next;
         return true;
     }
-} surface;
+};
 
-bool render(double elapsed,Pose pose) {
+// The transfer and the handoff share rendering code but never a timer,
+// user input, clipboard token or lifetime. Both windows belong to the UI thread.
+struct Overlay {
+    HWND pill=nullptr;
+    Event current{};
+    Button hover=Button::none,pressed=Button::none;
+    RECT work{},screenBounds{};
+    float scale=1;
+    Metrics metrics=standard;
+    OrbitMotion::FrameClock frameClock;
+    double appeared=0,fadeEnd=0;
+    bool animate=false;
+    Pose origin;
+    PillSurface surface;
+    int lift=0;
+    void updateDensity(UINT dpi) {
+        scale=dpi?dpi/96.f:1.f;
+        metrics=metricsFor(screenBounds,dpi);
+        measureHandoff(current,metrics);
+    }
+    int clearanceOn(const RECT &area) const {
+        if(!appeared || !EqualRect(&area,&work))return 0;
+        return (int)ceilf((metrics.pillHeight(current)+2*margin+12)*scale);
+    }
+    Button hitButton(POINT pt);
+    void resetButtons();
+    bool render(double elapsed,Pose pose);
+    void hide();
+    void dismiss(bool allow=false);
+    void frame(bool newEvent=false);
+    void repaintButtons();
+    LRESULT handle(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp);
+    bool place(HMONITOR source);
+    void present(const Event &next,HMONITOR source=nullptr);
+    void shutdown();
+} transfer,hardware;
+
+Button Overlay::hitButton(POINT pt) {
+    if(!current.asking())return Button::none;
+    const PointF dip(pt.x/scale-margin,pt.y/scale-margin);
+    for(Button b:{Button::cancel,Button::send}) {
+        const RectF r=metrics.button(b);
+        const float radius=r.Height/2;
+        const float dx=dip.X-std::max(r.X+radius,std::min(r.GetRight()-radius,dip.X));
+        const float dy=dip.Y-r.Y-radius;
+        if(dx*dx+dy*dy<=radius*radius)return b;
+    }
+    return Button::none;
+}
+
+POINT mousePoint(LPARAM lp) {
+    return {(short)LOWORD(lp),(short)HIWORD(lp)};
+}
+
+void Overlay::resetButtons() {
+    hover=pressed=Button::none;
+    if(pill && GetCapture()==pill)ReleaseCapture();
+}
+
+bool Overlay::render(double elapsed,Pose pose) {
     SIZE size={(LONG)ceilf((metrics.width(current)+2*margin)*scale),
                (LONG)ceilf((metrics.pillHeight(current)+2*margin)*scale)};
     if(!surface.resize(size))return false;
@@ -350,10 +394,11 @@ bool render(double elapsed,Pose pose) {
         surface.dirty=false;
     }
     POINT src={},pos=location(work,size,(int)roundf((margin+pose.drop)*scale));
+    pos.y-=lift;
     BLENDFUNCTION blend={AC_SRC_OVER,0,(BYTE)roundf(pose.opacity*255),AC_SRC_ALPHA};
     return UpdateLayeredWindow(pill,nullptr,&pos,&size,surface.dc,&src,0,&blend,ULW_ALPHA)!=FALSE;
 }
-void hide() {
+void Overlay::hide() {
     resetButtons();
     frameClock.stop();
     if(pill) {
@@ -364,14 +409,14 @@ void hide() {
     appeared=0;
 }
 
-void dismiss(bool allow=false) {
+void Overlay::dismiss(bool allow) {
     const uint64_t token=current.asking()?current.token:0;
     current={};
     hide();
     if(token)mi_clip_confirm(token,allow);
 }
 
-void frame(bool newEvent=false) {
+void Overlay::frame(bool newEvent) {
     Tick now=GetTickCount64(),end=current.expires();
     if((!current.token && !current.handoff()) || current.silent() || now>=end){dismiss();return;}
     if(now<current.due()) {
@@ -393,6 +438,15 @@ void frame(bool newEvent=false) {
     const double elapsed=stamp-appeared,remaining=fadeEnd-stamp;
     if(!render(elapsed,samplePose(elapsed,remaining,animate,origin))){dismiss();return;}
     if(!IsWindowVisible(pill))ShowWindow(pill,SW_SHOWNOACTIVATE);
+    // A clipboard prompt may arrive while the hardware result is already
+    // visible. Move only the passive pill, leaving the consent targets fixed.
+    if(this==&transfer && hardware.appeared) {
+        const int offset=clearanceOn(hardware.work);
+        if(hardware.lift<offset) {
+            hardware.lift=offset;
+            hardware.frame();
+        }
+    }
     if(needsFrames(current,elapsed,remaining,animate)) {
         KillTimer(pill,1);
         if(!frameClock.request(pill,frameMessage) && !SetTimer(pill,1,15,nullptr))dismiss();
@@ -404,12 +458,21 @@ void frame(bool newEvent=false) {
     if(!SetTimer(pill,1,delay,nullptr))dismiss();
 }
 
-void repaintButtons() {
+void Overlay::repaintButtons() {
     surface.dirty=true;
     frame();
 }
 
 LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
+    if(msg==WM_NCCREATE) {
+        auto *create=reinterpret_cast<CREATESTRUCTW *>(lp);
+        SetWindowLongPtrW(hwnd,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+    }
+    auto *overlay=reinterpret_cast<Overlay *>(GetWindowLongPtrW(hwnd,GWLP_USERDATA));
+    return overlay?overlay->handle(hwnd,msg,wp,lp):DefWindowProcW(hwnd,msg,wp,lp);
+}
+
+LRESULT Overlay::handle(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
     switch(msg) {
     case WM_MOUSEACTIVATE:return MA_NOACTIVATE;
     case WM_NCHITTEST:
@@ -483,13 +546,27 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
     return DefWindowProcW(hwnd,msg,wp,lp);
 }
 
-bool place() {
+// The tray can filter out a shared display whose cable is still attached
+// but whose input has switched away. Its preference follows the cursor, so
+// only use that filter while the cursor still identifies our source screen.
+HMONITOR anchor(HMONITOR source,HMONITOR cursor,HMONITOR eligible) {
+    if(!source || (source==cursor && eligible))return eligible;
+    return source;
+}
+
+bool Overlay::place(HMONITOR source) {
     MONITORINFO mi={};
     mi.cbSize=sizeof mi;
-    HMONITOR monitor=chooseMonitor();
-    if(!GetMonitorInfoW(monitor,&mi)) {
-        monitor=MonitorFromPoint(POINT{},MONITOR_DEFAULTTOPRIMARY);
-        if(!GetMonitorInfoW(monitor,&mi))return false;
+    POINT pt;
+    HMONITOR cursor=source && GetCursorPos(&pt)?MonitorFromPoint(pt,MONITOR_DEFAULTTONEAREST):nullptr;
+    HMONITOR eligible=chooseMonitor();
+    HMONITOR monitor=anchor(source,cursor,eligible);
+    if(!monitor || !GetMonitorInfoW(monitor,&mi)) {
+        monitor=eligible;
+        if(!GetMonitorInfoW(monitor,&mi)) {
+            monitor=MonitorFromPoint(POINT{},MONITOR_DEFAULTTOPRIMARY);
+            if(!GetMonitorInfoW(monitor,&mi))return false;
+        }
     }
     if(!gdi) {
         GdiplusStartupInput input;
@@ -505,11 +582,12 @@ bool place() {
     if(!pill) {
         DWORD ex=WS_EX_LAYERED|WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW|WS_EX_TOPMOST|WS_EX_TRANSPARENT;
         pill=CreateWindowExW(ex,L"MonitorInputClipboardHud",L"",WS_POPUP,work.left,work.top,1,1,
-                             owner,nullptr,GetModuleHandleW(nullptr),nullptr);
+                             owner,nullptr,GetModuleHandleW(nullptr),this);
         if(!pill)return false;
     }
     if(!appeared)SetWindowPos(pill,HWND_TOPMOST,work.left,work.top,1,1,SWP_NOACTIVATE);
     updateDensity(GetDpiForWindow(pill));
+    lift=this==&hardware?transfer.clearanceOn(work):0;
     animate=motion();
     if(animate)frameClock.configure(monitor);
     return true;
@@ -524,20 +602,12 @@ Event handoffEvent(const WCHAR *text,BOOL warning,Tick now) {
     return e;
 }
 
-bool canShowHandoff() {
-    if(current.token && !current.silent())return false;
-    if(!TryAcquireSRWLockShared(&guard))return false;
-    const bool queued=messages.posted;
-    ReleaseSRWLockShared(&guard);
-    return !queued;
-}
-
-void present(const Event &next) {
+void Overlay::present(const Event &next,HMONITOR source) {
     resetButtons();
     bool fresh=next.handoff() || current.token!=next.token;
     current=next;
     if(current.silent()){hide();return;}
-    if((fresh || !pill) && !place()){dismiss();return;}
+    if((fresh || !pill) && !place(source)){dismiss();return;}
     // Progress is always click-through. Only the two confirmation buttons
     // take input, and the window stays nonactivating throughout.
     LONG_PTR style=GetWindowLongPtrW(pill,GWL_EXSTYLE);
@@ -550,6 +620,13 @@ void present(const Event &next) {
         }
     }
     frame(true);
+}
+
+void Overlay::shutdown() {
+    dismiss();
+    frameClock.shutdown();
+    if(pill && IsWindow(pill))DestroyWindow(pill);
+    pill=nullptr;
 }
 }
 
@@ -566,12 +643,16 @@ void ClipHud_Dispatch() {
     Event next=messages.latest;
     messages.posted=false;
     ReleaseSRWLockExclusive(&guard);
-    if(ready)present(next);
+    if(ready)transfer.present(next);
 }
 
 void ClipHud_Handoff(const WCHAR *text,BOOL warning) {
-    if(!owner || !chooseMonitor || !text || !*text || !canShowHandoff())return;
-    present(handoffEvent(text,warning,GetTickCount64()));
+    ClipHud_HandoffAt(text,warning,nullptr);
+}
+
+void ClipHud_HandoffAt(const WCHAR *text,BOOL warning,HMONITOR source) {
+    if(!owner || !chooseMonitor || !text || !*text)return;
+    hardware.present(handoffEvent(text,warning,GetTickCount64()),source);
 }
 
 void ClipHud_Reset() {
@@ -580,7 +661,7 @@ void ClipHud_Reset() {
     messages={};
     messages.discarded=watermark;
     ReleaseSRWLockExclusive(&guard);
-    dismiss();
+    transfer.dismiss();
 }
 
 void ClipHud_Shutdown() {
@@ -590,9 +671,8 @@ void ClipHud_Shutdown() {
     owner=nullptr;
     ReleaseSRWLockExclusive(&guard);
     ClipHud_Reset();
-    frameClock.shutdown();
-    if(pill && IsWindow(pill))DestroyWindow(pill);
-    pill=nullptr;
+    transfer.shutdown();
+    hardware.shutdown();
     if(gdi)GdiplusShutdown(gdi);
     gdi=0;
 }

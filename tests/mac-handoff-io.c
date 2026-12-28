@@ -8,7 +8,7 @@ static struct {
     int length, address, host;
     IOReturn longError, writeError, switchError, lastSlotError;
     bool staleOnly, noHost, includeID, delayed, otherOnly, sharedReceiver;
-    bool silentReceiver;
+    bool silentReceiver, silentLastEntry, mouseOnly, noFeature, rejectHost;
     uint64_t mouseWakeNS;
     int mouseQueries;
     int queries[2][2], pairReads, changes, failedDevice, otherStatus, otherChecks;
@@ -70,6 +70,13 @@ static IOReturn IOHIDDeviceSetReport(IOHIDDeviceRef d, IOHIDReportType type,
     assert((id == 16 && n == 7) || (id == 17 && n == 20));
     assert(d->queue.inputs[id - 16]);
     uint8_t reply[20] = {q[0], q[1], q[2], q[3]};
+    if (d == &receiver && fixture.silentLastEntry && q[1] == 6) {
+        assert(!q[2] && !(q[3] >> 4) && q[4] == 0x18 && q[5] == 0x14);
+        ++fixture.otherChecks;
+        uint8_t error[] = {16,6,0x8f,0,q[3],8,0};
+        enqueue(d,error,false);
+        return kIOReturnSuccess;
+    }
     if (d == &receiver && fixture.silentReceiver) {
         if (q[2] != 0x83) {
             assert(!q[2] && !(q[3] >> 4) && q[4] == 0x18 && q[5] == 0x14);
@@ -81,6 +88,7 @@ static IOReturn IOHIDDeviceSetReport(IOHIDDeviceRef d, IOHIDReportType type,
         assert(n == 7 && q[1] == 255 && q[3] == 0xb5);
         assert(q[4] == 0x20 + fixture.pairReads && fixture.pairReads < 6);
         ++fixture.pairReads;
+        if (q[4] == 0x25 && fixture.silentLastEntry) return kIOReturnSuccess;
         if (q[4] == 0x25 && fixture.lastSlotError) return fixture.lastSlotError;
         if (q[4] == 0x23 || (fixture.sharedReceiver && q[4] == 0x24)) {
             reply[0] = 17;
@@ -117,7 +125,8 @@ static IOReturn IOHIDDeviceSetReport(IOHIDDeviceRef d, IOHIDReportType type,
         // One write per device, keyboard first. Never retry ChangeHost, even
         // when the connection drops while returning the write result.
         assert(q[3] >> 4 == 1 && q[2] == feature);
-        assert(fixture.changes == (keys ? 0 : 1) && q[4] == (keys ? 0 : 1));
+        assert(!fixture.mouseOnly || !keys);
+        assert(fixture.changes == (keys || fixture.mouseOnly ? 0 : 1) && q[4] == (keys ? 0 : 1));
         if (keys) assert(n == fixture.length && q[1] == fixture.address);
         for (int i=5; i<n; ++i) assert(!q[i]);
         ++fixture.changes;
@@ -133,7 +142,7 @@ static IOReturn IOHIDDeviceSetReport(IOHIDDeviceRef d, IOHIDReportType type,
     }
     if (!q[2]) {
         assert(q[4] == 0x18 && q[5] == 0x14);
-        reply[4] = (uint8_t)feature;
+        reply[4] = keys && fixture.noFeature ? 0 : (uint8_t)feature;
         if (!keys && fixture.mouseWakeNS) {
             ++fixture.mouseQueries;
             // The receiver delivers both GetFeature replies together after
@@ -147,6 +156,11 @@ static IOReturn IOHIDDeviceSetReport(IOHIDDeviceRef d, IOHIDReportType type,
     } else {
         assert(q[2] == feature);
         if (keys && fixture.noHost) return kIOReturnSuccess;
+        if (keys && fixture.rejectHost) {
+            uint8_t error[20] = {17,q[1],0xff,q[2],q[3],3,0};
+            enqueue(d,error,false);
+            return kIOReturnSuccess;
+        }
         reply[4] = 3;
         reply[5] = keys ? (uint8_t)(fixture.host-1) : 0;
     }
@@ -285,7 +299,7 @@ typedef struct { int allow, calls; } EdgeConfirmation;
 static int confirm_edge(void *context) {
     EdgeConfirmation *confirmation = context;
     assert(confirmation && !confirmation->calls && !fixture.changes);
-    assert(fixture.pairReads == 6 && fixture.queries[1][0] == 2);
+    assert(fixture.pairReads == 6 && (fixture.mouseOnly || fixture.queries[1][0] == 2));
     assert(tickNS >= fixture.mouseWakeNS);
     ++confirmation->calls;
     return confirmation->allow;
@@ -297,7 +311,7 @@ static void guarded(int operation, int allow, int code, int calls, int writes) {
     MIHandoffResult r = mi_handoff_route_guarded(1,2,2,1,MI_VERTICAL,MI_K380,operation,
                                                   &source,confirm_edge,&confirmation);
     assert(r.code == code && confirmation.calls == calls && fixture.changes == writes);
-    if (calls) assert(r.mouse_host == 1 && r.keyboard_host == 2);
+    if (calls) assert(r.mouse_host == 1 && r.keyboard_host == (fixture.mouseOnly ? 0 : 2));
     assert(!liveRefs && !keyboard.opened && !receiver.opened);
     assert(!keyboard.scheduled && !receiver.scheduled);
 }
@@ -322,9 +336,81 @@ static void test_confirmation(void) {
     guarded(MI_HANDOFF_SEND,1,MI_HANDOFF_WRONG_HOST,0,0);
 }
 
+static void test_mouse_return(void) {
+    const int send = MI_HANDOFF_SEND_WITH_FALLBACK;
+    both(); guarded(send,1,MI_HANDOFF_OK,1,2);
+    both(); guarded(send,0,MI_HANDOFF_CANCELLED,1,0);
+    both(); fixture.host = 3; guarded(send,1,MI_HANDOFF_WRONG_HOST,0,0);
+    both(); fixture.failedDevice = 1; fixture.switchError = kIOReturnNotAttached;
+    guarded(send,1,MI_HANDOFF_FAILED,1,1);
+    both(); fixture.failedDevice = 2; fixture.switchError = kIOReturnNotAttached;
+    guarded(send,1,MI_HANDOFF_PARTIAL,1,2);
+    both(); attachedCount = 1; fixture.mouseOnly = true;
+    guarded(send,0,MI_HANDOFF_CANCELLED,1,0);
+    both(); attachedCount = 1; fixture.mouseOnly = true;
+    guarded(send,1,MI_HANDOFF_MOUSE_ONLY,1,1);
+    both(); attachedCount = 1; fixture.mouseOnly = true;
+    fixture.failedDevice = 2; fixture.switchError = kIOReturnNotAttached;
+    guarded(send,1,MI_HANDOFF_FAILED,1,1);
+    both(); attachedCount = 1; fixture.mouseOnly = true;
+    fixture.failedDevice = 2; fixture.switchError = kIOReturnNotPermitted;
+    guarded(send,1,MI_HANDOFF_PERMISSION,1,1);
+    both(); attachedCount = 1; fixture.sharedReceiver = true;
+    guarded(send,1,MI_HANDOFF_OTHER_MOUSE,0,0);
+    both(); attachedCount = 1; fixture.lastSlotError = kIOReturnNotAttached;
+    guarded(send,1,MI_HANDOFF_FAILED,0,0);
+    both(); keyboard.openError = kIOReturnNotPermitted;
+    guarded(send,1,MI_HANDOFF_PERMISSION,0,0);
+    both(); keyboard.openError = kIOReturnExclusiveAccess;
+    guarded(send,1,MI_HANDOFF_KEYBOARD_BUSY,0,0);
+    both(); keyboard.noQueue = true;
+    guarded(send,1,MI_HANDOFF_KEYBOARD_INTERFACE,0,0);
+    both(); fixture.writeError = kIOReturnNotPrivileged;
+    guarded(send,1,MI_HANDOFF_PERMISSION,0,0);
+    both(); fixture.writeError = kIOReturnUnsupported;
+    guarded(send,1,MI_HANDOFF_KEYBOARD_WRITE,0,0);
+    // An actual negative feature response outranks timeouts from attempts
+    // on alternate addresses. Silence on all addresses permits return.
+    both(); fixture.noFeature = true;
+    guarded(send,1,MI_HANDOFF_KEYBOARD_REPLY,0,0);
+    both(); fixture.rejectHost = true;
+    guarded(send,1,MI_HANDOFF_KEYBOARD_REPLY,0,0);
+    both(); fixture.noHost = true; fixture.mouseOnly = true;
+    guarded(send,1,MI_HANDOFF_MOUSE_ONLY,1,1);
+    both(); fixture.staleOnly = true; fixture.mouseOnly = true;
+    guarded(send,1,MI_HANDOFF_MOUSE_ONLY,1,1);
+    both(); fixture.writeError = kIOReturnNotAttached; fixture.mouseOnly = true;
+    guarded(send,1,MI_HANDOFF_MOUSE_ONLY,1,1);
+    both(); fixture.writeError = kIOReturnTimeout; fixture.mouseOnly = true;
+    guarded(send,1,MI_HANDOFF_MOUSE_ONLY,1,1);
+    both(); keyboard.openError = kIOReturnNoDevice; fixture.mouseOnly = true;
+    guarded(send,1,MI_HANDOFF_MOUSE_ONLY,1,1);
+    // Metadata reads never open a device or send a report.
+    both();
+    int opened = openedDevices;
+    assert(mi_handoff_k380_presence() == 2);
+    keyboard.virtualMouse = true;
+    assert(mi_handoff_k380_presence() == 1);
+    keyboard.virtualMouse = false;
+    keyboard.vendor = 0x1234;
+    assert(mi_handoff_k380_presence() == 1);
+    attachedCount = 0;
+    assert(mi_handoff_k380_presence() == 1);
+    enumerationFailed = true;
+    assert(mi_handoff_k380_presence() == 0);
+    enumerationFailed = false;
+    assert(!liveRefs && openedDevices == opened && !fixture.changes && !fixture.pairReads);
+}
+
 int main(void) {
     test_edges();
     test_confirmation();
+    test_mouse_return();
+    // A coalesced empty-slot response must still cause a live slot read,
+    // without spending a full wireless timeout on a local USB register.
+    both(); fixture.silentLastEntry = true;
+    check(MI_HANDOFF_SEND, MI_HANDOFF_OK, 2);
+    assert(fixture.otherChecks == 1 && tickNS > 0 && tickNS < 25000000ULL);
     for (int send=0; send<=1; ++send) {
         both(); fixture.mouseWakeNS = send ? 1100000000 : 700000000;
         check(send, MI_HANDOFF_OK, 2*send);

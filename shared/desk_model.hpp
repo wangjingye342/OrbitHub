@@ -2,6 +2,7 @@
 #include "desk.h"
 #include "desk_devices.hpp"
 #include "desk_labels.hpp"
+#include "handoff.h"
 #include "hub_layout.h"
 #include "shelf_sync.hpp"
 #include <algorithm>
@@ -183,13 +184,21 @@ struct Message {
     Document cfg;
     Extension data{};
     bool extended=false;
+    int k380=MI_K380_UNKNOWN;
     string encode()const {
         std::ostringstream out;
         out.imbue(std::locale::classic());
         out<<"D1";sender.write(out);out<<' '<<std::quoted(host)<<' '<<full;
         if(full)cfg.write(out);
         if(full && extended){out<<'\n';data.write(out);}
-        return out.str();
+        auto wire=out.str();
+        // The original two lines always win over an optional observation.
+        // Never push an otherwise valid snapshot past the existing limit.
+        if(full && extended && k380!=MI_K380_UNKNOWN && wire.size()+5<=16384){
+            wire+="\nK1 ";
+            wire+=char('0'+k380);
+        }
+        return wire;
     }
     bool decode(const string& raw){
         if(raw.size()>16384 || std::min(raw.size(),raw.find('\n'))>8192)return false;
@@ -202,6 +211,13 @@ struct Message {
         if(full && (!cfg.read(in)||cfg.ids[0]!=host||cfg.slot(sender.id)<0))return false;
         extended=full && in.peek()=='\n';
         if(extended && !data.read(in,cfg.members()))return false;
+        k380=MI_K380_UNKNOWN;
+        if(extended && in.peek()=='\n'){
+            if(in.get()!='\n' || in.get()!='K' || in.get()!='1' || in.get()!=' ')return false;
+            int value=in.get();
+            if(value!='1' && value!='2')return false;
+            k380=value-'0';
+        }
         return in.peek()==std::char_traits<char>::eof();
     }
 };
@@ -213,6 +229,20 @@ struct Model {
     std::array<Node,3> peers{};
     std::array<Clock::time_point,3> seen{};
     std::array<bool,3> legacy{}; // A downgraded peer can still exchange base settings.
+    // Direct observations only. These live outside Node, Document and the
+    // persisted device extension. A slot alone is not an installation ID.
+    struct Presence {
+        string id;
+        int state=MI_K380_UNKNOWN;
+        Clock::time_point observed{};
+        int recent(const string& expected,Clock::time_point now)const{
+            // Profile heartbeats are four seconds apart, vs 15s for the
+            // general online flag. Never treat silence as a disconnection.
+            return id==expected && now>=observed && now-observed<std::chrono::seconds(6)
+                ? state : MI_K380_UNKNOWN;
+        }
+    };
+    std::array<Presence,3> k380{};
     int role=MI_DESK_UNSET;
     string trust,clipScope; // Local fingerprints only, never included in Message.
     std::set<string> rivals;
@@ -227,11 +257,35 @@ struct Model {
     bool waiting()const{return role==MI_DESK_FOLLOW && cfg.ids[0].empty();}
     bool sharing()const{return role==MI_DESK_HOST || role==MI_DESK_FOLLOW;}
     bool editable()const{return initialized && !waiting() && !conflict;}
+    bool sharingK380()const{
+        return sharing() && editable() && !trust.empty() && get(Keyboard)==MI_K380 &&
+               cfg.members()>1 && self()>=0;
+    }
+    void reportK380(int state,Clock::time_point now=Clock::now()){
+        if(!sharingK380())return;
+        k380[self()]={own.id,range(state,0,2)?state:MI_K380_UNKNOWN,now};
+    }
+    int locateK380(int target,Clock::time_point now=Clock::now())const{
+        const int me=self(),count=cfg.members();
+        if(!sharingK380() || !range(target,0,count-1) || me==target)return MI_K380_LOCATION_UNKNOWN;
+        int found=-1;
+        bool missing=true;
+        for(int i=0;i<count;i++)if(i!=me){
+            auto state=online(i)?k380[i].recent(cfg.ids[i],now):MI_K380_UNKNOWN;
+            if(state==MI_K380_CONNECTED){
+                if(found>=0)return MI_K380_LOCATION_UNKNOWN; // competing observations
+                found=i;
+            }else if(state!=MI_K380_DISCONNECTED)missing=false;
+        }
+        if(found>=0)return found==target?MI_K380_AT_TARGET:MI_K380_ELSEWHERE;
+        return missing?MI_K380_ALL_DISCONNECTED:MI_K380_LOCATION_UNKNOWN;
+    }
     void touch(){dirty=true; ++revision;}
     bool set(Field key,Value value) {
         if(!editable() || !valid(key,value) || cfg.clock>=maxClock-1 ||
            (key==Count && value[0]<3 && !cfg.ids[2].empty()))return false;
         if(cfg.values[key]!=value || !cfg.stamps[key].first) {
+            if(key==Keyboard && cfg.values[key]!=value)k380={};
             cfg.values[key]=value;
             cfg.stamps[key]={++cfg.clock,own.id};
             touch();
@@ -265,6 +319,7 @@ struct Model {
         if(range(kl,1,3))set(map(MI_DESK_KEYBOARD),{assign(123,0,kl)});
     }
     void changeRole(int mode,const string& fingerprint){
+        k380={};
         rivals.clear();
         if(role==MI_DESK_HOST && mode==role && fingerprint==trust){
             // Reaffirming the same owner must not strand existing followers
@@ -292,9 +347,10 @@ struct Model {
         return i==self() || (seen[i]!=Clock::time_point{} &&
              Clock::now()-seen[i]<std::chrono::seconds(15));
     }
-    string payload()const{
+    string payload(Clock::time_point now=Clock::now())const{
         if(!sharing())return {};
-        return Message{own,cfg.ids[0],!waiting(),cfg,data,true}.encode();
+        int state=sharingK380()?k380[self()].recent(own.id,now):MI_K380_UNKNOWN;
+        return Message{own,cfg.ids[0],!waiting(),cfg,data,true,state}.encode();
     }
     bool receive(const string& raw){
         Message msg;
@@ -309,7 +365,7 @@ struct Model {
         const int me=self();
         if(msg.full && msg.host!=cfg.ids[0]){
             if(msg.host==msg.sender.id && rivals.size()<3 && rivals.insert(msg.sender.id).second){
-                conflict=true;touch();
+                conflict=true;k380={};touch();
             }
             return false;
         }
@@ -345,6 +401,9 @@ struct Model {
         if(msg.full && msg.cfg.ids!=cfg.ids)return false;
         if(!online(from))++revision;
         seen[from]=Clock::now();
+        // A join or a snapshot from an older version clears that sender's
+        // previous status. Nothing here changes shared preferences.
+        k380[from]={};
         if(!(peers[from]==msg.sender)){peers[from]=msg.sender;touch();}
         if(!msg.full)return true;
         if(legacy[from]==msg.extended){
@@ -358,9 +417,12 @@ struct Model {
         // Lamport order and an installation-ID tie break converge without
         // comparing wall clocks. Concurrent edits to different fields survive.
         for(int i=0;i<Fields;i++)if(msg.cfg.stamps[i]>cfg.stamps[i]){
+            if(i==Keyboard && cfg.values[i]!=msg.cfg.values[i])k380={};
             cfg.values[i]=msg.cfg.values[i];cfg.stamps[i]=msg.cfg.stamps[i];
             cfg.clock=std::max(cfg.clock,cfg.stamps[i].first);touch();
         }
+        if(sharingK380() && msg.cfg.values[Keyboard][0]==MI_K380)
+            k380[from]={msg.sender.id,msg.k380,seen[from]};
         return true;
     }
 

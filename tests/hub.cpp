@@ -49,7 +49,6 @@ int HandoffLocal(){return 2;}
 int HandoffKeyboardLocal(){return 1;}
 int HandoffMouse(){return 1;}
 int HandoffDwell(){return 1;}
-BOOL HandoffOwnsEdge(HMONITOR,const RECT*,POINT){return FALSE;}
 void HandoffDeskDwell(int){}
 void HandoffDeskTick(){}
 void HandoffDeskPrompt(HWND){assert(false);}

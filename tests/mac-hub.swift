@@ -284,6 +284,7 @@ do {
         precondition(options.merge(original,toolbar:.space).isEmpty)
         precondition(plan().warnings.isEmpty && plan().delay == 0.5 && plan().direct == side)
         precondition(plan(false).chordEdge == .off && !plan(false).warnings.isEmpty)
+        precondition(plan(false).unavailableEdge == .bottom && plan(false).unavailableReason == MI_EDGE_INPUT)
         precondition(plan(false).edge == .left && plan(false).direct == side)
         options.chord = side
         precondition(plan(false).chordEdge == .bottom && plan().direct == nil && !plan().warnings.isEmpty)
@@ -429,6 +430,47 @@ do {
             precondition(hit(1.51,changed) && tracked.destination == HandoffDestination(changed))
             precondition(!hit(2,b,740) && !hit(4,b) && !hit(4.25,b))
 
+            // Only a stable, mapped and menu-cleared automatic dwell may
+            // overlap discovery. The original deadline still owns the send.
+            for ms in [100,180,300,500] {
+                var g = HandoffGate()
+                func sampleAt(_ dt:Int,_ menu:HandoffTopVisit.State = .clear,
+                              _ r:MIDeskRoute = b,_ y:CGFloat = 970) -> Bool {
+                    g.sample(NSPoint(x:-400,y:y),at:10+Double(dt)/1000,edge:.top,
+                             screens:screens,selected:[:],excluded:nil,dwell:Double(ms)/1000,
+                             mapped:true,resolve:{ _ in HandoffDestination(r) },topCheck:{ _ in menu },busy:false)
+                }
+                let lead = Int(mi_edge_prepare_ms(Int32(ms)))
+                precondition(lead >= 32 && ms-lead <= 240)
+                precondition(!sampleAt(-20,.clear,b,740) && !sampleAt(0))
+                precondition(!sampleAt(lead-1) && !g.canPrepare)
+                precondition(!sampleAt(lead+1,.checking) && !g.canPrepare)
+                precondition(!sampleAt(lead+10) && g.canPrepare)
+                precondition(!sampleAt(ms-1) && g.canPrepare)
+                precondition(sampleAt(ms+1) && !g.canPrepare)
+            }
+            let original = MIHandoffPointer(product:0xc52b,location:42)
+            let aborted = HandoffPreparation(side:.top,began:0,target:route,pointer:original)
+            precondition(aborted.matches(.top,route,original))
+            precondition(!aborted.matches(.bottom,route,original))
+            precondition(!aborted.matches(.top,HandoffDestination(changed),original))
+            precondition(!aborted.matches(.top,route,MIHandoffPointer(product:0xc52b,location:43)))
+            aborted.resolve(nil)
+            aborted.resolve { preconditionFailure("cancelled approach reused") }
+            precondition(!aborted.confirm())
+            let fresh = HandoffPreparation(side:.top,began:1,target:route,pointer:original)
+            let waiting = DispatchSemaphore(value:0), finished = DispatchSemaphore(value:0)
+            DispatchQueue.global().async {
+                waiting.signal()
+                precondition(fresh.confirm())
+                finished.signal()
+            }
+            precondition(waiting.wait(timeout:.now()+2) == .success)
+            precondition(finished.wait(timeout:.now()+0.015) == .timedOut)
+            fresh.resolve { true }
+            precondition(finished.wait(timeout:.now()+2) == .success)
+            precondition(!fresh.confirm())
+
             // The left display's exposed top is 12pt lower. A diagonal
             // flick can skip the entire interior of the right display.
             func flick(_ x:CGFloat, _ y:CGFloat, _ t:Double, selected:[String:String] = [:],
@@ -493,6 +535,20 @@ do {
             let bar = CGRect(x:desktop.frame.minX,y:982-edge,width:width,height:30)
             let blankX:CGFloat = 756-360
             let spot = HandoffMenuSpot(frame:desktop.frame,bar:bar,x:blankX,owner:1)
+            let changing = HandoffTopVisit(spot)
+            changing.received(Int32(MI_EDGE_INACTIVE),started:1,completed:1.005)
+            precondition(changing.check(spot,at:1.02) == .checking)
+            changing.received(0,started:1.05,completed:1.06)
+            precondition(changing.check(spot,at:1.07) == .clear)
+            let otherScreen = HandoffTopVisit(spot)
+            for step in 0..<3 {
+                let t = Double(step)*0.05
+                otherScreen.received(Int32(MI_EDGE_INACTIVE),started:t,completed:t+0.001)
+            }
+            precondition(otherScreen.rejection == Int32(MI_EDGE_INACTIVE))
+            let icon = HandoffTopVisit(spot)
+            icon.received(Int32(MI_EDGE_MENU),started:1,completed:1.001)
+            precondition(icon.rejection == Int32(MI_EDGE_MENU))
             // Synthetic AX hit tests include left menus growing, a new
             // status icon, a 9pt gap, absent access and a stale display.
             var occupied = [ClosedRange<CGFloat>]()
@@ -540,7 +596,7 @@ do {
                 precondition(!contact(blankX+12,12.22,menu:.restart) && !contact(blankX+12,12.24))
                 precondition(contact(blankX+12,12.44))
             }
-            precondition(HubHandoff.ignoreEdge(Int32(MI_HANDOFF_CANCELLED),side:.top))
+            precondition(HubHandoff.preservesProbe(Int32(MI_HANDOFF_CANCELLED),side:.top))
             let overshoot = HandoffGate.desktopPoint(NSPoint(x:756,y:edge+0.25),in:desktop.frame)
             precondition(overshoot.x == 756 && overshoot.y == Int32(-edge))
             var bottomGate = HandoffGate()
@@ -585,15 +641,15 @@ do {
             precondition(handoff.previewShortcut(layout:true,firstPoll:false) == nil)
             precondition(handoff.previewShortcut(layout:false,firstPoll:true) == nil)
         }
-        func notice(_ code:Int32, _ send:Bool, _ m:Int32, _ k:Int32) -> String {
+        func notice(_ code:Int32, _ send:Bool, _ m:Int32, _ k:Int32, _ location:Int32 = 0) -> String {
             let result = MIHandoffResult(code:code,mouse_host:m,keyboard_host:k)
             return HubHandoff.message(result,local:local,target:HandoffChannels(mouse:2,keyboard:1),
-                                      sending:send,mouse:.master3,keyboard:.k380)
+                                      sending:send,mouse:.master3,keyboard:.k380,location:location)
         }
         for side in HandoffEdge.allCases {
-            precondition(HubHandoff.ignoreEdge(Int32(MI_HANDOFF_OTHER_MOUSE),side:side) == (side != .off))
+            precondition(HubHandoff.preservesProbe(Int32(MI_HANDOFF_OTHER_MOUSE),side:side) == (side != .off))
             for code in [MI_HANDOFF_OK, MI_HANDOFF_PARTIAL, MI_HANDOFF_PERMISSION] {
-                precondition(!HubHandoff.ignoreEdge(Int32(code),side:side))
+                precondition(!HubHandoff.preservesProbe(Int32(code),side:side))
             }
         }
         precondition(notice(10,false,0,2).contains("MX Vertical"))
@@ -606,7 +662,39 @@ do {
         precondition(notice(0,false,1,2) == "鼠标 1 · 键盘 2 已就绪")
         precondition(notice(0,true,1,2) == "已发送 · 鼠标 2 · 键盘 1")
         precondition(notice(4,false,2,1) == "实测 鼠标 2 · 键盘 1")
-        precondition(notice(4,true,0,1) == "实测 鼠标 未知 · 键盘 1")
+        precondition(notice(4,true,0,1) == "未切换 · 实测鼠标 未知 · 键盘 1，请核对通道")
+        let only = Int32(MI_HANDOFF_MOUSE_ONLY)
+        precondition(mi_edge_reason(Int32(MI_EDGE_QUIET),1,Int32(MI_EDGE_BUSY),0,0,1,1,0) == MI_EDGE_QUIET)
+        precondition(mi_edge_reason(0,1,Int32(MI_EDGE_BUSY),0,0,1,1,0) == MI_EDGE_CORNER)
+        precondition(mi_edge_reason(0,0,0,0,0,1,1,0) == MI_EDGE_NEED_KEY)
+        precondition(mi_edge_reason(0,0,0,1,1,1,1,1) == MI_EDGE_CLEAR)
+        precondition(mi_edge_reason(0,0,0,1,0,0,0,0) == MI_EDGE_POINTER)
+        for (whereSeen, detail) in [(MI_K380_LOCATION_UNKNOWN,"K380 位置未知"),(MI_K380_AT_TARGET,"目标端已检测到 K380"),
+                                    (MI_K380_ELSEWHERE,"其他电脑检测到 K380"),(MI_K380_ALL_DISCONNECTED,"K380 未连接")] {
+            precondition(notice(only,true,1,0,Int32(whereSeen)) == "已发送 · 仅鼠标 2 · " + detail)
+            precondition((mi_handoff_warn(only,Int32(whereSeen)) == 0) == (whereSeen == MI_K380_AT_TARGET))
+        }
+        for reason in MI_EDGE_NO_TARGET...MI_EDGE_CANCELLED {
+            let why = Int32(reason)
+            var f = MIEdgeFeedback()
+            precondition(String(cString:mi_edge_text(why)).hasPrefix("未切换 · "))
+            precondition(mi_edge_feedback(&f,1,0,why,180) == 0) // parked on wake
+            precondition(mi_edge_feedback(&f,30,16,0,180) == 0)
+            precondition(mi_edge_feedback(&f,50,0,why,180) == 0)
+            precondition(mi_edge_feedback(&f,235,0,Int32(MI_EDGE_REARM),180) == why)
+            precondition(mi_edge_feedback(&f,450,0,why,180) == 0) // no repeat
+            precondition(mi_edge_feedback(&f,460,22,0,180) == 0)
+            precondition(mi_edge_feedback(&f,500,0,Int32(MI_EDGE_QUIET),180) == 0)
+            precondition(mi_edge_feedback(&f,700,0,why,180) == 0) // toolbar wins
+            precondition(mi_edge_feedback(&f,720,16,0,180) == 0)
+            precondition(mi_edge_feedback(&f,750,0,0,180) == 0)
+            precondition(mi_edge_feedback(&f,840,4,0,180) == MI_EDGE_SHORT)
+            precondition(mi_edge_feedback(&f,860,30,0,180) == 0)
+            precondition(mi_edge_feedback(&f,880,0,why,180) == 0)
+            precondition(mi_edge_feedback(&f,960,20,0,180) == why) // left before HUD delay
+            precondition(mi_edge_feedback(&f,970,0,why,180) == 0)
+            precondition(mi_edge_feedback(&f,1050,20,Int32(MI_EDGE_QUIET),180) == 0)
+        }
         precondition(notice(7,true,1,2) == "请手动切回鼠标 1、键盘 2")
         precondition(notice(1,false,0,2).contains("MX Master 3"))
         precondition(notice(2,false,1,0).contains("未找到 K380"))

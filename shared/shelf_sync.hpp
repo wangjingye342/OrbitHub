@@ -24,6 +24,9 @@ struct Profile {
     // Opt in to the 16 KiB desktop extension. The first line is a complete
     // 3.1 snapshot and is all that is sent to a peer without this capability.
     bool extended=false;
+    // A third line may carry transient sender state. A peer supporting
+    // only the device/label extension must receive exactly the first two.
+    bool presence=false;
 };
 struct Network {
     uint16_t port = 47824;

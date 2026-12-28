@@ -54,7 +54,7 @@ void Hub_ChooseSize(HWND owner);
 void Hub_ChooseScreens(HWND owner);
 void Hub_ChooseHandoffScreens(HWND owner);
 const WCHAR *Hub_HandoffScreensName(void);
-BOOL Hub_AllowsHandoff(HMONITOR monitor);
+int Hub_HandoffBlock(HMONITOR monitor,const RECT *frame,POINT point);
 const WCHAR *Hub_SizeName(void);
 const WCHAR *Hub_ScreensName(void);
 void Hub_ManageShelf(HWND owner);

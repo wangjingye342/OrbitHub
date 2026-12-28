@@ -79,6 +79,9 @@ struct Engine {
     Model m;
     std::array<Mirror,Fields> mirrors{};
     int onlineMask=0;
+    int (*sampleK380)()=nullptr;
+    uint64_t sampleTicket=0;
+    Clock::time_point sampleAfter{};
     Clock::time_point retrySave{};
     ~Engine(){stop();}
     void stop(){
@@ -86,6 +89,7 @@ struct Engine {
         if(worker.joinable())worker.join();
         Lock l(lock);flush(true);key.clear();hint.clear();m=Model{};mirrors={};retrySave={};
         peer.clear();peerScope.clear();baseSaved.clear();extraSaved.clear();
+        sampleK380=nullptr;
         stopping=false;bound=false;prompted=false;onlineMask=0;saveError=false;
     }
     // Only validated preferences and display geometry go to this file.
@@ -240,9 +244,25 @@ struct Engine {
         m=std::move(next);return true;
     }
     void session(){
-        ++generation;bound=false;m.seen={};onlineMask=0;
+        ++generation;bound=false;m.seen={};m.k380={};onlineMask=0;
         if(!worker.joinable() && m.sharing() && !key.empty())worker=std::thread([this]{run();});
         cv.notify_all();
+    }
+    void pollK380(std::unique_lock<std::mutex>& guard){
+        if(!sampleK380 || !m.sharingK380() || Clock::now()<sampleAfter)return;
+        auto sample=sampleK380;
+        auto ticket=sampleTicket;
+        auto epoch=generation.load();
+        auto keyboard=m.cfg.stamps[Keyboard];
+        guard.unlock();
+        int state=MI_K380_UNKNOWN;
+        try{state=sample();}catch(...){}
+        guard.lock();
+        // A switch, a direct report, a different model or a new group can
+        // invalidate a slow enumeration, even if the callback is the same.
+        if(ticket!=sampleTicket || generation.load()!=epoch || keyboard!=m.cfg.stamps[Keyboard])return;
+        m.reportK380(state);
+        sampleAfter=Clock::now()+1s;
     }
     void run(){
         std::unique_lock<std::mutex> g(lock);
@@ -258,7 +278,7 @@ struct Engine {
                 [&](const string& payload){
                     Lock l(lock);
                     if(current()){m.receive(payload);flush();}
-                },true
+                },true,true
             };
             g.unlock();
             try{
@@ -267,7 +287,13 @@ struct Engine {
                 shelf::Sync sync(secret,std::move(profile),{current,[]{},[](const string&){}},network);
                 while(current()){
                     string address;
-                    {Lock l(lock);address=hint;}
+                    {
+                        std::unique_lock<std::mutex> guard(lock);
+                        if(!current())break;
+                        pollK380(guard);
+                        if(!current())break;
+                        address=hint;
+                    }
                     sync.tick(address);
                     std::unique_lock<std::mutex> guard(lock);
                     if(!current())break;
@@ -420,6 +446,26 @@ const char* mi_desk_status(){
 }
 int mi_desk_member(int i){Guard g;return range(i,0,2)&&!g.m.cfg.ids[i].empty();}
 int mi_desk_online(int i){Guard g;return range(i,0,2)&&g.m.online(i);}
+void mi_desk_k380_report(int state){
+    auto& e=engine();
+    Lock l(e.lock);
+    ++e.sampleTicket;
+    if(!e.key.empty() && !e.stopping)e.m.reportK380(state);
+}
+void mi_desk_k380_watch(int (*presence)(void)){
+    auto& e=engine();
+    Lock l(e.lock);
+    if(presence && e.sampleK380==presence)return;
+    ++e.sampleTicket;
+    e.sampleK380=presence;
+    e.sampleAfter=Clock::now()+500ms;
+    e.m.reportK380(MI_K380_UNKNOWN);
+}
+int mi_desk_k380_location(int target){
+    auto& e=engine();
+    Lock l(e.lock);
+    return e.bound && !e.key.empty() && !e.stopping?e.m.locateK380(target):MI_K380_LOCATION_UNKNOWN;
+}
 int mi_desk_model(int k){
     Guard g;
     return g.m.initialized&&range(k,1,2)?g.m.get(k==1?Mouse:Keyboard):0;

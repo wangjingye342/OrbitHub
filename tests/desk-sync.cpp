@@ -53,10 +53,11 @@ struct Node {
         for(auto& item:deliveries)count+=item.second;
         return count;
     }
-    void start(const string& key,Network net,const string& value,bool shelfControl=false,bool extended=false) {
+    void start(const string& key,Network net,const string& value,bool shelfControl=false,bool extended=false,
+               bool presence=false) {
         publish(value);
         running=true;
-        worker=std::thread([this,key,net,shelfControl,extended] {
+        worker=std::thread([this,key,net,shelfControl,extended,presence] {
             Events events{[this]{return running.load();},[]{assert(false);},[this](const string& msg) {
                 if(msg.find("8192")!=string::npos)++oversizeWarnings;
             }};
@@ -69,6 +70,7 @@ struct Node {
                 }
             };
             profile.extended=extended;
+            profile.presence=presence;
             auto run=[&](Sync& sync) {
                 while(running) {
                     sync.tick("");
@@ -175,24 +177,37 @@ int main() {
     waitFor([&]{return b.received("resumed") && c.received("resumed");},2200ms);
     assert(wrong.peers==0 && shelfOnly.peers==0 && wrong.total()==0);
     assert(!a.received("wrong group") && !b.received("wrong group") && !c.received("wrong group"));
-    // Two new clients exchange complete data. The third simulates the
-    // old reader, which accepts only the original line and can still edit.
-    Node firstNew,secondNew,legacy;
+    // Two new clients exchange complete data alongside a v3.3.4 reader
+    // and a legacy reader, which accepts only the original line.
+    Node firstNew,secondNew,legacy,v334;
     auto compatKey=randomId();
     auto compat=[&](int id) {
         Network n;n.port=uint16_t(base+id);
-        for(int k=5;k<8;++k)if(k!=id)n.loopback.push_back(uint16_t(base+k));
+        for(int k=5;k<9;++k)if(k!=id)n.loopback.push_back(uint16_t(base+k));
         return n;
     };
     string expanded="D1 legacy-prefix\nP2 "+string(9000,'T');
     string prefix="D1 legacy-prefix";
-    firstNew.start(compatKey,compat(5),expanded,false,true);
-    secondNew.start(compatKey,compat(6),"D1 second\nP2 settings",false,true);
+    firstNew.start(compatKey,compat(5),expanded,false,true,true);
+    secondNew.start(compatKey,compat(6),"D1 second\nP2 settings",false,true,true);
     legacy.start(compatKey,compat(7),"D1 previous");
+    v334.start(compatKey,compat(8),"D1 v334\nP2 settings",false,true);
     waitFor([&]{return secondNew.received(expanded) && firstNew.received("D1 second\nP2 settings")
         && legacy.received(prefix) && legacy.received("D1 second") && firstNew.received("D1 previous");});
     legacy.publish("D1 revised");
     waitFor([&]{return secondNew.received("D1 revised") && firstNew.received("D1 revised");});
     assert(!legacy.received(expanded));
+    // Older P2 and D1 readers reject *all* settings on trailing bytes.
+    // Unknown/transition, connected and missing must all arrive promptly.
+    const auto present=expanded+"\nK1 2", missing=expanded+"\nK1 1";
+    firstNew.publish(present);
+    waitFor([&]{return secondNew.received(present) && v334.received(expanded);},3s);
+    firstNew.publish(missing);
+    waitFor([&]{return secondNew.received(missing);},2200ms);
+    auto previous=secondNew.received(expanded);
+    firstNew.publish(expanded);
+    waitFor([&]{return secondNew.received(expanded)>previous;},2200ms);
+    assert(!legacy.received(present) && !legacy.received(missing));
+    assert(!v334.received(present) && !v334.received(missing));
     std::cout<<"Desktop profiles: three-way live snapshots, heartbeat, size bounds, group and shelf isolation passed.\n";
 }

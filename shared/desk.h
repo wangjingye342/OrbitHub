@@ -27,6 +27,19 @@ const char *mi_desk_name(int slot);
 const char *mi_desk_status(void);
 int mi_desk_online(int slot);
 int mi_desk_member(int slot); // registered computer, not a placeholder
+// Transient K380 presence, never a saved preference or permission to send
+// a HID command. Report on change and periodically while detection is active.
+// Use UNKNOWN during a handoff, on lost access or if detection is ambiguous.
+enum { MI_K380_UNKNOWN=0, MI_K380_DISCONNECTED=1, MI_K380_CONNECTED=2 };
+void mi_desk_k380_report(int state);
+// Optional metadata-only sampler. It runs off the UI thread and outside
+// the desk lock. Pass NULL before switching or when handoff is disabled.
+void mi_desk_k380_watch(int (*presence)(void));
+// After a local miss, consult only recent direct reports from joined peers.
+// No network wait. The last result requires an explicit miss from every peer.
+enum { MI_K380_LOCATION_UNKNOWN=0, MI_K380_AT_TARGET=1,
+       MI_K380_ELSEWHERE=2, MI_K380_ALL_DISCONNECTED=3 };
+int mi_desk_k380_location(int target);
 int mi_desk_model(int kind);
 int mi_desk_set_model(int kind,int model);
 int mi_desk_channel(int slot,int kind);

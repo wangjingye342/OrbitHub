@@ -50,6 +50,11 @@ static void testMotion() {
 }
 
 static void testHandoff() {
+    const auto original=reinterpret_cast<HMONITOR>(1),other=reinterpret_cast<HMONITOR>(2);
+    assert(anchor(original,other,other)==original); // Cursor moved during the radio operation.
+    assert(anchor(original,original,other)==other); // Still connected, but shared input switched away.
+    assert(anchor(original,nullptr,other)==original);
+    assert(anchor(nullptr,original,other)==other);
     WCHAR status[]=L"已发送 · 鼠标 1 · 键盘 2";
     Event sent=handoffEvent(status,FALSE,100);
     status[0]=0;
@@ -59,24 +64,27 @@ static void testHandoff() {
     Event failed=handoffEvent(L"设备未就绪，请手动切换",TRUE,200);
     assert(!failed.success() && !failed.silent() && failed.expires()==2300);
     assert(!messages.accept(sent) && !messages.accept(failed));
-    assert(canShowHandoff());
-    current=sent;
-    assert(canShowHandoff() && hitButton({275,30})==Button::none);
+    hardware.current=sent;
+    assert(hardware.hitButton({275,30})==Button::none);
     Event ask{5,MI_CLIP_PREPARING,MI_CLIP_FILES,-1,0,0,0,1,MI_CLIP_AUTO_FILES+1};
     assert(messages.accept(ask));
     messages.posted=true;
-    assert(!canShowHandoff());
-    messages.posted=false;
-    current=ask;
-    assert(!canShowHandoff() && current.asking());
-    current={5,MI_CLIP_SENDING,MI_CLIP_FILES,43,0,0,0};
-    assert(!canShowHandoff());
-    current={5,MI_CLIP_DONE,MI_CLIP_FILES,-1,MI_CLIP_SENT_FILES,0,0};
-    assert(!canShowHandoff());
-    current.phase=MI_CLIP_HIDE;
-    assert(canShowHandoff());
+    transfer.current=ask;
+    transfer.work={-1920,0,0,1080};
+    transfer.appeared=10;
+    assert(transfer.clearanceOn(transfer.work)==78);
+    assert(transfer.clearanceOn({0,0,1920,1080})==0);
+    hardware.current=failed;
+    hardware.handle(nullptr,WM_DISPLAYCHANGE,0,0);
+    assert(!hardware.current.handoff() && transfer.current.asking());
     assert(messages.latest.token==5 && messages.latest.asking() && !approvals && !denials);
-    current={};
+    transfer.current={5,MI_CLIP_SENDING,MI_CLIP_FILES,43,0,0,0};
+    hardware.current=sent;
+    ClipHud_Reset();
+    assert(hardware.current.handoff() && !transfer.current.token && !transfer.appeared);
+    assert(!transfer.clearanceOn(transfer.work));
+    assert(!approvals && !denials);
+    hardware.dismiss();
     messages={};
 }
 
@@ -93,14 +101,14 @@ int main(){
     assert(metricsFor({0,0,2560,899},96).height==38);
     assert(metricsFor({0,0,3440,1440},96).height==38);
     for(UINT dpi:{0u,97u,120u,144u,192u})assert(metricsFor(ultrawide,dpi).font==13);
-    screenBounds=ultrawide;
-    updateDensity(96);
-    assert(scale==1 && metrics.minWidth==166);
-    proc(nullptr,WM_DPICHANGED,MAKELONG(120,120),0);
-    assert(scale==1.25f && metrics.minWidth==150);
-    screenBounds=fullHD;
-    updateDensity(96);
-    assert(scale==1 && metrics.minWidth==150);
+    transfer.screenBounds=ultrawide;
+    transfer.updateDensity(96);
+    assert(transfer.scale==1 && transfer.metrics.minWidth==166);
+    transfer.handle(nullptr,WM_DPICHANGED,MAKELONG(120,120),0);
+    assert(transfer.scale==1.25f && transfer.metrics.minWidth==150);
+    transfer.screenBounds=fullHD;
+    transfer.updateDensity(96);
+    assert(transfer.scale==1 && transfer.metrics.minWidth==150);
     ClipHud_Init(nullptr,nullptr);
     assert(observer && prompt);
     prompt(5,2,MI_CLIP_AUTO_FILES+1);
@@ -140,10 +148,10 @@ int main(){
         assert(messages.latest.percent==percentage && standard.width(messages.latest)==180);
         assert(wide.width(messages.latest)==200);
     }
-    current=messages.latest;
-    appeared=230;
-    proc(nullptr,WM_DISPLAYCHANGE,0,0);
-    assert(!current.token && !appeared);
+    transfer.current=messages.latest;
+    transfer.appeared=230;
+    transfer.handle(nullptr,WM_DISPLAYCHANGE,0,0);
+    assert(!transfer.current.token && !transfer.appeared);
 
     Event preparing{9,MI_CLIP_PREPARING,MI_CLIP_FILES,-1,0,230,230};
     assert(messages.accept(preparing));
@@ -161,43 +169,43 @@ int main(){
     fileSummary(largest,summary);
     assert(!wcscmp(summary,L"32 个文件 · 2048 MB"));
     for(UINT dpi:{96u,120u,144u,192u}) {
-        screenBounds=ultrawide;
-        updateDensity(dpi);
-        current=ask;
-        assert(hitButton({0,0})==Button::none);
-        assert(hitButton({(int)(80*scale),(int)(32*scale)})==Button::none);
+        transfer.screenBounds=ultrawide;
+        transfer.updateDensity(dpi);
+        transfer.current=ask;
+        assert(transfer.hitButton({0,0})==Button::none);
+        assert(transfer.hitButton({(int)(80*transfer.scale),(int)(32*transfer.scale)})==Button::none);
         for(Button b:{Button::cancel,Button::send}) {
-            auto r=metrics.button(b);
-            assert(hitButton({(int)((margin+r.X+1)*scale),(int)((margin+r.Y+1)*scale)})==Button::none);
-            POINT p={(LONG)((margin+r.X+r.Width/2)*scale),(LONG)((margin+r.Y+r.Height/2)*scale)};
-            assert(hitButton(p)==b);
-            current=sending;
-            assert(hitButton(p)==Button::none);
-            current=ask;
+            auto r=transfer.metrics.button(b);
+            assert(transfer.hitButton({(int)((margin+r.X+1)*transfer.scale),(int)((margin+r.Y+1)*transfer.scale)})==Button::none);
+            POINT p={(LONG)((margin+r.X+r.Width/2)*transfer.scale),(LONG)((margin+r.Y+r.Height/2)*transfer.scale)};
+            assert(transfer.hitButton(p)==b);
+            transfer.current=sending;
+            assert(transfer.hitButton(p)==Button::none);
+            transfer.current=ask;
         }
     }
-    updateDensity(96);
+    transfer.updateDensity(96);
     const auto up=[&](Button button) {
-        RectF r=metrics.button(button);
-        proc(nullptr,WM_LBUTTONUP,0,MAKELPARAM((int)(margin+r.X+10),(int)(margin+r.Y+10)));
+        RectF r=transfer.metrics.button(button);
+        transfer.handle(nullptr,WM_LBUTTONUP,0,MAKELPARAM((int)(margin+r.X+10),(int)(margin+r.Y+10)));
     };
-    current.updated=GetTickCount64();
+    transfer.current.updated=GetTickCount64();
     up(Button::send);
-    assert(!approvals && current.asking()); // Never respond to a stray release.
-    pressed=Button::send;
-    proc(nullptr,WM_DISPLAYCHANGE,0,0);
-    assert(answeredToken==9 && denials==2 && !approvals && !current.asking());
-    current=ask;current.token=10;current.updated=GetTickCount64();
+    assert(!approvals && transfer.current.asking()); // Never respond to a stray release.
+    transfer.pressed=Button::send;
+    transfer.handle(nullptr,WM_DISPLAYCHANGE,0,0);
+    assert(answeredToken==9 && denials==2 && !approvals && !transfer.current.asking());
+    transfer.current=ask;transfer.current.token=10;transfer.current.updated=GetTickCount64();
     up(Button::send);
-    assert(!approvals && current.asking()); // Another batch replaced the old press.
-    pressed=Button::cancel;up(Button::cancel);
-    assert(answeredToken==10 && denials==3 && !approvals && !current.asking());
-    current=ask;current.token=11;current.updated=GetTickCount64();
-    pressed=Button::send;up(Button::send);up(Button::send);
-    assert(answeredToken==11 && approvals==1 && denials==3 && !current.asking());
-    current=ask;current.token=12;current.updated=GetTickCount64()-30000;
-    pressed=Button::send;up(Button::send);
-    assert(answeredToken==12 && approvals==1 && denials==4 && !current.asking());
+    assert(!approvals && transfer.current.asking()); // Another batch replaced the old press.
+    transfer.pressed=Button::cancel;up(Button::cancel);
+    assert(answeredToken==10 && denials==3 && !approvals && !transfer.current.asking());
+    transfer.current=ask;transfer.current.token=11;transfer.current.updated=GetTickCount64();
+    transfer.pressed=Button::send;up(Button::send);up(Button::send);
+    assert(answeredToken==11 && approvals==1 && denials==3 && !transfer.current.asking());
+    transfer.current=ask;transfer.current.token=12;transfer.current.updated=GetTickCount64()-30000;
+    transfer.pressed=Button::send;up(Button::send);
+    assert(answeredToken==12 && approvals==1 && denials==4 && !transfer.current.asking());
     ClipHud_Shutdown();
     assert(!observer && !prompt);
 
@@ -207,8 +215,8 @@ int main(){
     const RECT wideWork={-2560,-100,0,940};
     POINT wideCenter=location(wideWork,SIZE{166+24,42+24},12);
     assert(wideCenter.x==-1280-95 && wideCenter.y+12+42==940-104);
-    assert(proc(nullptr,WM_NCHITTEST,0,0)==HTTRANSPARENT);
-    assert(proc(nullptr,WM_MOUSEACTIVATE,0,0)==MA_NOACTIVATE);
+    assert(transfer.handle(nullptr,WM_NCHITTEST,0,0)==HTTRANSPARENT);
+    assert(transfer.handle(nullptr,WM_MOUSEACTIVATE,0,0)==MA_NOACTIVATE);
     Event samples[]={
         {1,MI_CLIP_PREPARING,MI_CLIP_IMAGE,-1,0,0,0},
         {2,MI_CLIP_SENDING,MI_CLIP_IMAGE,42,0,0,0},
@@ -227,27 +235,40 @@ int main(){
     // Reuse the raster on fades and release both GDI handles on hide.
     for(int i=0;i<8;i++) {
         const SIZE size{174+i,62};
-        assert(surface.resize(size) && surface.dirty);
-        HDC dc=surface.dc; HBITMAP image=surface.bitmap;
-        surface.dirty=false;
-        assert(surface.resize(size) && surface.dc==dc && surface.bitmap==image && !surface.dirty);
+        assert(transfer.surface.resize(size) && transfer.surface.dirty);
+        HDC dc=transfer.surface.dc; HBITMAP image=transfer.surface.bitmap;
+        transfer.surface.dirty=false;
+        assert(transfer.surface.resize(size) && transfer.surface.dc==dc && transfer.surface.bitmap==image && !transfer.surface.dirty);
     }
-    hide();
-    assert(!surface.dc && !surface.bitmap && !surface.bits);
+    transfer.hide();
+    assert(!transfer.surface.dc && !transfer.surface.bitmap && !transfer.surface.bits);
     // Hand-off results at standard and ultrawide 1x sizes.
     {
-        Bitmap canvas(360,140,PixelFormat32bppPARGB);
+        Bitmap canvas(760,280,PixelFormat32bppPARGB);
         {
             Graphics g(&canvas);
             g.Clear(rgb(0xe9edf2));
-            auto sent=handoffEvent(L"已发送 · 鼠标 1 · 键盘 2",FALSE,0);
-            auto failed=handoffEvent(L"请手动切回鼠标 2、键盘 1",TRUE,0);
-            assert(standard.width(sent)>=185 && standard.width(sent)<=203);
-            g.TranslateTransform(floorf((360-standard.width(sent))/2),14);
-            paint(g,sent,-90,standard);
-            g.ResetTransform();
-            g.TranslateTransform(floorf((360-wide.width(failed))/2),83);
-            paint(g,failed,-90,wide);
+            Event results[]={
+                handoffEvent(L"已发送 · 鼠标 1 · 键盘 2",FALSE,0),
+                handoffEvent(L"已发送 · 仅鼠标 1 · 目标端已检测到 K380",FALSE,0),
+                handoffEvent(L"已发送 · 仅鼠标 1 · K380 未连接",TRUE,0),
+                handoffEvent(L"未切换 · 请在权限检查中开启辅助功能",TRUE,0)
+            };
+            assert(standard.width(results[0])>=185 && standard.width(results[0])<=203);
+            int x=190;
+            for(const auto &m:{standard,wide}) {
+                int y=35;
+                for(auto &e:results) {
+                    measureHandoff(e,m);
+                    assert(m.width(e)>=m.groupWidth(e)+34 && fmodf(m.width(e),2)==0);
+                    g.TranslateTransform(x-m.width(e)/2,y-m.height/2);
+                    paint(g,e,-90,m);
+                    g.ResetTransform();
+                    y+=70;
+                }
+                assert(m.width(results[1])>m.width(results[0]));
+                x+=380;
+            }
             assert(g.GetLastStatus()==Ok);
         }
         assert(canvas.Save(L"cliphud-handoff.png",&png,nullptr)==Ok);
@@ -312,5 +333,5 @@ int main(){
         assert(canvas.Save(L"cliphud-1x.png",&png,nullptr)==Ok);
     }
     GdiplusShutdown(token);
-    puts("Clipboard HUD motion at 60-240Hz (simulated), idle scheduling, raster reuse, progress, confirmation, DPI and ultrawide checks passed.");
+    puts("Independent handoff and clipboard pills, motion at 60-240Hz (simulated), idle scheduling, raster reuse, progress, confirmation, DPI and ultrawide checks passed.");
 }

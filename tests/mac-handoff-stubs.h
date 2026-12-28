@@ -21,7 +21,8 @@ typedef int *CFRunLoopRef;
 enum {
     kIOReturnSuccess, kIOReturnNotPermitted, kIOReturnNotPrivileged,
     kIOReturnExclusiveAccess, kIOReturnUnsupported, kIOReturnBadArgument,
-    kIOReturnTimeout, kIOReturnError, kIOReturnNotAttached,
+    kIOReturnTimeout, kIOReturnError, kIOReturnNotAttached, kIOReturnNoDevice,
+    kIOReturnNotResponding, kIOReturnOffline,
     kIOHIDElementTypeInput_Misc = 1, kIOHIDElementTypeInput_ScanCodes = 4,
     kIOHIDElementTypeOutput, kIOHIDReportTypeOutput = 1,
     kIOHIDOptionsTypeNone = 0, kIOHIDManagerOptionIndependentDevices = 1,
@@ -41,7 +42,8 @@ enum { kHIDPage_GenericDesktop = 1, kHIDUsage_GD_X = 48, kHIDUsage_GD_Y = 49 };
 // Every Create/Copy must have a matching release, even on rejected interfaces.
 typedef struct { int held; } FakeRef;
 static FakeRef managerRef, matchRef, setRef, vendorRef;
-static int liveRefs;
+static int liveRefs, openedDevices;
+static bool enumerationFailed;
 static void *acquire(FakeRef *ref) {
     assert(!ref->held);
     ref->held = 1;
@@ -84,6 +86,7 @@ static void IOHIDManagerSetDeviceMatching(IOHIDManagerRef manager, CFDictionaryR
 }
 static CFSetRef IOHIDManagerCopyDevices(IOHIDManagerRef manager) {
     assert(manager == &managerRef);
+    if (enumerationFailed) return NULL;
     return acquire(&setRef);
 }
 
@@ -136,6 +139,7 @@ static CFTypeRef IOHIDDeviceGetProperty(IOHIDDeviceRef d, CFStringRef key) {
 }
 static IOReturn IOHIDDeviceOpen(IOHIDDeviceRef d, int flags) {
     assert(!d->opened && flags == kIOHIDOptionsTypeNone);
+    ++openedDevices;
     if (d->openError == kIOReturnSuccess || d->openError == kIOReturnExclusiveAccess)
         d->opened = 1;
     return d->openError;

@@ -252,6 +252,9 @@ jobs:
           ./handoff-gate.exe
           g++ -std=c++17 -O2 -static tests/handoff-windows.cpp -o handoff-control.exe -luser32
           ./handoff-control.exe
+          gcc -std=c11 -O2 -c shared/handoff.c -o handoff-io-shared.o
+          g++ -std=c++17 -O2 -static tests/handoff-windows-io.cpp handoff-io-shared.o -o handoff-windows-io.exe -luser32 -lhid -lsetupapi -lcfgmgr32
+          ./handoff-windows-io.exe
           gcc -O2 tests/pair.c shared/pair.c shared/wire.c shared/monocypher/monocypher.c -lbcrypt -o pair-test.exe
           ./pair-test.exe
           gcc -O2 tests/display.c -o display-test.exe -luser32

@@ -136,6 +136,19 @@ final class ClipboardPill: NSView {
         return NSSize(width: (enlarged ? 238 : 214) + padding,
                       height: (enlarged ? 42 : 38) + padding)
     }
+    // The channel summary, keyboard reachability and actionable failures
+    // can all be wider than the fixed-size clipboard progress canvas.
+    static func handoffSize(_ text:String, enlarged:Bool) -> NSSize {
+        let font = NSFont.monospacedDigitSystemFont(ofSize:enlarged ? 15 : 13,weight:.medium)
+        let label = (text as NSString).size(withAttributes:[.font:font])
+        let group = ceil(label.width) + (enlarged ? 28 : 25)
+        var size = canvasSize(enlarged:enlarged)
+        size.width = statusWidth(group:group,enlarged:enlarged) + 2*PopupSizing.gutter
+        return size
+    }
+    private static func statusWidth(group:CGFloat, enlarged:Bool) -> CGFloat {
+        max(enlarged ? 166 : 150, ceil((group + 34) / 2) * 2)
+    }
     static let size = canvasSize(enlarged: false)
     override var isOpaque: Bool { false }
     var notice: ClipboardNotice? {
@@ -223,17 +236,18 @@ final class ClipboardPill: NSView {
         // the icon nor the left side of the label jumps during a transfer.
         let reserved = ("正在发送图片 100%" as NSString).size(withAttributes: attrs).width
         let group = ceil(item.percent < 0 ? label.width : reserved) + (enlarged ? 28 : 25)
-        let width = confirming ? body.width : min(body.width, max(enlarged ? 166 : 150, ceil((group + 34) / 2) * 2))
+        let width = confirming ? body.width : min(body.width, Self.statusWidth(group:group,enlarged:enlarged))
         let frame = NSRect(x: body.midX - width / 2, y: body.minY, width: width, height: body.height)
         let alpha: CGFloat = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency ? 1 : 0.95
         glass.floatingSurface(frame, radius: frame.height / 2, fill: glass.color(0x202329, alpha),
                               edge: glass.color(0xffffff, 0.16))
         let left = confirming ? body.minX + 16 : (body.midX - group / 2).rounded()
         let center = NSPoint(x: left + (enlarged ? 9 : 8), y: body.midY)
-        let radius: CGFloat = enlarged ? 8 : 7.2
+        let scale: CGFloat = enlarged ? 1.125 : 1
+        let radius: CGFloat = 7.4 * scale
         let circle = NSBezierPath(ovalIn: NSRect(x: center.x - radius, y: center.y - radius,
                                                  width: 2 * radius, height: 2 * radius))
-        circle.lineWidth = enlarged ? 1.8 : 1.6
+        circle.lineWidth = 1.7 * scale
         let mark = NSBezierPath()
         mark.lineWidth = enlarged ? 2 : 1.8
         mark.lineCapStyle = .round
@@ -261,16 +275,18 @@ final class ClipboardPill: NSView {
         case .success:
             glass.color(0x5fde9c).setStroke()
             circle.stroke()
-            mark.move(to: NSPoint(x: center.x - 3.3, y: center.y))
-            mark.line(to: NSPoint(x: center.x - 1, y: center.y - 2.3))
-            mark.line(to: NSPoint(x: center.x + 3.6, y: center.y + 2.4))
+            mark.lineWidth = circle.lineWidth
+            mark.move(to: NSPoint(x: center.x - 3.3*scale, y: center.y))
+            mark.line(to: NSPoint(x: center.x - 0.85*scale, y: center.y - 2.5*scale))
+            mark.line(to: NSPoint(x: center.x + 3.5*scale, y: center.y + 2.3*scale))
         case .warning:
-            glass.color(0xffc05e).setStroke()
+            glass.color(0xffc05e).set()
             circle.stroke()
-            mark.move(to: NSPoint(x: center.x, y: center.y + 3.4))
-            mark.line(to: NSPoint(x: center.x, y: center.y - 0.4))
-            mark.move(to: NSPoint(x: center.x, y: center.y - 3.1))
-            mark.line(to: NSPoint(x: center.x, y: center.y - 3.3))
+            mark.lineWidth = circle.lineWidth
+            mark.move(to: NSPoint(x: center.x, y: center.y + 3.5*scale))
+            mark.line(to: NSPoint(x: center.x, y: center.y - 0.6*scale))
+            NSBezierPath(ovalIn:NSRect(x:center.x-scale,y:center.y-4.25*scale,
+                                      width:2*scale,height:2*scale)).fill()
         }
         mark.stroke()
         title.draw(at: NSPoint(x: center.x + (enlarged ? 19 : 17), y: (bounds.midY - label.height / 2).rounded()), withAttributes: attrs)
@@ -338,37 +354,53 @@ struct ClipboardPose {
 final class ClipboardHUD {
     static let shared = ClipboardHUD()
     var unavailableDisplay: (() -> CGDirectDisplayID?)?
-    private let pill = ClipboardPill(frame: NSRect(origin: .zero, size: ClipboardPill.size))
-    private lazy var stage = ClipboardStage(pill)
-    private lazy var panel: NSPanel = {
-        let view = ClipboardPanel(contentRect: stage.bounds, styleMask: [.borderless, .nonactivatingPanel],
-                                  backing: .buffered, defer: false)
-        view.isOpaque = false
-        view.backgroundColor = .clear
-        view.hasShadow = false
-        view.hidesOnDeactivate = false
-        view.ignoresMouseEvents = true
-        view.isExcludedFromWindowsMenu = true
-        view.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .stationary]
-        view.level = .statusBar
-        view.animationBehavior = .none
-        view.contentView = stage
-        return view
-    }()
+    private let transfer = ClipboardOverlay()
+    private let handoff = ClipboardOverlay()
     private var latest: UInt64 = 0, retired: UInt64 = 0, answered: UInt64 = 0
-    private var prompt: UInt64?
-    private var firstEvent: TimeInterval = 0, shown: TimeInterval = 0, hideAt: TimeInterval = 0
-    private var animate = true
-    private var displayedAt: CFTimeInterval = 0
-    private var delay: Timer?, wake: Timer?
-    private var origin = ClipboardPose()
-    private let clock = HubFrameClock()
+    private var firstEvent: TimeInterval = 0
+    private var delay: Timer?
 
-    // Hardware status is independent of clipboard tokens. Never replace
-    // an approval prompt, an in-flight transfer or a queued notice.
-    func showHandoff(_ message:String, warning:Bool) {
-        guard prompt == nil, delay?.isValid != true, pill.notice?.icon != .progress else { return }
-        present(ClipboardNotice(handoff:message,warning:warning))
+    // AppKit can report the outermost pixel as maxY or even a fractional
+    // point above it. CGRect.contains alone puts a top-edge result on the
+    // first display, often the laptop underneath the external monitor.
+    static func displayIndex(_ frames:[NSRect], source:NSPoint?, pointer:NSPoint) -> Int? {
+        func index(_ point:NSPoint) -> Int? {
+            frames.firstIndex {
+                point.x >= $0.minX && point.x < $0.maxX &&
+                point.y > $0.minY && point.y <= $0.maxY
+            } ?? frames.firstIndex {
+                ($0.minX-0.5...$0.maxX+0.5).contains(point.x) &&
+                ($0.minY-0.5...$0.maxY+0.5).contains(point.y)
+            }
+        }
+        return source.flatMap(index) ?? index(pointer) ?? frames.indices.first
+    }
+
+    private func display(at source:NSPoint? = nil) -> NSScreen? {
+        let screens = NSScreen.screens
+        let excluded = screens.count > 1 ? unavailableDisplay?() : nil
+        let usable = screens.filter { screen in
+            guard let excluded else { return true }
+            let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
+            return number?.uint32Value != excluded
+        }
+        let index = Self.displayIndex(usable.map { $0.frame },source:source,pointer:NSEvent.mouseLocation)
+        return index.map { usable[$0] } ?? NSScreen.main
+    }
+
+    // Handoff results have their own click-through surface, timer and
+    // animation. A clipboard reset, delayed progress or an approval arriving
+    // in either order must not erase the result or cover clickable buttons.
+    func showHandoff(_ message:String, warning:Bool, at source:NSPoint? = nil) {
+        guard !message.isEmpty, let screen = display(at:source) else { return }
+        handoff.present(ClipboardNotice(handoff:message,warning:warning),on:screen,
+                        hardware:true,avoiding:transfer.visibleFrame)
+    }
+
+    private func present(_ item:ClipboardNotice, answer:((Bool) -> Void)? = nil) {
+        guard let screen = display() else { answer?(false); return }
+        transfer.present(item,on:screen,answer:answer)
+        handoff.avoid(transfer.visibleFrame)
     }
 
     func clear(through token: UInt64) {
@@ -376,37 +408,24 @@ final class ClipboardHUD {
         guard latest <= retired else { return }
         delay?.invalidate()
         delay = nil
-        dismiss()
-    }
-
-    private func dismiss() {
-        clock.stop()
-        wake?.invalidate()
-        wake = nil
-        if pill.window?.isVisible == true { panel.orderOut(nil) }
-        if prompt != nil {
-            prompt = nil
-            pill.choices(nil)
-            panel.ignoresMouseEvents = true
-        }
-        pill.notice = nil
+        transfer.dismiss()
     }
 
     func confirm(token: UInt64, count: UInt32, bytes: UInt64,
                  answer: @escaping (Bool) -> Void) {
-        guard token > retired, token >= latest, token > answered, prompt != token else { return }
+        guard token > retired, token >= latest, token > answered, transfer.prompt != token else { return }
         guard (1...32).contains(count), bytes > UInt64(ClipboardContent.automaticLimit),
               bytes <= UInt64(ClipboardContent.maximumBatch) else { answer(false); return }
         delay?.invalidate()
         delay = nil
         latest = token
         firstEvent = CACurrentMediaTime()
-        prompt = token
+        transfer.prompt = token
         let notice = ClipboardNotice(count: count, bytes: bytes)
         present(notice) { [weak self] allow in
-            guard let self, self.prompt == token, self.latest == token else { return }
+            guard let self, self.transfer.prompt == token, self.latest == token else { return }
             self.answered = token
-            self.dismiss()
+            self.transfer.dismiss()
             answer(allow)
         }
     }
@@ -415,9 +434,9 @@ final class ClipboardHUD {
         guard token > retired, token >= latest else { return }
         if phase == Int32(MI_CLIP_HIDE) { clear(through: token); return }
         if phase == Int32(MI_CLIP_PREPARING) {
-            guard prompt != token, token > answered else { return }
+            guard transfer.prompt != token, token > answered else { return }
         } else { answered = max(answered, token) }
-        if prompt != nil { dismiss() }
+        if transfer.prompt != nil { transfer.dismiss() }
         guard let notice = ClipboardNotice(phase: phase, kind: kind, percent: percent, result: result) else { return }
         let now = CACurrentMediaTime()
         if token != latest { latest = token; firstEvent = now }
@@ -441,26 +460,70 @@ final class ClipboardHUD {
         }
         present(notice)
     }
+}
 
-    private func present(_ item: ClipboardNotice, answer: ((Bool) -> Void)? = nil) {
-        // The shared display can remain in the extended desktop while its
-        // input is on the other computer. Prefer a screen we can still see.
-        let screens = NSScreen.screens
-        let excluded = screens.count > 1 ? unavailableDisplay?() : nil
-        let usable = screens.filter { screen in
-            guard let excluded else { return true }
-            let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
-            return id?.uint32Value != excluded
+// A passive result and an interactive clipboard notice can coexist. Both
+// use exactly the same geometry, motion and independent expiry mechanism.
+private final class ClipboardOverlay {
+    private let pill = ClipboardPill(frame: NSRect(origin: .zero, size: ClipboardPill.size))
+    private lazy var stage = ClipboardStage(pill)
+    private lazy var panel: NSPanel = {
+        let view = ClipboardPanel(contentRect: stage.bounds, styleMask: [.borderless, .nonactivatingPanel],
+                                  backing: .buffered, defer: false)
+        view.isOpaque = false
+        view.backgroundColor = .clear
+        view.hasShadow = false
+        view.hidesOnDeactivate = false
+        view.ignoresMouseEvents = true
+        view.isExcludedFromWindowsMenu = true
+        view.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .stationary]
+        view.level = .statusBar
+        view.animationBehavior = .none
+        view.contentView = stage
+        return view
+    }()
+    var prompt: UInt64?
+    private var shown: TimeInterval = 0, hideAt: TimeInterval = 0
+    private var animate = true
+    private var displayedAt: CFTimeInterval = 0
+    private var wake: Timer?
+    private var origin = ClipboardPose()
+    private let clock = HubFrameClock()
+
+    var visibleFrame:NSRect? { pill.window?.isVisible == true ? panel.frame : nil }
+
+    func dismiss() {
+        clock.stop()
+        wake?.invalidate()
+        wake = nil
+        if pill.window?.isVisible == true { panel.orderOut(nil) }
+        if prompt != nil {
+            prompt = nil
+            pill.choices(nil)
+            panel.ignoresMouseEvents = true
         }
-        let mouse = NSEvent.mouseLocation
-        guard let screen = usable.first(where: { $0.frame.contains(mouse) }) ?? usable.first ?? NSScreen.main
-        else { answer?(false); return }
+        pill.notice = nil
+    }
+
+    private static func stacked(_ area:NSRect, above other:NSRect?) -> NSRect {
+        guard let other, area.intersects(other) else { return area }
+        return NSRect(x:area.minX,y:other.maxY,width:area.width,height:area.height)
+    }
+    func avoid(_ other:NSRect?) {
+        guard let area = visibleFrame else { return }
+        let next = Self.stacked(area,above:other)
+        if next != area { panel.setFrameOrigin(next.origin) }
+    }
+
+    func present(_ item:ClipboardNotice, on screen:NSScreen, hardware:Bool = false,
+                 avoiding other:NSRect? = nil, answer:((Bool) -> Void)? = nil) {
         let frame = screen.visibleFrame
-        let size = ClipboardPill.canvasSize(enlarged: PopupSizing.compactUltrawide(screen),
-                                           confirming: answer != nil)
+        let enlarged = PopupSizing.compactUltrawide(screen)
+        let size = hardware ? ClipboardPill.handoffSize(item.message,enlarged:enlarged)
+                            : ClipboardPill.canvasSize(enlarged:enlarged,confirming:answer != nil)
         let destination = NSPoint(x:(frame.midX - size.width / 2).rounded(),
             y:(frame.minY + frame.height * 0.10 - PopupSizing.gutter - ClipboardPose.travel).rounded())
-        let area = NSRect(origin:destination,size:ClipboardStage.size(for:size))
+        let area = Self.stacked(NSRect(origin:destination,size:ClipboardStage.size(for:size)),above:other)
         if panel.frame != area {
             // A transfer may continue on a second display at a different rate.
             clock.stop()
@@ -487,7 +550,11 @@ final class ClipboardHUD {
         }
         // Also retire a missing terminal event after the transport timeout.
         hideAt = now + (answer != nil ? 30 : item.icon == .progress ? 45 : item.icon == .success ? 1.05 : 2.1)
-        scheduleWake(at: animate ? hideAt - ClipboardPose.exit : hideAt)
+        let exit = animate ? hideAt - ClipboardPose.exit : hideAt
+        // A display-link can pause just as the pointing device leaves the
+        // Mac. Guarantee a fully visible frame before starting the fade.
+        let entered = shown + ClipboardPose.enter
+        scheduleWake(at:hardware && animate && now < entered ? entered : exit)
         refresh()
     }
 
@@ -498,7 +565,8 @@ final class ClipboardHUD {
         let wait = max(0, time - CACurrentMediaTime())
         let timer = Timer(fire: Date(timeIntervalSinceNow: wait), interval: 0, repeats: false) { [weak self] _ in
             guard let self else { return }
-            if time < self.hideAt { self.scheduleWake(at: self.hideAt) }
+            let exit = self.hideAt - ClipboardPose.exit
+            if time < self.hideAt { self.scheduleWake(at: time < exit ? exit : self.hideAt) }
             self.refresh()
         }
         wake = timer

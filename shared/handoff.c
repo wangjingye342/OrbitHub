@@ -54,16 +54,19 @@ static int request(MIHandoff *s, MIHandoffRoute r, int feature,int fn,int a,int 
     return !reply || (reply[2]!=0xff && reply[2]!=0x8f &&
                        mi_handoff_matches(q,reply,reply[0]==0x11?20:7));
 }
-static int lookup(MIHandoff *s,MIHandoffRoute r,int code) {
+static int lookup(MIHandoff *s,MIHandoffRoute r,int code,int hint) {
     unsigned char reply[20];
-    if(!request(s,r,0,0,code>>8,code&255,reply))return 0;
-    return reply[4] < 0x80 ? reply[4] : 0;
+    if(request(s,r,0,0,code>>8,code&255,reply) && reply[4] && reply[4]<0x80)return reply[4];
+    // An explicit rejection or missing feature is not a lost Bluetooth
+    // reply. Other address/report formats can still yield a working route.
+    if(hint==MI_K380 && reply[0])s->keyboard_blocked=1;
+    return 0;
 }
 
 static int receiver_model(MIHandoff *s,MIHandoffRoute r) {
     // Read only the device's public model name. Never use the name of the
     // receiver or the first occupied slot as a proxy for a selected mouse.
-    int name=lookup(s,r,0x0005);
+    int name=lookup(s,r,0x0005,0);
     unsigned char b[20];
     if(!name || !request(s,r,name,0,0,0,b))return 0;
     char text[81]={0};
@@ -101,14 +104,17 @@ int mi_handoff_offer(MIHandoff *s,void *ctx,MIHandoffIO io,int slot,int length,i
     if(!io || (!direct(slot) && (slot<1 || slot>6)) || (length!=7 && length!=20))return 0;
     if(!mi_handoff_accepts(s,hint))return 0;
     MIHandoffRoute r={ctx,io,slot,length,0,0,0};
-    r.feature=lookup(s,r,0x1814);
+    r.feature=lookup(s,r,0x1814,hint);
     if(!r.feature)return 0;
     int model=hint ? hint : receiver_model(s,r);
     if(!model || !mi_handoff_accepts(s,model))return 0;
     int i=model==s->keyboard,bit=1<<i;
     if(s->found&bit) {s->error=MI_HANDOFF_DUPLICATE;return 1;}
     unsigned char reply[20];
-    if(!request(s,r,r.feature,0,0,0,reply))return 0;
+    if(!request(s,r,r.feature,0,0,0,reply)){
+        if(model==MI_K380 && reply[0])s->keyboard_blocked=1;
+        return 0;
+    }
     if(reply[4]<2 || reply[4]>3 || reply[5]>=reply[4])
         s->error=MI_HANDOFF_UNSUPPORTED;
     else {r.host=reply[5]+1;r.hosts=reply[4];}
@@ -180,12 +186,17 @@ int mi_handoff_receiver(MIHandoff *s,void *ctx,MIHandoffIO io,int length,int bot
 
 void mi_handoff_finish(MIHandoff *s) {
     if(s->error){s->result=s->error;return;}
-    if(s->found!=3){
+    // Decide before the first write, while the transport still owns the
+    // verified routes. Never fall back after a failed keyboard ChangeHost.
+    int mouse_only=s->send==MI_HANDOFF_SEND_WITH_FALLBACK && s->keyboard==MI_K380 &&
+                   s->found==1 && !s->permission && !s->keyboard_blocked;
+    if(s->found!=3 && !mouse_only){
         if(s->found==2 && s->other_mouse){s->result=MI_HANDOFF_OTHER_MOUSE;return;}
         s->result=s->permission?MI_HANDOFF_PERMISSION:(3 ^ s->found);
         return;
     }
-    for(int i=0;i<2;i++) {
+    int count=mouse_only?1:2;
+    for(int i=0;i<count;i++) {
         if(s->devices[i].host!=s->local[i]){s->result=MI_HANDOFF_WRONG_HOST;return;}
         if(s->target[i]<1 || s->target[i]>s->devices[i].hosts || s->target[i]==s->local[i]) {
             s->result=MI_HANDOFF_UNSUPPORTED;
@@ -193,23 +204,24 @@ void mi_handoff_finish(MIHandoff *s) {
         }
     }
     s->result=MI_HANDOFF_OK;
-    if(s->send!=MI_HANDOFF_SEND)return;
+    if(s->send!=MI_HANDOFF_SEND && s->send!=MI_HANDOFF_SEND_WITH_FALLBACK)return;
     // Recheck the gesture after potentially slow device wake-up. Never
     // cancel between writes and leave only the keyboard on the other host.
     if(s->confirm && !s->confirm(s->confirm_context)){
         s->result=MI_HANDOFF_CANCELLED;
         return;
     }
-    // Both preflights must pass. ChangeHost has no reliable reply after
-    // a radio disconnect. Do not replay or silently try a different slot.
+    // ChangeHost has no reliable reply after a radio disconnect.
+    // Do not replay or silently try a different slot.
     // Keyboard first, so the local mouse remains available on failure.
-    for(int i=1;i>=0;i--) {
+    for(int i=count-1;i>=0;i--) {
         MIHandoffRoute r=s->devices[i];
         if(!request(s,r,r.feature,1,s->target[i]-1,0,NULL)){
-            s->result=i?MI_HANDOFF_FAILED:MI_HANDOFF_PARTIAL;
+            s->result=i==count-1?MI_HANDOFF_FAILED:MI_HANDOFF_PARTIAL;
             return;
         }
     }
+    if(mouse_only)s->result=MI_HANDOFF_MOUSE_ONLY;
 }
 
 static int valid_channels(int local,int target) {
@@ -236,7 +248,8 @@ MIHandoffResult mi_handoff_route_guarded(int mouse_local,int keyboard_local,int 
     if((mouse!=MI_VERTICAL && mouse!=MI_MASTER3) ||
        (keyboard!=MI_K380 && keyboard!=MI_MX_KEYS) ||
        !valid_channels(mouse_local,mouse_target) || !valid_channels(keyboard_local,keyboard_target) ||
-       (send!=MI_HANDOFF_PROBE && send!=MI_HANDOFF_SEND))return result;
+       (send!=MI_HANDOFF_PROBE && send!=MI_HANDOFF_SEND &&
+        !(send==MI_HANDOFF_SEND_WITH_FALLBACK && keyboard==MI_K380)))return result;
     MIHandoff s={0};
     s.local[0]=mouse_local;s.local[1]=keyboard_local;
     s.target[0]=mouse_target;s.target[1]=keyboard_target;
@@ -252,7 +265,8 @@ MIHandoffResult mi_handoff_route_guarded(int mouse_local,int keyboard_local,int 
 }
 
 MIHandoffResult mi_handoff_run(int mouse_local,int keyboard_local,int mouse,int send) {
-    if((mouse_local!=1 && mouse_local!=2) || (keyboard_local!=1 && keyboard_local!=2)) {
+    if((mouse_local!=1 && mouse_local!=2) || (keyboard_local!=1 && keyboard_local!=2) ||
+       (send!=MI_HANDOFF_PROBE && send!=MI_HANDOFF_SEND)) {
         MIHandoffResult result={MI_HANDOFF_UNSUPPORTED,0,0};
         return result;
     }

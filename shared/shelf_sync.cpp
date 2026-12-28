@@ -315,9 +315,13 @@ struct Channel {
         b.resize(n);
         return b;
     }
-    void exchangeProfile(bool client,const std::string& local,const Profile& profile,bool extended) {
+    void exchangeProfile(bool client,const std::string& local,const Profile& profile,bool extended,bool presence) {
         size_t n=local.size();
-        if(profile.extended && !extended)n=std::min(n,local.find('\n'));
+        if(profile.extended && (!extended || (profile.presence && !presence))) {
+            auto end=local.find('\n');
+            if(extended && end!=std::string::npos)end=local.find('\n',end+1);
+            n=std::min(n,end);
+        }
         check(n<=(extended?MAX_EXTENDED_PROFILE:MAX_PROFILE));
         auto give=[&]{send(Snapshot,(const uint8_t*)local.data(),n);};
         if(client)give();
@@ -455,7 +459,7 @@ struct Sync::Impl {
         Clock::time_point seen{},retry{},answered{};
         Clock::time_point earliest{};
         unsigned failures=0;
-        bool extended=false;
+        bool extended=false,presence=false;
     };
     std::map<std::string,Peer> peers;
     std::string lastPeer;
@@ -504,9 +508,9 @@ struct Sync::Impl {
         for(auto& e:peers)if(!e.second.failures)e.second.retry={};
     }
     const char* magic() const {return store?"MSH\1":"ODP\1";}
-    Bytes hello(bool extension=false) {
+    Bytes hello(const char* extension=nullptr) {
         Bytes b;
-        append(b,extension?"ODP\2":magic(),4);
+        append(b,extension?extension:magic(),4);
         appendID(b,node);
         append(b,revision.data(),revision.size());
         integer(b,uint64_t(time(nullptr)),8);
@@ -516,10 +520,14 @@ struct Sync::Impl {
     }
     void advertise(const Bytes& packet,const sockaddr_in& a) {
         if(!events.current())return;
-        // A second authenticated hello advertises support without changing
-        // either the legacy announcement or the file-sharing protocol.
+        // Advertise capabilities only. Presence itself never appears on UDP.
+        // Keep the legacy and v2 announcements byte-compatible for old peers.
         if(!store && profile.extended){
-            auto ext=hello(true);
+            if(profile.presence){
+                auto presence=hello("ODP\3");
+                sendto(udp.h,(const char*)presence.data(),int(presence.size()),0,(const sockaddr*)&a,sizeof a);
+            }
+            auto ext=hello("ODP\2");
             sendto(udp.h,(const char*)ext.data(),int(ext.size()),0,(const sockaddr*)&a,sizeof a);
         }
         sendto(udp.h,(const char*)packet.data(),int(packet.size()),0,(const sockaddr*)&a,sizeof a);
@@ -546,7 +554,8 @@ struct Sync::Impl {
             int n=recvfrom(udp.h,(char*)b,sizeof b,0,(sockaddr*)&from,&len);
             if(n<0)break;
             if(n!=60)continue;
-            bool extension=!store && profile.extended && !memcmp(b,"ODP\2",4);
+            bool presence=!store && profile.extended && profile.presence && !memcmp(b,"ODP\3",4);
+            bool extension=presence || (!store && profile.extended && !memcmp(b,"ODP\2",4));
             if(!extension && memcmp(b,magic(),4))continue;
 #ifdef MI_SHELF_TEST
             if(from.sin_addr.s_addr!=htonl(INADDR_LOOPBACK))continue;
@@ -566,8 +575,9 @@ struct Sync::Impl {
             Tag generation{};
             std::copy(b+20,b+36,generation.begin());
             bool changed=peer.revision!=generation || peer.endpoint.sin_addr.s_addr!=from.sin_addr.s_addr ||
-                         (extension && !peer.extended);
+                         (extension && !peer.extended) || (presence && !peer.presence);
             peer.extended|=extension;
+            peer.presence|=presence;
             peer.endpoint=from;
             peer.seen=now;
             if(changed) {
@@ -586,7 +596,7 @@ struct Sync::Impl {
             Channel ch(h,events);
             ch.start(client,channelKey,node,id,helloBytes);
             if(store)ch.exchange(client,*store);
-            else ch.exchangeProfile(client,local,profile,peer.extended);
+            else ch.exchangeProfile(client,local,profile,peer.extended,peer.presence);
             peer.failures=0;
             peer.seen=Clock::now();
             if(store) {
