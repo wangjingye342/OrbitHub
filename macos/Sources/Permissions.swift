@@ -1,14 +1,18 @@
 import Cocoa
+import ApplicationServices
 import IOKit.hidsystem
 
-// This guide records presentation only. It never stores a presumed macOS grant.
+// Local checklist history and manual notes never grant access to a resource.
 enum Permissions {
     enum Pane: String, CaseIterable {
         case network = "Privacy_LocalNetwork"
         case clipboard = "Privacy_Pasteboard"
         case files = "Privacy_FilesAndFolders"
         case input = "Privacy_ListenEvent"
+        case accessibility = "Privacy_Accessibility"
         case disk = "Privacy_AllFiles"
+
+        var isOptional: Bool { self == .accessibility || self == .disk }
 
         var title: String {
             switch self {
@@ -16,6 +20,7 @@ enum Permissions {
             case .clipboard: return "从其他 App 粘贴"
             case .files: return "文件与文件夹"
             case .input: return "输入监控"
+            case .accessibility: return "辅助功能"
             case .disk: return "完全磁盘访问权限"
             }
         }
@@ -26,6 +31,7 @@ enum Permissions {
             case .clipboard: return "doc.on.clipboard"
             case .files: return "folder"
             case .input: return "keyboard"
+            case .accessibility: return "accessibility"
             case .disk: return "internaldrive"
             }
         }
@@ -36,7 +42,8 @@ enum Permissions {
             case .clipboard: return "同步你已开启的图片、文本或文件。"
             case .files: return "暂存或发送文件时，允许访问所在文件夹。"
             case .input: return "按住普通键触边，或访问受保护的键鼠接口。"
-            case .disk: return "可选，可访问私密数据。普通文件无需开启。"
+            case .accessibility: return "可选。顶边悬停时避开菜单项和状态栏图标。"
+            case .disk: return "手动核对后勾选，只记录，不更改系统权限。"
             }
         }
 
@@ -81,11 +88,15 @@ enum Permissions {
         case connected = "已连接", review = "手动核对", restricted = "访问受限"
         case allowed = "已允许", denied = "已拒绝", system = "系统默认", ask = "每次询问"
         case unavailable = "无需设置", perFolder = "按文件夹", systemOnly = "系统中查看"
-        case usable = "监听可用", pending = "已授权", unknown = "未确认"
+        case optionalOff = "未开启"
+        case confirmed = "已确认", covered = "已覆盖"
+        case partial = "部分可用", pending = "待复查", unknown = "未确认"
 
         var color: NSColor {
             switch self {
-            case .connected, .allowed, .usable: return .systemGreen
+            case .connected, .allowed: return .systemGreen
+            case .confirmed, .covered: return SettingsTheme.accent
+            case .partial, .pending: return .systemOrange
             case .restricted, .denied: return .systemRed
             default: return .secondaryLabelColor
             }
@@ -100,12 +111,23 @@ enum Permissions {
         let canListen: Bool
 
         var state: Status {
-            if canListen { return policy == .granted ? .allowed : .usable }
+            if canListen { return policy == .granted ? .allowed : .partial }
             switch policy {
             case .granted: return .pending
             case .denied: return .restricted
             case .unknown: return .unknown
             }
+        }
+
+        var detail: String {
+            let hid: String
+            switch policy {
+            case .granted: hid = "通过"
+            case .denied: hid = "受限"
+            case .unknown: hid = "未确认"
+            }
+            let keys = canListen ? "可用" : "未就绪"
+            return "当前副本 · 按键监听\(keys) · 键鼠权限预检\(hid)"
         }
 
         // An alternative way to check a key does not grant access to a HID interface.
@@ -114,39 +136,43 @@ enum Permissions {
         var shouldRequest: Bool { policy != .granted }
         var canRepair: Bool { policy == .denied }
 
-        func guidance(relaunched: Bool) -> String {
+        func guidance(relaunched: Bool, deviceDenied: Bool = false) -> String {
             if canRepair {
-                if canListen {
-                    return "按键监听可用，但系统拒绝了当前副本的输入监控请求。\n若检测键鼠时提示访问受限，可点「重新授权」。"
-                }
                 if relaunched {
-                    return "当前 OrbitHub 仍无法访问键鼠。点「重新授权」，再按系统提示允许输入监控。\n可用「在访达中显示」核对运行的是哪一份应用。"
+                    return "重启后仍受限，系统可能保留了旧版的授权。\n用「在访达中显示」核对当前副本，再点「重新授权」。"
                 }
-                return "请打开设置，允许 OrbitHub 监控输入。刚开启时，请点「重启复查」。\n如果已经重启过，点「重新授权」为当前应用申请权限。"
-            }
-            if canListen {
-                if policy != .granted {
-                    return "当前可监听按键。输入监控开关请在系统设置中核对。"
-                }
-                return "完全磁盘访问权限请在系统设置中核对。"
+                let first = deviceDenied ? "上次访问键鼠受限。" : "点「打开设置」允许输入监控。"
+                return first + "开关已打开时，请先点「重启复查」。\n更新后旧授权可能失效。重启仍受限时，请点「重新授权」。"
             }
             if policy == .granted {
-                if relaunched {
-                    return "系统已授权。普通键监听暂不可用，请离开密码框后复查。\n直接快捷键和自动触边仍可尝试，键鼠通道请在「键鼠切换」中检测。"
+                if canListen {
+                    return "要核对键鼠和通道，请在「键鼠切换」中点「检测设备」。"
                 }
-                return "系统已授权，普通键监听暂不可用。请离开密码框再试，或点「重启复查」。"
+                let action = relaunched ? "请离开密码框后复查。" : "请离开密码框再试，或点「重启复查」。"
+                return "系统已授权，普通键监听未就绪。" + action + "\n自动触边无需普通键监听。请在「键鼠切换」中点「检测设备」核对通道。"
             }
-            if relaunched {
-                return "点「打开设置」为当前 OrbitHub 申请输入监控。\n如果列表中已有同名应用，可用「在访达中显示」核对当前副本。"
-            }
-            return "按住普通键触边需要输入监控，请在系统设置中核对 OrbitHub。\n如果已开启，请点「重启复查」。仅关闭此窗口不会退出应用。"
+            let first = deviceDenied ? "上次访问键鼠受限。" : ""
+            let action = relaunched ? "若列表中有同名应用，用「在访达中显示」核对当前副本。" : "如果已开启，请点「重启复查」。"
+            return first + "点「打开设置」核对当前 OrbitHub 的输入监控权限。\n" + action
         }
     }
 
     #if HUB_PREVIEW
     static var previewAccess = InputAccess(policy: .granted, canListen: false)
+    static var previewAccessibility = false
     static var previewInstalled = true
     #endif
+
+    // Menu hit-testing is optional and independent of Input Monitoring.
+    // Only check this process's current trust. Never ask for consent here.
+    static var accessibilityTrusted: Bool {
+        #if HUB_PREVIEW
+        return previewAccessibility
+        #else
+        return AXIsProcessTrusted()
+        #endif
+    }
+
     static var inputAccess: InputAccess {
         #if HUB_PREVIEW
         return previewAccess
@@ -165,6 +191,22 @@ enum Permissions {
     struct History {
         let defaults: UserDefaults
         private let firstRunKey = "OrbitHub.PermissionCheck.presented"
+        private let diskKey = "OrbitHub.PermissionCheck.manualDiskConfirmation"
+
+        // Store only a local checklist note. Opening a different build or
+        // copy invalidates the old note, even if the user later switches back.
+        func diskConfirmed(version: String = Update.currentVersion, path: String = Bundle.main.bundlePath) -> Bool {
+            guard let saved = defaults.stringArray(forKey: diskKey) else { return false }
+            if saved == [version, path] { return true }
+            defaults.removeObject(forKey: diskKey)
+            return false
+        }
+
+        func setDiskConfirmed(_ value: Bool, version: String = Update.currentVersion,
+                              path: String = Bundle.main.bundlePath) {
+            if value { defaults.set([version, path], forKey: diskKey) }
+            else { defaults.removeObject(forKey: diskKey) }
+        }
 
         // Pre-checklist installations also see the unified page exactly once.
         func takeWelcome(installed: Bool) -> Bool {
@@ -193,19 +235,23 @@ enum Permissions {
         return online ? .connected : (restricted ? .restricted : .review)
     }
 
+    static func fileStatus(restricted: Bool, diskConfirmed: Bool) -> Status {
+        restricted ? .restricted : (diskConfirmed ? .covered : .perFolder)
+    }
+
     static func status(_ pane: Pane, online: Bool, input: InputAccess, clipboard: Status,
-                       restricted: Bool, supported: Bool) -> Status {
+                       restricted: Bool, supported: Bool, diskConfirmed: Bool = false) -> Status {
         guard supported else { return .unavailable }
         switch pane {
         case .network: return networkStatus(online: online, restricted: restricted, supported: supported)
         case .clipboard: return clipboard
-        case .input:
-            if restricted && input.policy == .denied { return .restricted }
-            return input.state
-        case .files: return restricted ? .restricted : .perFolder
+        // Earlier device failures belong in the hint, not in a fresh preflight.
+        case .input: return input.state
+        case .accessibility: return accessibilityTrusted ? .allowed : .optionalOff
+        case .files: return fileStatus(restricted: restricted, diskConfirmed: diskConfirmed)
         // No public grant query for ordinary apps. Never probe someone
         // else's private files or infer a grant from a successful copy.
-        case .disk: return .systemOnly
+        case .disk: return diskConfirmed ? .confirmed : .systemOnly
         }
     }
 
@@ -230,6 +276,14 @@ enum Permissions {
     }
 
     private static let history = History(defaults: .standard)
+    #if HUB_PREVIEW
+    private static var diskConfirmed = false
+    #else
+    private static var diskConfirmed: Bool {
+        get { history.diskConfirmed() }
+        set { history.setDiskConfirmed(newValue) }
+    }
+    #endif
     private static let panel = GuidePanel(contentRect: .zero, styleMask: [.titled, .closable],
                                           backing: .buffered, defer: false)
     static var inputChecked: ((InputAccess) -> Void)?
@@ -271,6 +325,7 @@ enum Permissions {
 
     static func firstLaunch(resumingProbe: Bool = false) {
         launchFile = RunningFile(Bundle.main.executableURL)
+        _ = diskConfirmed // Expire stale notes even when the checklist stays closed.
         let args = CommandLine.arguments
         relaunched = args.contains(recheckArgument)
         if installed && (relaunched || resumingProbe) {
@@ -344,21 +399,31 @@ enum Permissions {
     static func networkAccessDenied() { report(.network) }
     static func clipboardAccessDenied() { report(.clipboard) }
     static func fileAccessDenied() { report(.files) }
-    static func inputAccessDenied() { report(.input) }
+    static func inputAccessDenied(_ summary:String, testing:Bool, using log:History = history) {
+        report(.input, using:log)
+        if panel.isVisible {
+            panel.setCaption((testing ? "设备检测 · " : "未切换 · ") + summary)
+        }
+    }
     static func probeFinished(_ message: String) {
-        if panel.isVisible { panel.displayProbeResult(message) }
+        if panel.isVisible { panel.setCaption("键鼠复测 · " + message) }
     }
 
     static func report(_ pane: Pane, using log: History = history) {
         // A background failure may update the open page but never take focus
         // from a paste target, or stack dialogs on top of System Settings.
         let first = log.takeFailure(pane)
-        guard first || panel.isVisible else { return }
+        guard first || panel.isVisible else {
+            if pane == .files { panel.rememberFileDenial() }
+            return
+        }
         panel.show(activate: false, blocked: pane)
     }
 
     private final class GuidePanel: NSPanel {
         private var labels = [Pane: NSTextField]()
+        private var details = [Pane: NSTextField]()
+        private let diskCheck = NSButton(checkboxWithTitle: "我已开启", target: nil, action: nil)
         private var blocked = Set<Pane>()
         private let hint = NSTextField(wrappingLabelWithString: "")
         private var path: String {
@@ -367,7 +432,10 @@ enum Permissions {
 
         func show(activate: Bool, blocked pane: Pane? = nil) {
             if labels.isEmpty { build() }
-            if let pane, !blocked.insert(pane).inserted && isVisible { return }
+            if let pane, !blocked.insert(pane).inserted && isVisible {
+                if pane == .input && lastCheck != Permissions.inputAccess { refresh() }
+                return
+            }
             if !isVisible { center() }
             refresh()
             if activate {
@@ -386,7 +454,9 @@ enum Permissions {
         override func close() {
             Permissions.relaunched = false
             Permissions.resetFailed = false
-            blocked.removeAll()
+            // Opening settings or dismissing the panel cannot prove that a
+            // refused file became readable. Keep that fact for this run.
+            blocked.formIntersection([.files])
             stopWatchingInput()
             waitingForConsent = false
             caption.stringValue = "返回 OrbitHub 时会自动复查可检测的权限。"
@@ -397,6 +467,33 @@ enum Permissions {
             if Link.online { blocked.remove(.network) }
             set(.network, Permissions.networkStatus(online: Link.online, restricted: blocked.contains(.network),
                                                     supported: Pane.network.hasSettings))
+        }
+
+        func rememberFileDenial() { blocked.insert(.files) }
+
+        @objc private func confirmDisk(_ sender: NSButton) {
+            Permissions.diskConfirmed = sender.state == .on
+            refreshFiles()
+            if let files = labels[.files] {
+                NSAccessibility.post(element: files, notification: .valueChanged)
+            }
+        }
+
+        private func refreshFiles() {
+            let confirmed = Permissions.diskConfirmed
+            diskCheck.state = confirmed ? .on : .off
+            diskCheck.title = confirmed ? Status.confirmed.rawValue : "我已开启"
+            diskCheck.setAccessibilityLabel(confirmed ? "完全磁盘访问权限已手动确认，取消勾选可撤销记录"
+                                                      : "我已在系统设置中核对并开启完全磁盘访问权限")
+            details[.disk]?.stringValue = confirmed ? "已手动确认。取消勾选只清除本机记录。" : Pane.disk.detail
+            let denied = blocked.contains(.files)
+            let state = Permissions.fileStatus(restricted: denied, diskConfirmed: confirmed)
+            set(.files, state)
+            switch state {
+            case .covered: details[.files]?.stringValue = "完全磁盘访问权限已覆盖此项（手动确认）。"
+            case .restricted: details[.files]?.stringValue = "上次访问文件被拒，请核对该文件的读写权限。"
+            default: details[.files]?.stringValue = Pane.files.detail
+            }
         }
 
         private func set(_ pane: Pane, _ state: Status) {
@@ -429,8 +526,8 @@ enum Permissions {
             RunLoop.main.add(timer,forMode:.common)
         }
         private var waitingForConsent = false
-        func displayProbeResult(_ result: String) {
-            caption.stringValue = "键鼠复测 · " + result
+        func setCaption(_ text:String) {
+            caption.stringValue = text
             NSAccessibility.post(element: caption, notification: .valueChanged)
         }
 
@@ -449,12 +546,16 @@ enum Permissions {
             if input.policy == .granted {
                 Permissions.resetFailed = false
                 waitingForConsent = false
-                blocked.remove(.input)
+                if blocked.remove(.input) != nil {
+                    setCaption("输入监控已授权，请复查键鼠通道。")
+                }
                 if input.canListen { Permissions.relaunched = false; stopWatchingInput() }
             }
             Permissions.inputChecked?(input)
+            details[.input]?.stringValue = input.detail
+            refreshFiles()
             let policy = Permissions.clipboardStatus
-            for pane in Pane.allCases {
+            for pane in Pane.allCases where pane != .files && pane != .disk {
                 set(pane, Permissions.status(pane, online: Link.online, input: input, clipboard: policy,
                     restricted: blocked.contains(pane), supported: pane.hasSettings))
             }
@@ -463,7 +564,7 @@ enum Permissions {
             #else
             let installed = Permissions.installed
             #endif
-            restart.isHidden = !installed || input.canListen
+            restart.isHidden = !installed || input.state == .allowed
             repair.isHidden = !installed || !input.canRepair || Permissions.resetFailed || waitingForConsent
             if !installed {
                 hint.stringValue = "请将 OrbitHub 拖入「应用程序」，退出当前副本后再从那里打开。"
@@ -472,15 +573,15 @@ enum Permissions {
             } else if waitingForConsent {
                 hint.stringValue = "请在「输入监控」允许 OrbitHub，按系统提示退出并重新打开。\n若列表中没有应用，点「在访达中显示」，将当前副本拖入列表。"
             } else {
-                hint.stringValue = input.guidance(relaunched: Permissions.relaunched)
+                hint.stringValue = input.guidance(relaunched: Permissions.relaunched,
+                                                  deviceDenied: blocked.contains(.input))
             }
         }
 
         @objc private func recheck() {
             refresh(recheck: true)
             let time = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
-            caption.stringValue = "已于 \(time) 复查可检测的权限。"
-            NSAccessibility.post(element: caption, notification: .valueChanged)
+            setCaption("已于 \(time) 复查可检测的权限。")
         }
 
         @objc private func locateApp() {
@@ -561,7 +662,7 @@ enum Permissions {
             if pane.open(using: { NSWorkspace.shared.open($0) }) {
                 if pane == .input {
                     watchInput()
-                } else {
+                } else if pane != .files {
                     blocked.remove(pane)
                 }
             } else {
@@ -610,10 +711,10 @@ enum Permissions {
             stack.setCustomSpacing(18, after: header)
 
             let standard = CardView()
-            for pane in Pane.allCases where pane != .disk { standard.addRow(row(pane)) }
+            for pane in Pane.allCases where !pane.isOptional { standard.addRow(row(pane)) }
             add(standard)
             let advanced = CardView()
-            advanced.addRow(row(.disk))
+            for pane in Pane.allCases where pane.isOptional { advanced.addRow(row(pane)) }
             add(advanced)
 
             hint.font = .systemFont(ofSize: 11.5)
@@ -660,17 +761,33 @@ enum Permissions {
             let icon = NSImageView()
             icon.image = NSImage(systemSymbolName: pane.symbol, accessibilityDescription: nil)
             icon.symbolConfiguration = .init(pointSize: 16, weight: .regular)
-            icon.contentTintColor = pane == .disk ? .secondaryLabelColor : SettingsTheme.accent
+            icon.contentTintColor = pane.isOptional ? .secondaryLabelColor : SettingsTheme.accent
             let title = NSTextField(labelWithString: pane.title)
             title.font = .systemFont(ofSize: 13, weight: .medium)
             let detail = NSTextField(labelWithString: pane.detail)
+            details[pane] = detail
+            if pane == .input {
+                detail.toolTip = pane.detail + "\n" + Bundle.main.bundlePath
+            }
             detail.font = .systemFont(ofSize: 11.5)
             detail.textColor = .secondaryLabelColor
             let column = Self.column(title, detail)
-            let state = NSTextField(labelWithString: "")
-            state.font = .systemFont(ofSize: 11.5, weight: .medium)
-            state.alignment = .right
-            labels[pane] = state
+            let state: NSView
+            if pane == .disk {
+                diskCheck.identifier = NSUserInterfaceItemIdentifier("diskConfirmation")
+                diskCheck.controlSize = .small
+                diskCheck.target = self
+                diskCheck.action = #selector(confirmDisk(_:))
+                diskCheck.toolTip = "只在本机记录你已核对当前版本和路径的完全磁盘访问权限，不更改系统权限。取消勾选可撤销记录。"
+                diskCheck.setAccessibilityHelp(diskCheck.toolTip)
+                state = diskCheck
+            } else {
+                let label = NSTextField(labelWithString: "")
+                label.font = .systemFont(ofSize: 11.5, weight: .medium)
+                label.alignment = .right
+                labels[pane] = label
+                state = label
+            }
             let control = NSButton(title: "打开设置", target: self, action: #selector(openPane(_:)))
             control.bezelStyle = .rounded
             control.controlSize = .small
@@ -690,7 +807,7 @@ enum Permissions {
                 icon.widthAnchor.constraint(equalToConstant: 24),
                 column.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 11),
                 column.trailingAnchor.constraint(lessThanOrEqualTo: state.leadingAnchor, constant: -6),
-                state.widthAnchor.constraint(equalToConstant: 64),
+                state.widthAnchor.constraint(equalToConstant: pane == .disk ? 80 : 64),
                 state.trailingAnchor.constraint(equalTo: control.leadingAnchor, constant: -12),
                 control.widthAnchor.constraint(equalToConstant: 76),
                 control.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -12)

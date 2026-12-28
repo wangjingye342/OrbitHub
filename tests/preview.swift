@@ -277,11 +277,22 @@ do {
     }
     defaults.set("0.1.0",forKey:"PermissionGuide.Privacy_ListenEvent.denied")
     precondition(restored.takeFailure(.input) && !history.takeFailure(.input))
+    let copyPath = "/Applications/OrbitHub.app"
+    precondition(!history.diskConfirmed(version:"1", path:copyPath))
+    history.setDiskConfirmed(true, version:"1", path:copyPath)
+    precondition(restored.diskConfirmed(version:"1", path:copyPath))
+    precondition(!restored.diskConfirmed(version:"2", path:copyPath))
+    precondition(!history.diskConfirmed(version:"1", path:copyPath))
+    history.setDiskConfirmed(true, version:"1", path:copyPath)
+    precondition(!restored.diskConfirmed(version:"1", path:"/Applications/Other.app"))
+    history.setDiskConfirmed(true, version:"1", path:copyPath)
+    history.setDiskConfirmed(false, version:"1", path:copyPath)
+    precondition(!restored.diskConfirmed(version:"1", path:copyPath))
     defaults.removePersistentDomain(forName: suite)
     precondition(history.takeWelcome(installed: true) && !history.takeWelcome(installed: true))
     let routes: [Permissions.Pane: String] = [
         .network: "Privacy_LocalNetwork", .clipboard: "Privacy_Pasteboard", .input: "Privacy_ListenEvent",
-        .files: "Privacy_FilesAndFolders", .disk: "Privacy_AllFiles"
+        .files: "Privacy_FilesAndFolders", .accessibility: "Privacy_Accessibility", .disk: "Privacy_AllFiles"
     ]
     precondition(routes.count == Permissions.Pane.allCases.count)
     let legacy = "x-apple.systempreferences:com.apple.preference.security"
@@ -304,30 +315,61 @@ do {
     precondition(!diskAttempts.contains(legacy + "?Privacy_AllFiles") && diskAttempts.contains(current + "?Privacy"))
     func status(_ pane: Permissions.Pane, online: Bool = false, allowed: Bool = false,
                 clip: Permissions.Status = .system, failed: Bool = false,
-                supported: Bool = true) -> Permissions.Status {
+                supported: Bool = true, diskConfirmed: Bool = false) -> Permissions.Status {
         Permissions.status(pane, online: online, input: .init(policy: allowed ? .granted : .unknown, canListen: allowed), clipboard: clip,
-                           restricted: failed, supported: supported)
+                           restricted: failed, supported: supported, diskConfirmed: diskConfirmed)
     }
     precondition(status(.network) == .review && status(.network, online: true) == .connected)
     precondition(status(.network, failed: true) == .restricted && status(.network, supported: false) == .unavailable)
     precondition(status(.files) == .perFolder && status(.files, failed: true) == .restricted)
+    precondition(status(.files, diskConfirmed:true) == .covered)
+    precondition(status(.files, failed:true, diskConfirmed:true) == .restricted)
+    precondition(status(.disk, diskConfirmed:true) == .confirmed)
     precondition(status(.disk, allowed: true) == .systemOnly && status(.input, allowed: true) == .allowed)
     precondition(status(.input) == .unknown && status(.clipboard, supported: false) == .unavailable)
-    precondition(Permissions.status(.input,online:false,input:.init(policy:.denied,canListen:true),
-                                   clipboard:.ask,restricted:true,supported:true) == .restricted)
+    // Accessibility is an independent, optional menu-bar improvement.
+    // Neither listening for keys nor checking the disk note grants it.
+    precondition(Permissions.Pane.accessibility.isOptional && Permissions.Pane.accessibility.hasSettings)
+    precondition(!Permissions.accessibilityTrusted)
+    let accessibilityOff = status(.accessibility, allowed:true, failed:true, diskConfirmed:true)
+    precondition(accessibilityOff == .optionalOff && accessibilityOff.color == .secondaryLabelColor)
+    Permissions.previewAccessibility = true
+    precondition(status(.accessibility) == .allowed && status(.input) == .unknown)
+    Permissions.previewAccessibility = false
     let states: [(Permissions.InputAccess.Policy, Bool, Permissions.Status)] = [
         (.granted, false, .pending), (.granted, true, .allowed),
-        (.denied, false, .restricted), (.denied, true, .usable),
-        (.unknown, false, .unknown), (.unknown, true, .usable)
+        (.denied, false, .restricted), (.denied, true, .partial),
+        (.unknown, false, .unknown), (.unknown, true, .partial)
     ]
+    let detailFont = NSFont.systemFont(ofSize: 11.5)
     for (policy, usable, expected) in states {
         let probe = Permissions.InputAccess(policy: policy, canListen: usable)
         precondition(probe.state == expected)
+        precondition(Permissions.status(.input, online:false, input:probe, clipboard:.ask,
+                                        restricted:true, supported:true) == expected)
+        if expected == .partial || expected == .pending {
+            precondition(expected.color == .systemOrange)
+        }
+        precondition(probe.detail.contains(usable ? "按键监听可用" : "按键监听未就绪"))
+        let hid = policy == .granted ? "通过" : (policy == .denied ? "受限" : "未确认")
+        precondition(probe.detail.contains("键鼠权限预检" + hid))
+        if policy == .denied { precondition(probe.guidance(relaunched:false).contains("旧授权")) }
+        precondition((probe.detail as NSString).size(withAttributes:[.font:detailFont]).width <= 280)
         precondition(probe.shouldRequest == (policy != .granted))
         precondition(probe.canRepair == (policy == .denied))
         precondition(probe.guidance(relaunched:true).contains("重新授权") == probe.canRepair)
-        precondition(probe.guidance(relaunched: true).contains("在访达中显示") == (!usable && policy != .granted))
-        precondition(probe.guidance(relaunched: false).contains("重启复查") == !usable)
+        precondition(probe.guidance(relaunched:true).contains("在访达中显示") == (policy != .granted))
+        precondition(probe.guidance(relaunched:false).contains("重启复查") == (expected != .allowed))
+        precondition(!probe.guidance(relaunched:false).contains("上次访问键鼠受限"))
+        for relaunched in [false, true] {
+            for failed in [false, true] {
+                let lines = probe.guidance(relaunched:relaunched, deviceDenied:failed).components(separatedBy:"\n")
+                precondition(lines.count <= 2)
+                for line in lines {
+                    precondition((line as NSString).size(withAttributes:[.font:detailFont]).width <= 500, line)
+                }
+            }
+        }
     }
     // Exercise the restart helper with a stand-in opener. It must wait for
     // a real child process to exit and preserve the exact application path.
@@ -376,7 +418,7 @@ do {
         precondition(status(.clipboard, clip: policy) == policy)
     }
 }
-print("First-launch persistence, legacy upgrade, five settings routes and permission states passed.")
+print("First-launch persistence, legacy upgrade, \(Permissions.Pane.allCases.count) settings routes and permission states passed.")
 
 var sample = HubDisplayModel()
 sample.inputs = [InputSource(code: 16, title: "DisplayPort", short: "DP"),
@@ -496,6 +538,24 @@ func visibleLabels(_ view: NSView) -> [String] {
     if let field = view as? NSTextField { return [field.stringValue] }
     return view.subviews.flatMap(visibleLabels)
 }
+// Inspect rendered headings instead of inferring the scope from their section.
+func markedSettings(_ view:NSView) -> Set<String> {
+    view.layoutSubtreeIfNeeded()
+    // Rows, cards and the page itself are all stacks. Walk past the outer
+    // stack to reach each nested label and icon pair.
+    func titles(_ item:NSView) -> [String] {
+        guard let stack = item as? NSStackView,
+              let icon = stack.arrangedSubviews.last as? NSImageView,
+              icon.identifier?.rawValue == "deviceScope",
+              let title = stack.arrangedSubviews.first as? NSTextField else {
+            return item.subviews.flatMap(titles)
+        }
+        precondition(icon.image != nil && icon.frame.width >= 12 && icon.frame.height >= 12 && !icon.isHidden)
+        precondition(icon.toolTip?.isEmpty == false && title.accessibilityLabel()?.contains("按设备") == true)
+        return [title.stringValue]
+    }
+    return Set(titles(view))
+}
 precondition(SettingsSection.allCases.map { $0.title } == ["设备与同步","键鼠切换","显示器","剪贴板与文件","工具台","通用"])
 let settingPages: [(SettingsSection,String,[String])] = [
     (.link,"pairing",["当前连接","对端电脑","设置来源","同步状态","连接诊断","移除配对"]),
@@ -517,6 +577,31 @@ for dark in [false,true] {
         window.displayIfNeeded()
         let labels = visibleLabels(content)
         precondition(required.allSatisfy(labels.contains), "Incomplete settings page \(section.title)")
+        precondition(labels.contains("按设备单独设置"))
+        let marked = markedSettings(content)
+        switch section {
+        case .link:
+            precondition(marked == ["启用局域网联动","共享显示器","设置来源","移除配对"])
+        case .handoff:
+            var expected: Set<String> = ["启用键鼠切换","设备状态","触边屏幕","兼容互换键位"]
+            if mi_desk_layout() == 0 { expected.formUnion(["自动触边","按键触边"]) }
+            precondition(marked == expected)
+            for title in ["触边按键","切换快捷键"] {
+                let key = allButtons(content).first { $0.accessibilityLabel()?.hasPrefix("录制" + title) == true }
+                precondition(key?.toolTip?.contains("同步") == true && key?.toolTip?.contains("保留本机") == true)
+            }
+        case .display:
+            precondition(marked == ["本机连接端口","切回 Mac 时","切回时开启 HDR","当前外接屏状态"])
+        case .files:
+            precondition(marked == ["同步范围"])
+        case .hub:
+            precondition(marked == ["悬停展开","触发屏幕","显示菜单栏图标"])
+            let key = findControls(content,ClosurePopUp.self).first { $0.accessibilityLabel() == "全局快捷键" }
+            precondition(key?.toolTip?.contains("同步") == true && key?.toolTip?.contains("菜单栏") == true)
+        case .general:
+            precondition(marked.isSuperset(of:["开机自动启动","系统权限","语音播报","播报音量",
+                                               "自动识别本机任务","播报内容","等待确认时提醒","其他接入方式"]))
+        }
         if section == .files {
             precondition(labels.contains("三个开关仅在本机生效。") && !labels.contains("共享暂停"))
             precondition(!allButtons(content).contains { $0.title == "撤销本机授权" })
@@ -612,6 +697,11 @@ for dark in [false,true] {
         try bitmap.previewPNG().write(to:URL(fileURLWithPath:"mac-\(filename)\(suffix).png"))
     }
 }
+// The same name fields become local when editing a different display.
+settings.displayKey = { _ in "ORB0001" }
+settings.show(section:.display)
+precondition(markedSettings(content).isSuperset(of:["显示器名称","本机连接端口","完整名称","简称"]))
+settings.displayKey = { _ in "LHC907D" }
 // Route native controls through a preview-only edit sink. No HID access,
 // personal preferences, system clipboard or installed devices are needed.
 do {
@@ -637,6 +727,7 @@ do {
             precondition(labels.contains(name),name)
         }
         precondition(!labels.contains("兼容互换键位") && !labels.contains("显示菜单栏图标"))
+        precondition(markedSettings(content).isSuperset(of:["触发屏幕","键鼠触边屏幕","自动触边方向","共享屏连接端口","开机自动启动"]))
         let controls = findControls(content,ClosureToggle.self)
         precondition(controls.count == 1)
         controls[0].onToggle?(false)
@@ -656,6 +747,7 @@ do {
         computer.onSelect?(1)
         let mac = visibleLabels(content)
         precondition(["B · MacBook","macOS","兼容互换键位","显示菜单栏图标","切回时开启 HDR","切回时的桌面"].allSatisfy(mac.contains))
+        precondition(markedSettings(content).isSuperset(of:["兼容互换键位","显示菜单栏图标","切回时开启 HDR","切回时的桌面","语音播报"]))
         // A previously displayed computer's callback must no longer target it.
         controls[0].onToggle?(true)
         precondition(settings.previewDeviceEdit?.1 == Int32(MI_DEVICE_HUB_SCREENS))
@@ -779,6 +871,40 @@ do {
     window.displayIfNeeded()
     content.cacheDisplay(in:content.bounds,to:bitmap)
     try bitmap.previewPNG().write(to:URL(fileURLWithPath:"mac-handoff-methods.png"))
+    // Simulate the preflight changing while Settings is open. Use only
+    // this preview process's volatile arguments, never the saved profile.
+    do {
+        let defaults = previewHub.handoff.options.defaults
+        let domain = UserDefaults.argumentDomain
+        let original = defaults.volatileDomain(forName:domain)
+        let trusted = Permissions.previewAccessibility
+        defer {
+            defaults.setVolatileDomain(original,forName:domain)
+            Permissions.previewAccessibility = trusted
+            settings.refreshDesk()
+        }
+        var arguments = original
+        arguments["Handoff.Enabled"] = true
+        arguments["Handoff.Edge"] = HandoffEdge.top.rawValue
+        arguments["Handoff.Edge.Mapped"] = HandoffEdge.top.rawValue
+        defaults.setVolatileDomain(arguments,forName:domain)
+        settings.refreshDesk()
+        for allowed in [false,true] {
+            Permissions.previewAccessibility = allowed
+            previewHub.handoff.onChange?()
+            content.layoutSubtreeIfNeeded()
+            let scroll = findDesk(content)!.enclosingScrollView!
+            let end = max(0,(scroll.documentView?.bounds.height ?? 0)-scroll.contentView.bounds.height)
+            scroll.contentView.scroll(to:NSPoint(x:0,y:end))
+            scroll.reflectScrolledClipView(scroll.contentView)
+            window.displayIfNeeded()
+            let hint = allowed ? "菜单栏空白" : "顶边切换已暂停"
+            precondition(visibleLabels(content).contains { $0.contains(hint) })
+            content.cacheDisplay(in:content.bounds,to:bitmap)
+            let name = allowed ? "mac-top-edge" : "mac-top-permission"
+            try bitmap.previewPNG().write(to:URL(fileURLWithPath:name+".png"))
+        }
+    }
     // The diagnostic next to Detect must fit with both controls and the
     // scroll view present. Use a synthetic result without accessing HID.
     func deviceLabel(_ view:NSView) -> NSTextField? {
@@ -833,6 +959,17 @@ precondition(guideButtons.filter { $0.title == "打开设置" }.count == Permiss
 let recheckButton = guideButtons.first { $0.title == "重新检查" }!
 let restartButton = guideButtons.first { $0.title == "重启复查…" }!
 precondition(guideButtons.contains { $0.title == "在访达中显示" })
+do {
+    let action = guideButtons.first { $0.identifier?.rawValue == Permissions.Pane.accessibility.rawValue }!
+    let row = action.superview!
+    precondition(action.toolTip?.hasSuffix("辅助功能") == true)
+    precondition(visibleLabels(row).contains("未开启"))
+    Permissions.previewAccessibility = true
+    precondition(Permissions.refreshIfVisible() && visibleLabels(row).contains("已允许"))
+    Permissions.previewAccessibility = false
+    recheckButton.performClick(nil)
+    precondition(visibleLabels(row).contains("未开启") && !visibleLabels(row).contains("访问受限"))
+}
 var observedAccess = [Bool]()
 Permissions.inputChecked = { observedAccess.append($0.canListen) }
 // A first request followed by a denial must not hide the repair action
@@ -862,30 +999,53 @@ precondition(!repairButton.isHidden && visibleLabels(privacy).contains { $0.cont
 precondition(visibleLabels(privacy).contains { $0.contains("复查可检测的权限") && $0.hasPrefix("已于") })
 Permissions.previewAccess = .init(policy: .granted, canListen: true)
 precondition(Permissions.refreshIfVisible() && observedAccess.last == true && restartButton.isHidden && repairButton.isHidden)
-precondition(visibleLabels(privacy).contains("已允许") && visibleLabels(privacy).contains("系统中查看"))
+precondition(visibleLabels(privacy).contains("已允许") && visibleLabels(privacy).contains("按文件夹"))
+let diskCheck = guideButtons.first { $0.identifier?.rawValue == "diskConfirmation" }!
+precondition(diskCheck.state == .off && diskCheck.title == "我已开启")
+precondition(diskCheck.toolTip?.contains("不更改系统权限") == true)
+let checksBeforeDiskNote = observedAccess.count
+diskCheck.performClick(nil)
+precondition(observedAccess.count == checksBeforeDiskNote)
+precondition(diskCheck.state == .on && diskCheck.title == "已确认")
+precondition(Permissions.refreshIfVisible() && visibleLabels(privacy).contains("已覆盖"))
+precondition(visibleLabels(privacy).filter { $0.contains("手动确认") }.count >= 2)
+privacy.layoutSubtreeIfNeeded()
+let diskSettings = guideButtons.first { $0.identifier?.rawValue == Permissions.Pane.disk.rawValue }!
+precondition(diskCheck.visibleRect.width >= 60 && diskCheck.visibleRect.height >= 12)
+precondition(diskCheck.convert(diskCheck.bounds, to:privacy).maxX <= diskSettings.convert(diskSettings.bounds, to:privacy).minX)
+let coveredPreview = privacy.bitmapImageRepForCachingDisplay(in:privacy.bounds)!
+privacy.cacheDisplay(in:privacy.bounds,to:coveredPreview)
+try coveredPreview.previewPNG().write(to:URL(fileURLWithPath:"mac-permissions-covered.png"))
+diskCheck.performClick(nil)
+precondition(diskCheck.state == .off && visibleLabels(privacy).contains("按文件夹"))
 Permissions.previewAccess = .init(policy: .granted, canListen: false)
 recheckButton.performClick(nil)
-precondition(observedAccess.last == false && !restartButton.isHidden && visibleLabels(privacy).contains("已授权"))
+precondition(observedAccess.last == false && !restartButton.isHidden && visibleLabels(privacy).contains("待复查"))
 Permissions.probeFinished("鼠标 1 · 键盘 2 已就绪")
 precondition(visibleLabels(privacy).contains("键鼠复测 · 鼠标 1 · 键盘 2 已就绪"))
 recheckButton.performClick(nil)
 Permissions.inputChecked = nil
-for (dark, policy, canListen, filename) in [
-    (false, Permissions.InputAccess.Policy.granted, false, "mac-permissions.png"),
-    (true, .granted, false, "mac-permissions-dark.png"),
-    (false, .denied, false, "mac-permissions-inactive.png"),
-    (true, .denied, true, "mac-permissions-listening.png"),
-    (true, .granted, true, "mac-permissions-allowed.png")
+for (dark, policy, canListen, accessibility, filename) in [
+    (false, Permissions.InputAccess.Policy.granted, false, false, "mac-permissions.png"),
+    (true, .granted, false, false, "mac-permissions-dark.png"),
+    (false, .denied, false, false, "mac-permissions-inactive.png"),
+    (true, .denied, true, true, "mac-permissions-listening.png"),
+    (true, .granted, true, true, "mac-permissions-allowed.png")
 ] {
     Permissions.previewAccess = .init(policy: policy, canListen: canListen)
-    precondition(Permissions.refreshIfVisible() && restartButton.isHidden == canListen)
+    Permissions.previewAccessibility = accessibility
+    precondition(Permissions.refreshIfVisible() && restartButton.isHidden == (policy == .granted && canListen))
     app.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
     checkSettingsWindow(guide)
     checkSettingsColor(NSColor(cgColor:privacy.layer!.backgroundColor!),0x222429)
     privacy.layoutSubtreeIfNeeded()
     guide.displayIfNeeded()
     let headings = visibleLabels(privacy)
-    precondition(Permissions.Pane.allCases.allSatisfy { headings.contains($0.title) && headings.contains($0.detail) })
+    precondition(Permissions.Pane.allCases.allSatisfy {
+        headings.contains($0.title) && headings.contains($0 == .input ? Permissions.previewAccess.detail : $0.detail)
+    })
+    precondition(headings.contains(Permissions.previewAccess.state.rawValue))
+    precondition(headings.contains(accessibility ? "已允许" : "未开启"))
     precondition(privacy.bounds.width >= 510 && privacy.bounds.height > 380 && privacy.bounds.height < 560)
     for pane in Permissions.Pane.allCases {
         let action = guideButtons.first { $0.identifier?.rawValue == pane.rawValue }!
@@ -904,6 +1064,7 @@ for (dark, policy, canListen, filename) in [
     privacy.cacheDisplay(in: privacy.bounds, to: guidePreview)
     try guidePreview.previewPNG().write(to: URL(fileURLWithPath: filename))
 }
+Permissions.previewAccessibility = false
 guideButtons.first { $0.title == "完成" }!.performClick(nil)
 precondition(!guide.isVisible && !Permissions.reopenIfVisible() && !Permissions.refreshIfVisible())
 do {
@@ -918,12 +1079,38 @@ do {
     checkSettingsWindow(guide)
     precondition(guide.isVisible && guide.contentView === privacy)
     precondition(history.takeFailure(.files))
+    diskCheck.performClick(nil)
+    precondition(visibleLabels(privacy).contains("已覆盖"))
     Permissions.report(.files, using: history)
+    precondition(visibleLabels(privacy).contains("访问受限") && !visibleLabels(privacy).contains("已覆盖"))
+    precondition(visibleLabels(privacy).contains { $0.contains("上次访问文件被拒") })
+    diskCheck.performClick(nil)
     precondition(visibleLabels(privacy).contains("访问受限"))
+    // An actual device denial adds context without masking key-listening
+    // changes between two failures or suppressing a non-destructive restart.
+    Permissions.previewAccess = .init(policy:.denied, canListen:false)
+    Permissions.inputAccessDenied("K380 访问受限", testing:false, using:history)
+    precondition(visibleLabels(privacy).contains("未切换 · K380 访问受限"))
+    precondition(visibleLabels(privacy).contains { $0.contains("上次访问键鼠受限") })
+    privacy.layoutSubtreeIfNeeded()
+    let deniedPreview = privacy.bitmapImageRepForCachingDisplay(in:privacy.bounds)!
+    privacy.cacheDisplay(in:privacy.bounds,to:deniedPreview)
+    try deniedPreview.previewPNG().write(to:URL(fileURLWithPath:"mac-permissions-device.png"))
+    Permissions.previewAccess = .init(policy:.denied, canListen:true)
+    Permissions.inputAccessDenied("K380 访问受限", testing:true, using:history)
+    precondition(visibleLabels(privacy).contains("设备检测 · K380 访问受限"))
+    precondition(visibleLabels(privacy).contains("部分可用") && !restartButton.isHidden && !repairButton.isHidden)
+    Permissions.previewAccess = .init(policy:.granted, canListen:true)
+    precondition(Permissions.refreshIfVisible() && restartButton.isHidden && repairButton.isHidden)
+    precondition(visibleLabels(privacy).contains("输入监控已授权，请复查键鼠通道。"))
+    precondition(!visibleLabels(privacy).contains { $0.contains("上次访问键鼠受限") })
     guide.close()
     Permissions.presentWelcome(installed: true, using: history)
     Permissions.report(.files, using: history)
     precondition(!guide.isVisible)
+    Permissions.showGuide()
+    precondition(visibleLabels(privacy).contains { $0.contains("上次访问文件被拒") })
+    guide.close()
 }
 app.appearance = originalAppearance
 print("Fixed dark settings and permission panel in both host appearances, refresh, reopen and dismissal passed.")

@@ -291,7 +291,7 @@ struct HubAnchor {
     }
     func hit(_ point: NSPoint, mode: HubHover, size: HubTriggerSize = .standard) -> Bool {
         guard mode != .off, point.x >= frame.minX, point.x < frame.maxX,
-              point.y > frame.minY, point.y <= frame.maxY else { return false }
+              point.y > frame.minY, point.y <= frame.maxY+0.5 else { return false }
         if mode == .notch && camera == nil { return false }
         // The physical notch remains usable even on the smallest setting.
         // Widen only the strip at the top so menu items below stay reachable.
@@ -1164,14 +1164,28 @@ final class HubFrameClock: NSObject {
     deinit { invalidate?() }
 }
 
+// The entire configured strip belongs to the toolbar, including the
+// outermost pixel. Movement within one strip never restarts the delay.
+struct HubTriggerDwell {
+    enum Action { case open, schedule, wait }
+    private(set) var frame: NSRect?
+    mutating func sample(in screen:NSRect, dragging:Bool, dwelled:Bool) -> Action {
+        if dragging { return .open }
+        let start = frame != screen
+        frame = screen
+        if start { return .schedule }
+        return dwelled ? .open : .wait
+    }
+}
+
 // The wings precede the drop. Text arrives after the cutout has cleared
 // it. Exit uses the same curves in reverse, so a mid-motion click is safe.
 enum HubMotion {
     static let hoverDelay: TimeInterval = 0.065
     static let leaveDelay = TimeInterval(MI_HUB_LEAVE_MS) / 1000
     static let interactive: CGFloat = 0.95
-    static let openDuration: TimeInterval = 0.210
-    static let closeDuration: TimeInterval = 0.140
+    static let openDuration: TimeInterval = 0.245
+    static let closeDuration: TimeInterval = 0.165
     static let resizeDuration: TimeInterval = 0.165
     static func boardWidth(from start: Double, to end: Double, at t: CGFloat) -> Double {
         // Even widths keep the centre fixed and the sockets pixel-aligned.
@@ -1209,7 +1223,7 @@ enum HubMotion {
         // Let the wings pick up speed over the first few refreshes. A
         // plain cubic ease-out covered 7% of their travel on the first tick.
         let p = min(1,max(0,t/0.83)), q = 1-p
-        return 1-q*q*q*q*(1+3*p)
+        return 1-q*q*q*q*(1+4*p)
     }
     static func settle(_ t: CGFloat) -> CGFloat {
         let p = min(1, max(0,t))-1
@@ -1218,15 +1232,98 @@ enum HubMotion {
     static func depth(_ t: CGFloat) -> CGFloat {
         // Ease into the downward motion after the horizontal lead, retaining
         // a small settling movement at the bottom.
-        let p = min(1,max(0, (t-0.09)/0.91))
-        return 1+(settle(p)-1)*(1+2*p*(1-p))
+        let p = min(1,max(0, (t-0.09)/0.91)), q = 1-p
+        return 1-q*q*q*q*(1+4*p-11*p*p)
     }
     static func lift(_ t: CGFloat) -> CGFloat {
         phase(t, from:0, to:0.36) * (1-phase(t, from:0.36, to:1))
     }
 }
 
-private final class HubPanel: NSPanel {
+// The level and the two travelling waves keep their momentum between wheel
+// events. Solve in elapsed time so a trackpad can update faster than the screen.
+struct HubVolumeMotion {
+    static let duration: TimeInterval = 0.70
+
+    private struct Spring {
+        var value: CGFloat = 0
+        var velocity: CGFloat = 0
+
+        // Exact critically damped step, including a nonzero initial velocity.
+        mutating func advance(_ dt: CGFloat, toward target: CGFloat, rate: CGFloat) {
+            let gap = value - target
+            let travel = (velocity + rate * gap) * dt
+            let decay = exp(-rate * dt)
+            value = target + (gap + travel) * decay
+            velocity = (velocity - rate * travel) * decay
+        }
+    }
+
+    private var level: Spring
+    private var rising = Spring(), falling = Spring()
+    private var target: CGFloat
+    private var time: TimeInterval = 0
+    private var end: TimeInterval = 0
+    private var phase: CGFloat = 0
+
+    init(_ fill: CGFloat) {
+        level = Spring(value:fill)
+        target = fill
+    }
+
+    var fill: CGFloat { level.value }
+    var isFlat: Bool { rising.value + falling.value <= 0.08 }
+
+    mutating func move(to next: CGFloat, at now: TimeInterval) {
+        advance(to:now)
+        let delta = next - target
+        guard delta != 0 else { return }
+        // Only add velocity. Reversing leaves both the waterline and its
+        // previous wake intact while the new wave builds in the other direction.
+        let impulse = min(90,abs(delta)*840)
+        if delta > 0 { rising.velocity = min(120,rising.velocity + impulse) }
+        else { falling.velocity = min(120,falling.velocity + impulse) }
+        target = next
+        end = now + Self.duration
+    }
+
+    mutating func advance(to now: TimeInterval) {
+        // The display link can have sampled a little ahead of an input event.
+        guard now > time else { return }
+        if now >= end {
+            self = Self(target)
+        } else {
+            let dt = CGFloat(now - time)
+            level.advance(dt,toward:target,rate:36)
+            rising.advance(dt,toward:0,rate:11)
+            falling.advance(dt,toward:0,rate:11)
+            phase += 12.5 * dt
+        }
+        time = now
+    }
+
+    // Each spatial component has zero mean. Scale the whole profile near
+    // empty/full so neither edge is chopped off or changes the perceived level.
+    func offset(at x: CGFloat, height: CGFloat, behind: Bool = false) -> CGFloat {
+        let total = rising.value + falling.value
+        guard !isFlat else { return 0 }
+        let depth = min(fill,1-fill) * height
+        // A late notch must not bring a nearly faded ripple back to life.
+        let fade = HubMotion.phase(total,from:0.08,to:0.24)
+        let amplitude = min(3.3,depth * 0.68) * tanh(total/3.3) * fade
+        let angle = 2 * CGFloat.pi * x
+        let p = phase - (behind ? 1.1 : 0)
+        func wave(_ t:CGFloat) -> CGFloat {
+            sin(angle - t) + 0.24 * cos(2*angle + 1.55*t)
+        }
+        let tilt = 0.18 * (rising.value - falling.value) * cos(angle/2)
+        let profile = rising.value * wave(p) + falling.value * wave(-p) + tilt
+        return amplitude * (behind ? 0.72 : 1) * profile / total
+    }
+}
+
+final class HubPanel: NSPanel {
+    private let material = NSVisualEffectView()
     private var hintPanel: NSPanel?
     private var lastHint: String?
     override var canBecomeMain: Bool { false }
@@ -1250,15 +1347,46 @@ private final class HubPanel: NSPanel {
         // controls so the mask never cuts off the external shadow.
         let host = NSView(frame: surface.frame)
         host.wantsLayer = true
-        let material = NSVisualEffectView(frame: host.bounds)
+        material.frame = host.bounds
         material.material = .hudWindow
         material.blendingMode = .behindWindow
         material.state = .active
         host.addSubview(material)
-        host.addSubview(surface)
         contentView = host
-        surface.backdrop = material
         setFrame(frame, display: false)
+        mount(surface)
+    }
+
+    // Reuse only the empty window and blur view. A fresh surface owns
+    // all file references, targets, shortcuts and hover state on each show.
+    func mount(_ surface: HubSurface) {
+        material.frame = surface.frame
+        contentView?.addSubview(surface)
+        surface.backdrop = material
+    }
+    func detach(_ surface:HubSurface) {
+        surface.stopAnimations()
+        orderOut(nil)
+        makeFirstResponder(nil)
+        initialFirstResponder = nil
+        updateHint(nil)
+        hintPanel?.close()
+        hintPanel = nil
+        surface.removeFromSuperview()
+        material.maskImage = nil
+        material.isHidden = true
+    }
+
+    // Prime AppKit's window, symbol and text caches without ordering a
+    // window on screen or touching the clipboard, shelf or event monitors.
+    static func prepared(for anchor:HubAnchor, model:HubDisplayModel) -> HubPanel {
+        let blank = HubSurface(anchor:anchor)
+        blank.progress = 0
+        let panel = HubPanel(surface:blank,frame:anchor.window)
+        blank.snapshot = HubSnapshot(model:model)
+        blank.prepareReveal()
+        panel.detach(blank)
+        return panel
     }
 
     // On a display without a notch there is no blank camera row for hints.
@@ -1376,8 +1504,8 @@ final class HubSurface: NSView, NSDraggingSource {
     private var volumeTimer: Timer?
     private var volumeGesture: Bool?
     private var volumeRemainder: CGFloat = 0
-    private var volumeRipple: CGFloat = 0
-    private(set) var volumeFill: CGFloat?
+    private var volumeMotion: HubVolumeMotion?
+    var volumeFill: CGFloat? { volumeMotion?.fill }
     var onVoiceVolume: ((Int) -> Void)?
     private var ports = [HubPort]()
     private var monitorKey = ""
@@ -1427,11 +1555,12 @@ final class HubSurface: NSView, NSDraggingSource {
             if oldValue.voiceVolume != snapshot.voiceVolume {
                 // A settings slider and the wheel can update the same value.
                 // Keep a visible level in sync without opening it from Settings.
-                if let start = volumeFill {
-                    let target = CGFloat(snapshot.voiceVolume)/100
-                    animate(.volume,for:0.34) { [weak self] t in
-                        self?.volumeFill = start + (target-start)*HubMotion.easeOut(min(1,t*2.5))
-                        self?.volumeRipple = sin(t*2*CGFloat.pi)*(1-t)*2.4
+                if volumeMotion != nil {
+                    let start = CACurrentMediaTime()
+                    let duration = HubVolumeMotion.duration
+                    volumeMotion?.move(to:CGFloat(snapshot.voiceVolume)/100,at:start)
+                    animate(.volume,for:duration) { [weak self] t in
+                        self?.volumeMotion?.advance(to:start + Double(t) * duration)
                     }
                 }
                 needsDisplay = true
@@ -1450,7 +1579,7 @@ final class HubSurface: NSView, NSDraggingSource {
                 oldValue.clipStatus != snapshot.clipStatus || oldValue.currentClip != snapshot.currentClip
             if sourcesChanged || shelfChanged || linkChanged || voiceChanged || warningExpired ||
                 reducedTransparency != NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency {
-                revealImages.removeAll()
+                discardReveal()
                 needsDisplay = true
             }
         }
@@ -1461,7 +1590,7 @@ final class HubSurface: NSView, NSDraggingSource {
     var message: String? {
         didSet {
             if message != oldValue {
-                revealImages.removeAll()
+                discardReveal()
                 needsDisplay = true
             }
         }
@@ -1473,10 +1602,12 @@ final class HubSurface: NSView, NSDraggingSource {
             let interactive = progress >= HubMotion.interactive
             if interactive != (oldValue >= HubMotion.interactive) {
                 if !interactive { hideVolume() }
-                revealImages.removeAll()
-                updateMask()
+                if interactive || revealStage == nil {
+                    discardReveal()
+                    updateMask()
+                }
             }
-            needsDisplay = true
+            if revealStage == nil { needsDisplay = true }
         }
     }
     override var isFlipped: Bool { true }
@@ -1550,7 +1681,7 @@ final class HubSurface: NSView, NSDraggingSource {
         bounds = anchor.canvas
         backdrop?.frame = frame
         backdrop?.maskImage = nil
-        revealImages.removeAll()
+        discardReveal()
         outline = nil
         updateMask()
         if pointer != nil, let window, window.isVisible {
@@ -1589,7 +1720,7 @@ final class HubSurface: NSView, NSDraggingSource {
             if t >= 1 { transitions[track] = nil }
             step.update(t)
         }
-        needsDisplay = true
+        if revealStage == nil { needsDisplay = true }
         if transitions.isEmpty { clock.stop() }
     }
     fileprivate func stopAnimations() {
@@ -1597,15 +1728,24 @@ final class HubSurface: NSView, NSDraggingSource {
         snapTimer = nil
         hideVolume()
         transitions.removeAll()
-        revealImages.removeAll()
+        discardReveal()
         clock.stop()
     }
     fileprivate func reveal(_ open: Bool, finished: @escaping () -> Void) {
         let start = progress, end: CGFloat = open ? 1 : 0
-        animate(.reveal, for:HubMotion.duration(from:start,to:end)) { [weak self] fraction in
+        let duration = HubMotion.duration(from:start,to:end)
+        if #available(macOS 14, *), window?.isVisible == true, g.motion, duration > 0,
+           !isDragging, !resizing {
+            compositeReveal(from:start,to:end,duration:duration)
+        }
+        animate(.reveal, for:duration) { [weak self] fraction in
             guard let self else { return }
             self.progress = fraction >= 1 ? end : start+(end-start)*HubMotion.travel(fraction,opening:open)
-            if fraction >= 1 { finished() }
+            if fraction >= 1 {
+                self.discardReveal()
+                self.updateMask()
+                finished()
+            }
         }
     }
 
@@ -2009,7 +2149,7 @@ final class HubSurface: NSView, NSDraggingSource {
         if (next == 0 && volumeRemainder < 0) || (next == 100 && volumeRemainder > 0) {
             volumeRemainder = 0
         }
-        if volumeFill == nil { volumeFill = CGFloat(old)/100; needsDisplay = true }
+        if volumeMotion == nil { volumeMotion = HubVolumeMotion(CGFloat(old)/100); needsDisplay = true }
         if old != next {
             snapshot.voiceVolume = next
             onVoiceVolume?(next)
@@ -2021,12 +2161,11 @@ final class HubSurface: NSView, NSDraggingSource {
     }
 
     private func hideVolume() {
-        guard volumeFill != nil else { return }
+        guard volumeMotion != nil else { return }
         volumeTimer?.invalidate()
         volumeTimer = nil
-        volumeFill = nil
+        volumeMotion = nil
         volumeRemainder = 0
-        volumeRipple = 0
         transitions[.volume] = nil
         if transitions.isEmpty { clock.stop() }
         needsDisplay = true
@@ -2173,6 +2312,11 @@ final class HubSurface: NSView, NSDraggingSource {
     private var outline: NSBezierPath?
     private func silhouette() -> NSBezierPath {
         if let outline { return outline }
+        let path = silhouette(at:progress)
+        outline = path
+        return path
+    }
+    private func silhouette(at progress:CGFloat) -> NSBezierPath {
         let w = min(bounds.width, (camera?.width ?? 145)+20)
         let h = camera?.height ?? 5
         let open = progress >= HubMotion.interactive ? 1 : progress
@@ -2200,7 +2344,6 @@ final class HubSurface: NSView, NSDraggingSource {
                    controlPoint1: NSPoint(x: right-shoulder, y: 0.36*shoulder),
                    controlPoint2: NSPoint(x: right-0.64*shoulder, y: 0))
         path.close()
-        outline = path
         return path
     }
 
@@ -2235,6 +2378,7 @@ final class HubSurface: NSView, NSDraggingSource {
             updateMask()
         }
         NSGraphicsContext.current?.cgContext.clear(bounds)
+        if revealStage != nil { return }
         let path = silhouette()
         let open = progress, bottom = path.bounds.maxY
         NSGraphicsContext.saveGraphicsState()
@@ -2268,9 +2412,104 @@ final class HubSurface: NSView, NSDraggingSource {
 
     private enum RevealGroup { case header, body }
     private var revealImages: [RevealGroup:NSImage] = [:]
+    private var revealStage: CALayer?
+    private func discardReveal() {
+        revealImages.removeAll()
+        if let stage = revealStage {
+            stage.removeFromSuperlayer()
+            revealStage = nil
+            needsDisplay = true
+        }
+    }
+
+    // The two bitmaps stay at native resolution. Let the compositor
+    // interpolate the cutout, shadow and translations between samples,
+    // independently of AppKit's drawing cadence on mixed-refresh desktops.
+    @available(macOS 14, *)
+    private func compositeReveal(from start:CGFloat, to end:CGFloat, duration:TimeInterval) {
+        guard window is HubPanel, let host = superview, !host.isFlipped,
+              let parent = host.layer, bounds.size.width > 0 else { return }
+        if revealImages[.body] == nil { revealImages[.body] = snapshotGroup(.body) { drawOverview() } }
+        if revealImages[.header] == nil { revealImages[.header] = snapshotGroup(.header) { drawHeader() } }
+        guard let body = revealImages[.body], let header = revealImages[.header],
+              let bodyImage = (body.representations.first as? NSBitmapImageRep)?.cgImage,
+              let headerImage = (header.representations.first as? NSBitmapImageRep)?.cgImage else { return }
+
+        let count = max(2,Int(ceil(duration*180)))
+        let samples = (0...count).map { i in
+            start + (end-start)*HubMotion.travel(CGFloat(i)/CGFloat(count),opening:end > start)
+        }
+        let paths = samples.map { silhouette(at:$0).cgPath }
+        let rate = Float(window?.screen?.maximumFramesPerSecond ?? 0)
+        func keyframes(_ layer:CALayer, _ key:String, _ values:[Any]) {
+            let animation = CAKeyframeAnimation(keyPath:key)
+            animation.values = values
+            animation.duration = duration
+            animation.fillMode = .both
+            animation.isRemovedOnCompletion = false
+            if rate > 60 && !ProcessInfo.processInfo.isLowPowerModeEnabled &&
+                ProcessInfo.processInfo.thermalState.rawValue < ProcessInfo.ThermalState.serious.rawValue {
+                animation.preferredFrameRateRange = CAFrameRateRange(minimum:60,maximum:rate,preferred:rate)
+            }
+            layer.add(animation,forKey:key)
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        let stage = CALayer()
+        stage.isGeometryFlipped = true
+        stage.frame = frame
+        stage.bounds = bounds
+        let shell = CAShapeLayer()
+        shell.frame = bounds
+        shell.fillColor = g.color(Glass.panelRGB).cgColor
+        shell.shadowColor = NSColor.black.cgColor
+        shell.shadowOpacity = 0.20
+        shell.shadowRadius = 3.5
+        shell.shadowOffset = CGSize(width:0,height:2)
+        stage.addSublayer(shell)
+        keyframes(shell,"path",paths)
+        keyframes(shell,"shadowPath",paths)
+        let clipped = CALayer()
+        clipped.frame = bounds
+        let mask = CAShapeLayer()
+        mask.frame = bounds
+        clipped.mask = mask
+        stage.addSublayer(clipped)
+        keyframes(mask,"path",paths)
+        if let camera {
+            let lip = CAGradientLayer()
+            lip.frame = bounds
+            lip.colors = [g.color(0x030405).cgColor,g.color(0x030405,0).cgColor]
+            lip.startPoint = CGPoint(x:0.5,y:(camera.height-4)/bounds.height)
+            lip.endPoint = CGPoint(x:0.5,y:(camera.height+42)/bounds.height)
+            clipped.addSublayer(lip)
+        }
+        func place(_ image:CGImage, size:CGSize, begin:CGFloat, finish:CGFloat, lift:CGFloat) {
+            let strip = CALayer()
+            strip.frame = CGRect(origin:.zero,size:size)
+            strip.contents = image
+            clipped.addSublayer(strip)
+            let alpha = samples.map { HubMotion.phase($0,from:begin,to:finish) }
+            keyframes(strip,"opacity",alpha)
+            keyframes(strip,"position.y",alpha.map { size.height/2-lift*(1-$0) })
+        }
+        place(bodyImage,size:body.size,begin:0.30,finish:0.92,lift:9)
+        place(headerImage,size:header.size,begin:0.50,finish:0.84,lift:3)
+        revealStage?.removeFromSuperlayer()
+        revealStage = stage
+        parent.addSublayer(stage)
+        backdrop?.isHidden = true
+        needsDisplay = true
+    }
 
     #if HUB_PREVIEW
     var previewRevealImages: [NSImage] { [RevealGroup.body,.header].compactMap { revealImages[$0] } }
+    @available(macOS 14, *)
+    func previewComposite(to end:CGFloat) -> CALayer? {
+        compositeReveal(from:progress,to:end,duration:HubMotion.duration(from:progress,to:end))
+        return revealStage
+    }
     #endif
 
     // Warm file icons and text before starting the clock. Resolving even
@@ -2287,7 +2526,7 @@ final class HubSurface: NSView, NSDraggingSource {
 
     override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
-        revealImages.removeAll()
+        discardReveal()
         needsDisplay = true
     }
 
@@ -2739,9 +2978,9 @@ final class HubSurface: NSView, NSDraggingSource {
         drawBoard(rect)
         let tile = HubRail.key(rect,index:0,count:1)
         let on = snapshot.voiceEnabled
-        if let fill = volumeFill {
+        if let motion = volumeMotion {
             target(tile,.voice,hint:on ? "播报音量" : "播报音量 · 播报已关闭")
-            drawVolume(tile,fill:fill)
+            drawVolume(tile,motion:motion)
             return
         }
         let action = (on ? "关闭" : "开启") + "智能体语音播报"
@@ -2757,7 +2996,7 @@ final class HubSurface: NSView, NSDraggingSource {
         lamp(tile,g.color(color),level:level,width:HubRail.lampWidth*0.5*(1+level))
     }
 
-    private func drawVolume(_ tile:NSRect, fill:CGFloat) {
+    private func drawVolume(_ tile:NSRect, motion:HubVolumeMotion) {
         NSGraphicsContext.saveGraphicsState()
         defer { NSGraphicsContext.restoreGraphicsState() }
         let tank = tile.insetBy(dx:0.5,dy:0.5)
@@ -2767,28 +3006,46 @@ final class HubSurface: NSView, NSDraggingSource {
         let size = text.size(withAttributes:[.font:font])
         let origin = NSPoint(x:tile.midX-size.width/2,y:tile.midY-size.height/2)
         func number(_ color:NSColor) { text.draw(at:origin,withAttributes:[.font:font,.foregroundColor:color]) }
+        let fill = motion.fill
+        let y = tank.maxY-tank.height*fill
+        func surface(behind:Bool) -> NSBezierPath {
+            let path = NSBezierPath()
+            path.move(to:NSPoint(x:tank.minX,y:y + motion.offset(at:0,height:tank.height,behind:behind)))
+            if motion.isFlat {
+                path.line(to:NSPoint(x:tank.maxX,y:y))
+            } else {
+                for i in 1...32 {
+                    let u = CGFloat(i)/32
+                    let dy = motion.offset(at:u,height:tank.height,behind:behind)
+                    path.line(to:NSPoint(x:tank.minX+tank.width*u,y:y+dy))
+                }
+            }
+            return path
+        }
+        func water(below edge:NSBezierPath) -> NSBezierPath {
+            let path = NSBezierPath()
+            path.append(edge)
+            path.line(to:NSPoint(x:tank.maxX,y:tank.maxY))
+            path.line(to:NSPoint(x:tank.minX,y:tank.maxY))
+            path.close()
+            return path
+        }
+        if !motion.isFlat {
+            g.color(0x64d8c4,0.27).setFill()
+            water(below:surface(behind:true)).fill()
+        }
         number(g.color(0xecfff9))
         guard fill > 0 else { return }
-        let y = tank.maxY-tank.height*fill
-        let amplitude = min(1,(1-fill)*14,fill*14)
-        let crest = (1.25+volumeRipple)*amplitude
-        let surface = NSBezierPath()
-        surface.move(to:NSPoint(x:tank.minX,y:y))
-        surface.curve(to:NSPoint(x:tank.maxX,y:y),
-                      controlPoint1:NSPoint(x:tank.minX+13,y:y-crest*3),
-                      controlPoint2:NSPoint(x:tank.maxX-13,y:y+crest*3))
-        let water = NSBezierPath()
-        water.append(surface)
-        water.line(to:NSPoint(x:tank.maxX,y:tank.maxY))
-        water.line(to:NSPoint(x:tank.minX,y:tank.maxY))
-        water.close()
-        water.addClip()
-        NSGradient(starting:g.color(0x85edcc),ending:g.color(0x45c6aa))?.draw(
-            from:NSPoint(x:tank.midX,y:y-3),to:NSPoint(x:tank.midX,y:tank.maxY),options:.drawsBeforeStartingLocation)
+        let edge = surface(behind:false)
+        water(below:edge).addClip()
+        NSGradient(starting:g.color(0x88efd1),ending:g.color(0x36bea9))?.draw(
+            from:NSPoint(x:tank.midX,y:y-2),to:NSPoint(x:tank.midX,y:tank.maxY),options:.drawsBeforeStartingLocation)
         if fill < 1 {
-            surface.lineWidth = 1.8
-            g.color(0xe0fff6,0.62).setStroke()
-            surface.stroke()
+            edge.lineWidth = 1.6
+            edge.lineJoinStyle = .round
+            let rim = min(1,(1-fill)*tank.height)
+            g.color(0xe0fff6,0.64 * rim).setStroke()
+            edge.stroke()
         }
         // Paint the same glyphs through the water mask for contrast
         // even when the surface passes through the middle of a digit.
@@ -2933,11 +3190,13 @@ final class DesktopHub {
     private var targets = [HubTriggerScreen]()
     private(set) var triggerScreens = [HubTriggerScreen]()
     private var panel: HubPanel?
+    private var sparePanel: HubPanel?
+    private var warmup: DispatchWorkItem?
     private var surface: HubSurface?
     private var globalEvent: Any?
     private var localEvent: Any?
     private var hoverActivated = false
-    private var lastTrigger: NSRect?
+    private var hoverDwell = HubTriggerDwell()
     private var exitedAt: TimeInterval?
     private var suppressUntilLeave = false
     private var closing = false
@@ -2965,9 +3224,20 @@ final class DesktopHub {
         // Display-input hints are advisory. An old peerActive value must
         // not suppress a real local pointer on an active extended display.
         handoff.panelBusy = { [weak self] in self?.panel != nil || self?.modal == true || self?.trackingStatusMenu == true }
+        handoff.toolbarContains = { [weak self] point in self?.hoverTarget(at:point) != nil }
         shelf.update()
         applyPreferences()
         handoff.start()
+        let task = DispatchWorkItem { [weak self] in
+            guard let self, self.panel == nil, self.sparePanel == nil,
+                  self.dwell == nil, !self.modal, !self.trackingStatusMenu,
+                  let screen = HubAnchor.screen(at:NSEvent.mouseLocation) ?? NSScreen.main else { return }
+            let model = self.display()
+            let anchor = HubAnchor(screen).configured(self.preferences.modules,inputCount:model.inputs.count)
+            self.sparePanel = HubPanel.prepared(for:anchor,model:model)
+        }
+        warmup = task
+        DispatchQueue.main.asyncAfter(deadline:.now()+1,execute:task)
     }
     // The first connection chooses an initial source. Once joined, edits
     // from any member flow through the shared per-field merge.
@@ -3169,9 +3439,13 @@ final class DesktopHub {
         RunLoop.main.add(timer, forMode: .common)
     }
     func stop() {
+        warmup?.cancel()
+        warmup = nil
         profileWatch?.invalidate()
         profileWatch = nil
         closeImmediately()
+        sparePanel?.close()
+        sparePanel = nil
         stopTriggers()
         handoff.stop()
         hotKey.stop()
@@ -3186,12 +3460,14 @@ final class DesktopHub {
     }
     func screensChanged() {
         closeImmediately()
+        sparePanel?.close()
+        sparePanel = nil
         configureTriggers()
     }
     private func cancelDwell() {
         dwell?.invalidate()
         dwell = nil
-        lastTrigger = nil
+        hoverDwell = HubTriggerDwell()
     }
     private func stopTriggers() {
         cancelDwell()
@@ -3326,28 +3602,32 @@ final class DesktopHub {
         }
     }
 
+    // Share the exact hit test with handoff, before either dwell timer
+    // fires. Even a just-dismissed strip is reserved until the pointer exits.
+    private func hoverTarget(at point:NSPoint) -> HubTriggerScreen? {
+        targets.first { $0.anchor.hit(point,mode:triggerMode,size:triggerSize) }
+    }
+
     private func checkTrigger(dwelled:Bool = false) {
         guard panel == nil && !modal && !trackingStatusMenu && NSApp.modalWindow == nil else { cancelDwell(); return }
         let point = NSEvent.mouseLocation
-        guard let screen = targets.first(where:{ $0.anchor.hit(point,mode:triggerMode,size:triggerSize) }),
-              screen.id == nil || screen.id != blockedID else {
-            if lastTrigger != nil { cancelDwell() }
+        // A remote input hint can suppress display of the panel, but must
+        // never turn its trigger into a hardware switch.
+        guard let screen = hoverTarget(at:point), screen.id == nil || screen.id != blockedID else {
+            if dwell != nil { cancelDwell() }
             suppressUntilLeave = false
             return
         }
         guard !suppressUntilLeave else { return }
-        if handoff.ownsTopEdge(point) {
-            cancelDwell()
-            return
-        }
         // Check the live location at the deadline, even if the pointer
         // stopped moving. A drag may enter immediately.
-        if NSEvent.pressedMouseButtons & 1 != 0 || (dwelled && lastTrigger == screen.anchor.frame) {
+        switch hoverDwell.sample(in:screen.anchor.frame,dragging:NSEvent.pressedMouseButtons & 1 != 0,dwelled:dwelled) {
+        case .wait: break
+        case .open:
             cancelDwell()
             show(on:screen.anchor, hover:true)
-        } else if lastTrigger != screen.anchor.frame {
-            cancelDwell()
-            lastTrigger = screen.anchor.frame
+        case .schedule:
+            dwell?.invalidate()
             let timer = Timer(fire:Date(timeIntervalSinceNow:HubMotion.hoverDelay), interval:0, repeats:false) {
                 [weak self] _ in self?.checkTrigger(dwelled:true)
             }
@@ -3367,7 +3647,7 @@ final class DesktopHub {
             hoverActivated = hover
             temporary = false
             exitedAt = nil
-            lastTrigger = nil
+            cancelDwell()
             if !hover { panel.makeKeyAndOrderFront(nil); panel.makeFirstResponder(surface) }
             refresh(model)
             animate(open:true)
@@ -3391,14 +3671,22 @@ final class DesktopHub {
             return added
         }
         surface.progress = 0
-        let panel = HubPanel(surface: surface, frame: anchor.window)
+        let panel: HubPanel
+        if let sparePanel {
+            panel = sparePanel
+            if panel.frame != anchor.window { panel.setFrame(anchor.window,display:false) }
+            panel.mount(surface)
+        } else {
+            panel = HubPanel(surface:surface,frame:anchor.window)
+        }
+        sparePanel = nil
         surface.bounds = anchor.canvas
         self.panel = panel
         self.surface = surface
         self.hoverActivated = hover
         self.temporary = false
         self.exitedAt = nil
-        self.lastTrigger = nil
+        cancelDwell()
         self.closing = false
         refresh(model)
         surface.prepareReveal()
@@ -3464,9 +3752,10 @@ final class DesktopHub {
         if let localEvent { NSEvent.removeMonitor(localEvent) }
         globalEvent = nil
         localEvent = nil
-        surface?.stopAnimations()
-        panel?.orderOut(nil)
-        panel?.close()
+        if let panel, let surface {
+            panel.detach(surface)
+            sparePanel = panel
+        }
         panel = nil
         surface = nil
         closing = false

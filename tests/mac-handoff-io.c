@@ -179,7 +179,17 @@ static void check(int send, int code, int writes) {
 
 static void edge(int product, int location, int code, int reads) {
     MIHandoffPointer source = {product, location};
+    // Every edge preflight must make the same source decision as the
+    // corresponding gesture, including a non-NULL unknown source.
+    MIHandoffResult probe = mi_handoff_route_from(1,2,2,1,MI_VERTICAL,MI_K380,MI_HANDOFF_PROBE,&source);
+    assert(probe.code == code && !fixture.changes && fixture.pairReads == reads);
+    assert(!liveRefs && !keyboard.opened && !receiver.opened);
+    assert(!keyboard.scheduled && !receiver.scheduled);
+    int checks = fixture.otherChecks;
+    fixture.otherChecks = fixture.pairReads = 0;
     MIHandoffResult r = mi_handoff_route_from(1,2,2,1,MI_VERTICAL,MI_K380,MI_HANDOFF_SEND,&source);
+    assert(probe.mouse_host == r.mouse_host && probe.keyboard_host == r.keyboard_host);
+    assert(fixture.otherChecks == checks);
     assert(r.code == code && fixture.changes == (code == MI_HANDOFF_OK ? 2 : 0));
     assert(fixture.pairReads == reads);
     assert(!liveRefs && !keyboard.opened && !receiver.opened);
@@ -250,7 +260,19 @@ static void test_edges(void) {
     both(); attached[attachedCount++] = &bt; edge(0xc52b,0x1234,MI_HANDOFF_OK,6);
     both(); keyboard.openError = kIOReturnNotPermitted;
     edge(0xc52b,0x1234,MI_HANDOFF_PERMISSION,6);
+    // Input Monitoring denied: no motion source, readable Vertical on
+    // channel 1, protected K380. Never send a mouse-only handoff.
+    both(); keyboard.openError = kIOReturnNotPermitted;
+    MIHandoffPointer unknown = {0};
+    MIHandoffResult blocked = mi_handoff_route_from(1,2,2,1,MI_VERTICAL,MI_K380,MI_HANDOFF_SEND,&unknown);
+    assert(blocked.code == MI_HANDOFF_PERMISSION && blocked.mouse_host == 1 && !blocked.keyboard_host);
+    assert(!fixture.changes && !liveRefs && !keyboard.opened && !receiver.opened);
+    // Grant recovery is probe-only. A later, new gesture may switch.
+    both(); check(MI_HANDOFF_PROBE,MI_HANDOFF_OK,0);
+    both(); edge(0xc52b,0x1234,MI_HANDOFF_OK,6);
     // Direct shortcuts and manual checks are not edge gestures.
+    both(); fixture.sharedReceiver = true; check(MI_HANDOFF_PROBE,MI_HANDOFF_OK,0);
+    assert(!fixture.otherChecks);
     both(); fixture.sharedReceiver = true; check(MI_HANDOFF_SEND,MI_HANDOFF_OK,2);
     assert(!fixture.otherChecks);
     both(); fixture.otherOnly = true;
@@ -258,8 +280,51 @@ static void test_edges(void) {
     assert(r.code == MI_HANDOFF_OTHER_MOUSE && !fixture.changes && !liveRefs);
 }
 
+typedef struct { int allow, calls; } EdgeConfirmation;
+
+static int confirm_edge(void *context) {
+    EdgeConfirmation *confirmation = context;
+    assert(confirmation && !confirmation->calls && !fixture.changes);
+    assert(fixture.pairReads == 6 && fixture.queries[1][0] == 2);
+    assert(tickNS >= fixture.mouseWakeNS);
+    ++confirmation->calls;
+    return confirmation->allow;
+}
+
+static void guarded(int operation, int allow, int code, int calls, int writes) {
+    MIHandoffPointer source = {0xc52b, 0x1234};
+    EdgeConfirmation confirmation = {allow, 0};
+    MIHandoffResult r = mi_handoff_route_guarded(1,2,2,1,MI_VERTICAL,MI_K380,operation,
+                                                  &source,confirm_edge,&confirmation);
+    assert(r.code == code && confirmation.calls == calls && fixture.changes == writes);
+    if (calls) assert(r.mouse_host == 1 && r.keyboard_host == 2);
+    assert(!liveRefs && !keyboard.opened && !receiver.opened);
+    assert(!keyboard.scheduled && !receiver.scheduled);
+}
+
+static void test_confirmation(void) {
+    // During slow receiver wake-up the edge may become occupied. Only the
+    // final confirmation may authorize the pair of ChangeHost requests.
+    both(); fixture.mouseWakeNS = 1100000000;
+    guarded(MI_HANDOFF_SEND,0,MI_HANDOFF_CANCELLED,1,0);
+    both(); guarded(MI_HANDOFF_SEND,1,MI_HANDOFF_OK,1,2);
+    both(); fixture.failedDevice = 1; fixture.switchError = kIOReturnNotAttached;
+    guarded(MI_HANDOFF_SEND,1,MI_HANDOFF_FAILED,1,1);
+    both(); fixture.failedDevice = 2; fixture.switchError = kIOReturnNotAttached;
+    guarded(MI_HANDOFF_SEND,1,MI_HANDOFF_PARTIAL,1,2);
+    // A probe or failed preflight never requests confirmation.
+    both(); guarded(MI_HANDOFF_PROBE,0,MI_HANDOFF_OK,0,0);
+    both(); fixture.sharedReceiver = true;
+    guarded(MI_HANDOFF_SEND,1,MI_HANDOFF_OTHER_MOUSE,0,0);
+    both(); keyboard.openError = kIOReturnNotPermitted;
+    guarded(MI_HANDOFF_SEND,1,MI_HANDOFF_PERMISSION,0,0);
+    both(); fixture.host = 3;
+    guarded(MI_HANDOFF_SEND,1,MI_HANDOFF_WRONG_HOST,0,0);
+}
+
 int main(void) {
     test_edges();
+    test_confirmation();
     for (int send=0; send<=1; ++send) {
         both(); fixture.mouseWakeNS = send ? 1100000000 : 700000000;
         check(send, MI_HANDOFF_OK, 2*send);

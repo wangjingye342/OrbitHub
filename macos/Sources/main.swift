@@ -1899,7 +1899,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func displayModel() -> HubDisplayModel {
         var m = HubDisplayModel()
-        m.inputs = Array(Config.inputs.prefix(8))
+        // Config.inputs can read the user's input file. Use one snapshot
+        // for both the buttons and current label on the presentation path.
+        let inputs = Config.inputs
+        m.inputs = Array(inputs.prefix(8))
         m.shared = Store.linkEnabled && !Store.shared.isEmpty && Store.selectedKey == Store.shared
         m.monitors = displays.map { $0.name }
         m.monitorIDs = displays.map { "\($0.key):\($0.displayID ?? 0)" }
@@ -1912,12 +1915,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let selfP = Link.selfPort
         m.selfCode = selfP != 0 ? selfP : nil
         m.peerCode = linkedSelection && Link.peerPort != 0 ? Link.peerPort : nil
-        m.canMirror = (DisplayMirror.external != nil && DisplayMirror.builtin != nil)
-        m.isMirrored = DisplayMirror.isMirrored(target: current?.displayID)
+        let online = DisplayMirror.onlineDisplays()
+        let external = online.first { CGDisplayIsBuiltin($0) == 0 }
+        m.canMirror = external != nil && online.contains { CGDisplayIsBuiltin($0) != 0 }
+        m.isMirrored = (current?.displayID ?? external).map { CGDisplayIsInMirrorSet($0) != 0 } ?? false
 
         m.currentCode = lastKnownInput ?? (linkedSelection && Link.peerActive ? m.peerCode : nil)
         if let c = m.currentCode {
-            m.currentLabel = title(for: c)
+            m.currentLabel = inputs.first { $0.code == c }?.title ?? String(format:"0x%02X",c)
         } else if displays.isEmpty || darkTicks >= 1 {
             m.currentLabel = "输入未知"
         } else {

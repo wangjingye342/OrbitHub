@@ -310,6 +310,21 @@ do {
                      prefs.triggerScreens == priorScreens && !prefs.showMenu)
         let screens = [HubTriggerScreen(id:1,key:"L",name:"Same",anchor:external),
                        HubTriggerScreen(id:2,key:"R",name:"Same",anchor:builtIn)]
+        // Both counters can have exactly the same origin on this Mac.
+        // A delayed second read must not look like an indefinitely held key.
+        func typing(down:Double,up:Double,latency:Double) -> Bool {
+            var elapsed = 0.0
+            return HubHandoff.typing { type in
+                defer { elapsed += latency }
+                return (type == .keyUp ? up : down) + elapsed
+            }
+        }
+        for delay in [0.0,0.000002,0.0003,0.012] {
+            precondition(!typing(down:30,up:30,latency:delay))
+            precondition(!typing(down:3,up:2,latency:delay))
+            precondition(typing(down:0.1,up:0.02,latency:delay))
+            precondition(typing(down:40,up:50,latency:delay)) // held, repeat off
+        }
         let ordered = DeviceScreens(Array(screens.reversed()))
         precondition(ordered.mask(["L":"Same"]) == 1 && ordered.mask(["R":"Same"]) == 2)
         precondition(ordered.mask(["unplugged":"Offline"]) == -1)
@@ -413,10 +428,27 @@ do {
             precondition(!hit(1.25,c) && !hit(1.31,changed) && !hit(1.41,changed))
             precondition(hit(1.51,changed) && tracked.destination == HandoffDestination(changed))
             precondition(!hit(2,b,740) && !hit(4,b) && !hit(4.25,b))
+
+            // The left display's exposed top is 12pt lower. A diagonal
+            // flick can skip the entire interior of the right display.
+            func flick(_ x:CGFloat, _ y:CGFloat, _ t:Double, selected:[String:String] = [:],
+                       excluded:CGDirectDisplayID? = nil, busy:Bool = false) -> Bool {
+                tracked.sample(NSPoint(x:x,y:y),at:t,edge:.top,screens:screens,selected:selected,
+                    excluded:excluded,mapped:true,resolve:{ _ in HandoffDestination(b) },busy:busy)
+            }
+            precondition(!flick(-80,954,5) && !flick(80,981.5,5.02) && !flick(80,982,5.18))
+            precondition(flick(80,982,5.23) && tracked.destination == HandoffDestination(b))
+            precondition(!flick(80,982,5.45)) // no repeat while parked
+            precondition(!flick(-80,954,6) && !flick(80,982,6.17) && !flick(80,982,6.4))
+            precondition(!flick(-80,954,7) && !flick(-80,968,7.01) && !flick(80,982,7.02))
+            precondition(!flick(80,982,7.25)) // no stale approach after hovering
+            precondition(!flick(-80,954,8,selected:["R":"Same"]) && !flick(80,982,8.02) && !flick(80,982,8.25))
+            precondition(!flick(-80,954,9,excluded:1) && !flick(80,982,9.02) && !flick(80,982,9.25))
+            precondition(!flick(-80,954,10) && !flick(80,982,10.02,busy:true) && !flick(80,982,10.25))
+            precondition(!flick(80,900,11) && !flick(-80,970,11.02) && !flick(-80,970,11.25)) // lower edge
         }
-        // A 4K external desktop above the built-in display. Top-centre
-        // belongs to the keyboard/mouse gesture even though the toolbar
-        // also recognises it. Coordinates are AppKit points at both scales.
+        // A 4K external desktop above the built-in display. The toolbar
+        // owns its entire strip, at both backing scales.
         for factor:CGFloat in [1,2] {
             let width = 3840/factor, height = 2160/factor
             let desktop = HubAnchor(frame:NSRect(x:756-width/2,y:982,width:width,height:height),
@@ -448,6 +480,67 @@ do {
             precondition(!top(700,5) && !top(edge,5.7) && !top(edge,5.95)) // stale sample
             precondition(!top(edge-200,6) && !top(edge-2,6.2) && !top(edge-2,6.4)) // hover strip
             precondition(!top(edge+0.25,6.42) && top(edge,6.64))
+            // Slow push, fast flick, drag and fractional overshoot.
+            var hover = HubTriggerDwell()
+            precondition(hover.sample(in:desktop.frame,dragging:false,dwelled:false) == .schedule)
+            precondition(hover.sample(in:desktop.frame,dragging:false,dwelled:false) == .wait)
+            precondition(hover.sample(in:desktop.frame,dragging:false,dwelled:true) == .open)
+            precondition(hover.sample(in:desktop.frame,dragging:true,dwelled:false) == .open)
+            precondition(hover.sample(in:screens[1].anchor.frame,dragging:false,dwelled:true) == .schedule)
+            precondition(desktop.hit(NSPoint(x:756,y:edge+0.25),mode:.automatic))
+            precondition(!desktop.hit(p,mode:.off) && !desktop.hit(p,mode:.notch))
+
+            let bar = CGRect(x:desktop.frame.minX,y:982-edge,width:width,height:30)
+            let blankX:CGFloat = 756-360
+            let spot = HandoffMenuSpot(frame:desktop.frame,bar:bar,x:blankX,owner:1)
+            // Synthetic AX hit tests include left menus growing, a new
+            // status icon, a 9pt gap, absent access and a stale display.
+            var occupied = [ClosedRange<CGFloat>]()
+            func clear() -> Bool {
+                spot.blank { q in
+                    precondition(q.y == 982-edge+15)
+                    return occupied.contains(where:{ $0.contains(q.x) }) ? nil : bar
+                }
+            }
+            precondition(clear())
+            occupied = [bar.minX...blankX]
+            precondition(!clear())
+            occupied = [(blankX+9)...(blankX+30)]
+            precondition(!clear())
+            occupied = [(blankX-20)...(blankX-5)]
+            precondition(!clear())
+            occupied = []
+            precondition(clear() && !spot.blank { _ in nil } && !spot.blank { _ in bar.offsetBy(dx:0,dy:height) })
+            precondition(!spot.matches(HandoffMenuSpot(frame:desktop.frame,bar:bar,x:blankX,owner:2)))
+            precondition(!spot.matches(HandoffMenuSpot(frame:desktop.frame,bar:bar,x:blankX+8,owner:1)))
+            for delay in [HandoffGate.dwell,HandoffGate.heldDwell] {
+                var protected = HandoffGate(), reads = 0
+                func contact(_ x:CGFloat, _ time:Double, inset:CGFloat = 0,
+                             menu:HandoffTopVisit.State = .clear, click:Bool = false) -> Bool {
+                    let point = NSPoint(x:x,y:edge-inset)
+                    return protected.sample(point,at:time,edge:.top,screens:stacked,selected:[:],excluded:nil,
+                        dwell:delay,mapped:true,topCheck:{ _ in
+                            if desktop.hit(point,mode:.automatic) { return .blocked }
+                            reads += 1
+                            return menu
+                        },busy:click)
+                }
+                precondition(!contact(756,7,inset:40) && !contact(756,7.02,inset:-0.25))
+                precondition(!contact(756,7.26) && !contact(blankX,7.5) && reads == 0)
+                precondition(!contact(blankX,8,inset:40) && !contact(blankX,8.02,menu:.checking))
+                precondition(!contact(blankX,8.26,menu:.checking) && contact(blankX,8.3))
+                precondition(!contact(blankX,9,inset:40) && !contact(blankX,9.02))
+                precondition(!contact(blankX,9.25,menu:.blocked) && !contact(blankX,9.5))
+                precondition(!contact(blankX,10,inset:40) && !contact(blankX,10.02,click:true))
+                precondition(!contact(blankX,10.28) && !contact(blankX,10.5))
+                precondition(!contact(blankX,11,inset:40) && !contact(blankX,11.02))
+                precondition(!contact(756,11.25) && !contact(blankX,11.5))
+                // A slide along clear space must dwell anew at its landing.
+                precondition(!contact(blankX,12,inset:40) && !contact(blankX,12.02))
+                precondition(!contact(blankX+12,12.22,menu:.restart) && !contact(blankX+12,12.24))
+                precondition(contact(blankX+12,12.44))
+            }
+            precondition(HubHandoff.ignoreEdge(Int32(MI_HANDOFF_CANCELLED),side:.top))
             let overshoot = HandoffGate.desktopPoint(NSPoint(x:756,y:edge+0.25),in:desktop.frame)
             precondition(overshoot.x == 756 && overshoot.y == Int32(-edge))
             var bottomGate = HandoffGate()
@@ -521,7 +614,7 @@ do {
         precondition(notice(8,false,0,2) == "MX Master 3 访问受限")
         precondition(notice(8,true,1,2) == "键鼠控制受限")
         let denied = HubHandoff.accessDetail(summary:notice(8,false,1,0),access:.init(policy:.denied,canListen:true))
-        precondition(denied.contains("K380") && denied.contains("重新授权"))
+        precondition(denied.contains("K380") && denied.contains("重启复查") && denied.contains("重新授权"))
         let granted = HubHandoff.accessDetail(summary:notice(8,false,1,0),access:.init(policy:.granted,canListen:true))
         precondition(granted.contains("输入监控已授权") && !granted.contains("重新授权"))
         precondition(notice(11,false,1,0).contains("K380 被占用"))
@@ -614,8 +707,70 @@ do {
     precondition(HubMotion.duration(from:1,to:1) == 0)
     precondition(HubMotion.fraction(elapsed:0,duration:0) == 1)
     precondition(HubMotion.hoverDelay == 0.065 && HubMotion.leaveDelay == 0.100)
-    precondition(HubMotion.openDuration == 0.210 && HubMotion.closeDuration == 0.140)
+    precondition(HubMotion.openDuration == 0.245 && HubMotion.closeDuration == 0.165)
     precondition(HubMotion.resizeDuration == 0.165)
+    // The waterline travels across the key, preserves its mean level and
+    // becomes exactly straight before the 1.2 s icon timeout.
+    do {
+        func profile(_ m:HubVolumeMotion, behind:Bool = false) -> [CGFloat] {
+            (0...32).map { m.offset(at:CGFloat($0)/32,height:43,behind:behind) }
+        }
+        var m = HubVolumeMotion(0.45)
+        m.move(to:0.50,at:10)
+        m.advance(to:10.08)
+        let early = profile(m)
+        precondition(m.fill > 0.45 && m.fill < 0.5 && early.max()! > 0.8)
+        precondition(early != profile(m,behind:true))
+        m.advance(to:10.18)
+        let later = profile(m)
+        precondition(early.firstIndex(of:early.max()!) != later.firstIndex(of:later.max()!))
+        // A wheel event can arrive before the last sampled presentation time.
+        let level = m.fill
+        m.move(to:0.40,at:10.177)
+        precondition(m.fill == level && profile(m) == later)
+        m.advance(to:10.30)
+        precondition(m.fill < level && !m.isFlat)
+        m.advance(to:10.177 + HubVolumeMotion.duration)
+        precondition(m.fill == 0.40 && m.isFlat && profile(m).allSatisfy { $0 == 0 })
+        precondition(HubVolumeMotion.duration < 1.2)
+        m.move(to:0.52,at:11)
+        m.advance(to:11.54)
+        let fading = profile(m)
+        precondition(!m.isFlat)
+        m.move(to:0.57,at:11.54)
+        precondition(profile(m) == fading)
+
+        // Reaching the same time via 60, 120 or 160 Hz samples must give
+        // the same result, even when several changes arrive between frames.
+        var reference = [CGFloat]()
+        for rate in [60,120,160] {
+            var water = HubVolumeMotion(0)
+            water.move(to:1,at:1)
+            for frame in 1...rate/2 {
+                let time = 1 + Double(frame)/Double(rate)
+                if frame == rate/4 {
+                    water.move(to:0.96,at:1.246)
+                    water.move(to:0.94,at:1.248)
+                    water.move(to:0,at:1.25)
+                }
+                water.advance(to:time)
+                for behind in [true,false] {
+                    let values = profile(water,behind:behind)
+                    let y = (1-water.fill)*43
+                    precondition(values.allSatisfy { (0...43).contains(y+$0) })
+                    let area = values.reduce(0,+) - (values.first!+values.last!)/2
+                    precondition(abs(area) < 1e-8)
+                }
+                if frame == rate*3/10 {
+                    let sample = [water.fill] + profile(water)
+                    if reference.isEmpty { reference = sample }
+                    precondition(zip(reference,sample).allSatisfy { abs($0-$1) < 1e-8 })
+                }
+            }
+            water.advance(to:2)
+            precondition(water.fill == 0 && water.isFlat)
+        }
+    }
     for start in [64.0,112.0,160.0,208.0] {
         for end in [64.0,112.0,160.0,208.0] {
             var previous = start
@@ -711,6 +866,37 @@ do {
             } else { precondition(header.size == view.bounds.size) }
             view.progress = 1
             precondition(view.previewRevealImages.isEmpty)
+        }
+        if #available(macOS 14, *) {
+            // A prepared window never becomes visible or owns the previous
+            // toolbar's files. Check cutout, mask, reversal and live handoff.
+            let panel = HubPanel.prepared(for:retina,model:HubDisplayModel())
+            defer { panel.close() }
+            for anchor in [retina,builtIn,tiny] {
+                let view = HubSurface(anchor:anchor)
+                view.progress = 0
+                panel.setFrame(anchor.window,display:false)
+                panel.mount(view)
+                view.bounds = anchor.canvas
+                view.prepareReveal()
+                precondition(!panel.isVisible && view.window === panel)
+                let stage = view.previewComposite(to:1)!
+                precondition(stage.isGeometryFlipped && stage.bounds == anchor.canvas)
+                let shell = stage.sublayers!.first!
+                let mask = stage.sublayers!.last!.mask!
+                let paths = (shell.animation(forKey:"path") as! CAKeyframeAnimation).values as! [CGPath]
+                let clip = (mask.animation(forKey:"path") as! CAKeyframeAnimation).values as! [CGPath]
+                precondition(paths.count > 32 && paths == clip)
+                precondition(paths.first!.boundingBox.width < paths.last!.boundingBox.width)
+                precondition(paths.last!.boundingBox.height == anchor.canvas.height-10)
+                view.progress = 0.6
+                let reverse = view.previewComposite(to:0)!
+                precondition(stage.superlayer == nil && reverse.superlayer != nil)
+                view.progress = 1
+                precondition(reverse.superlayer == nil && view.previewRevealImages.isEmpty)
+                panel.detach(view)
+                precondition(view.window == nil && !panel.isVisible)
+            }
         }
     }
     precondition(external.hit(NSPoint(x: -1280,y: 969), mode: .automatic))
@@ -893,6 +1079,24 @@ do {
         hubView.layoutSubtreeIfNeeded()
         let capture = hubView.bitmapImageRepForCachingDisplay(in: hubView.bounds)!
         hubView.cacheDisplay(in: hubView.bounds, to: capture)
+        if state == "voice-volume-62" {
+            // Sample away from the digits and rounded corners on both sides.
+            // This also catches a static offset accidentally added by drawVolume.
+            let sx = CGFloat(capture.pixelsWide)/builtIn.canvas.width
+            let sy = CGFloat(capture.pixelsHigh)/builtIn.canvas.height
+            let expected = Int((keyTop + 0.5 + (HubRail.keyHeight-1)*0.38)*sy)
+            func waterline(_ dx:Int, flipped:Bool) -> Int? {
+                let x = Int(CGFloat(voiceCenter+dx)*sx)
+                return (expected-4...expected+4).first { row in
+                    let y = flipped ? capture.pixelsHigh-1-row : row
+                    return capture.colorAt(x:x,y:y)!.usingColorSpace(.sRGB)!.greenComponent > 0.6
+                }
+            }
+            precondition([false,true].contains { flipped in
+                guard let left = waterline(-18,flipped:flipped), abs(left-expected) <= 1 else { return false }
+                return waterline(18,flipped:flipped) == left
+            }, "Resting volume surface must be flat")
+        }
         if state == "overview" {
             // Both vertical sides of the photo frame must survive the sun
             // fill. Check glyph pixels, away from the status LED and slash.

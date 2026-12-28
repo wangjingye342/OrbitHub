@@ -158,7 +158,7 @@ int mi_handoff_receiver(MIHandoff *s,void *ctx,MIHandoffIO io,int length,int bot
                 ++occupied;
                 hint=paired_model(r);
                 if(hint<0)continue;
-                if(s->source && s->send==MI_HANDOFF_SEND && hint!=s->mouse &&
+                if(s->source && hint!=s->mouse &&
                    (hint==MI_VERTICAL || hint==MI_MASTER3)) {
                     other[slot-1]=hint;
                     continue;
@@ -194,6 +194,12 @@ void mi_handoff_finish(MIHandoff *s) {
     }
     s->result=MI_HANDOFF_OK;
     if(s->send!=MI_HANDOFF_SEND)return;
+    // Recheck the gesture after potentially slow device wake-up. Never
+    // cancel between writes and leave only the keyboard on the other host.
+    if(s->confirm && !s->confirm(s->confirm_context)){
+        s->result=MI_HANDOFF_CANCELLED;
+        return;
+    }
     // Both preflights must pass. ChangeHost has no reliable reply after
     // a radio disconnect. Do not replay or silently try a different slot.
     // Keyboard first, so the local mouse remains available on failure.
@@ -219,6 +225,13 @@ MIHandoffResult mi_handoff_route(int mouse_local,int keyboard_local,int mouse_ta
 MIHandoffResult mi_handoff_route_from(int mouse_local,int keyboard_local,int mouse_target,
                                       int keyboard_target,int mouse,int keyboard,int send,
                                       const void *source) {
+    return mi_handoff_route_guarded(mouse_local,keyboard_local,mouse_target,keyboard_target,
+                                    mouse,keyboard,send,source,NULL,NULL);
+}
+
+MIHandoffResult mi_handoff_route_guarded(int mouse_local,int keyboard_local,int mouse_target,
+                                         int keyboard_target,int mouse,int keyboard,int send,
+                                         const void *source,int (*confirm)(void *),void *context) {
     MIHandoffResult result={MI_HANDOFF_UNSUPPORTED,0,0};
     if((mouse!=MI_VERTICAL && mouse!=MI_MASTER3) ||
        (keyboard!=MI_K380 && keyboard!=MI_MX_KEYS) ||
@@ -229,6 +242,8 @@ MIHandoffResult mi_handoff_route_from(int mouse_local,int keyboard_local,int mou
     s.target[0]=mouse_target;s.target[1]=keyboard_target;
     s.mouse=mouse;s.keyboard=keyboard;s.send=send;s.result=MI_HANDOFF_FAILED;
     s.source=source;
+    s.confirm=confirm;
+    s.confirm_context=context;
     mi_handoff_scan(&s);
     result.code=s.result;
     result.mouse_host=s.devices[0].host;

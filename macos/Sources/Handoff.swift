@@ -1,6 +1,7 @@
 import Cocoa
 import CoreGraphics
 import Carbon
+import ApplicationServices
 
 // Local Easy-Switch only. These preferences are independent of screen
 // input routing, clipboard authorization and the other computer's identity.
@@ -321,6 +322,129 @@ struct HandoffOptions {
     }
 }
 
+// Quartz accessibility uses logical points measured down from the first
+// screen, including negative Y for a display stacked above it. At y == top
+// macOS may return AXWindow even on an icon. Inspect the centre of the bar.
+struct HandoffMenuSpot: Equatable {
+    let frame: NSRect
+    let bar: CGRect
+    let x: CGFloat
+    let owner: pid_t
+
+    static func current(_ point:NSPoint, in frame:NSRect) -> Self? {
+        let screens = NSScreen.screens
+        guard let primary = screens.first, let screen = screens.first(where:{ $0.frame == frame }),
+              let owner = NSWorkspace.shared.menuBarOwningApplication?.processIdentifier else { return nil }
+        let height = frame.maxY-screen.visibleFrame.maxY
+        guard height >= 16, height <= 80 else { return nil } // hidden or transitioning
+        let bar = CGRect(x:frame.minX,y:primary.frame.maxY-frame.maxY,width:frame.width,height:height)
+        return Self(frame:frame,bar:bar,x:point.x,owner:owner)
+    }
+
+    func sameBar(_ other:Self) -> Bool { frame == other.frame && bar == other.bar && owner == other.owner }
+    func matches(_ other:Self) -> Bool { sameBar(other) && abs(x-other.x) <= 4 }
+
+    // Require bare menu bar on both sides too. This excludes icon padding
+    // and narrow gaps within a cluster. Never infer free space from a
+    // missing role, another screen's bar, or a failed accessibility query.
+    func blank(hit:(CGPoint) -> CGRect?) -> Bool {
+        for offset:CGFloat in [0,-10,10] {
+            let point = CGPoint(x:x+offset,y:bar.midY)
+            guard let r = hit(point), r.contains(point),
+                  abs(r.minX-bar.minX) <= 1, abs(r.minY-bar.minY) <= 1,
+                  abs(r.width-bar.width) <= 1, abs(r.height-bar.height) <= 1 else { return false }
+        }
+        return true
+    }
+
+    func isBlank() -> Bool {
+        guard AXIsProcessTrusted() else { return false }
+        let system = AXUIElementCreateSystemWide()
+        return blank { point in
+            var element:AXUIElement?
+            guard AXUIElementCopyElementAtPosition(system,Float(point.x),Float(point.y),&element) == .success,
+                  let element else { return nil }
+            func attribute(_ name:String) -> CFTypeRef? {
+                var value:CFTypeRef?
+                guard AXUIElementCopyAttributeValue(element,name as CFString,&value) == .success else { return nil }
+                return value
+            }
+            var origin = CGPoint.zero, size = CGSize.zero
+            guard attribute(kAXRoleAttribute) as? String == kAXMenuBarRole,
+                  let p = attribute(kAXPositionAttribute), CFGetTypeID(p) == AXValueGetTypeID(),
+                  let s = attribute(kAXSizeAttribute), CFGetTypeID(s) == AXValueGetTypeID(),
+                  AXValueGetValue(p as! AXValue,.cgPoint,&origin),
+                  AXValueGetValue(s as! AXValue,.cgSize,&size) else { return nil }
+            return CGRect(origin:origin,size:size)
+        }
+    }
+}
+
+// One visit per approach. No interprocess queries on the animation thread
+// or while parked away from an armed, eligible top edge. A late result can
+// only affect the visit that started it, never a later gesture.
+final class HandoffTopVisit {
+    enum State { case checking, restart, blocked, clear }
+    private static let reader = DispatchQueue(label:"OrbitHub.menuHit",qos:.userInitiated)
+    private(set) var spot: HandoffMenuSpot
+    var validate: (() -> HandoffMenuSpot?)?
+    private var updated: TimeInterval?
+    private var state = State.checking
+
+    init(_ spot:HandoffMenuSpot) { self.spot = spot }
+
+    func check(_ current:HandoffMenuSpot, at time:TimeInterval, allowDrift:Bool = false) -> State {
+        let moved = !spot.matches(current)
+        guard state != .blocked, !moved || (allowDrift && spot.sameBar(current)) else {
+            state = .blocked
+            return state
+        }
+        if let updated {
+            if state == .checking {
+                if time-updated > 0.16 { state = .blocked }
+                return state
+            }
+            if !moved && time-updated < 0.08 { return state }
+        }
+        // A diagonal push may slide along open space. Only a confirmed
+        // blank may start a fresh dwell without retreating into the screen.
+        if moved { spot = current }
+        updated = time
+        state = .checking
+        Self.reader.async { [weak self] in
+            guard self != nil else { return }
+            let blank = current.isBlank()
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.state == .checking else { return }
+                let completed = ProcessInfo.processInfo.systemUptime
+                self.updated = completed
+                self.state = blank && completed-time <= 0.16 ? .clear : .blocked
+            }
+        }
+        return moved ? .restart : state
+    }
+
+    // Called on the HID worker after device wake-up. Bound the wait even
+    // if another app's accessibility server or our main loop stops replying.
+    func confirm() -> Bool {
+        let approved = DispatchSemaphore(value:0)
+        let deadline = DispatchTime.now() + .milliseconds(160)
+        DispatchQueue.main.async { [weak self] in
+            guard DispatchTime.now() < deadline, let current = self?.validate?() else { return }
+            Self.reader.async { [weak self] in
+                guard DispatchTime.now() < deadline, current.isBlank() else { return }
+                DispatchQueue.main.async { [weak self] in
+                    if DispatchTime.now() < deadline, let self, self.state != .blocked,
+                       let final = self.validate?(), final.sameBar(current), abs(final.x-current.x) <= 1 {
+                        approved.signal()
+                    }
+                }
+            }
+        }
+        return approved.wait(timeout:deadline) == .success
+    }
+}
+
 // A pointer already parked at the edge on wake, arrival or activation
 // cannot trigger a switch. First move back inside the selected desktop.
 struct HandoffGate {
@@ -385,6 +509,7 @@ struct HandoffGate {
                          screens:[HubTriggerScreen], selected:[String:String],
                          excluded:CGDirectDisplayID?, dwell:TimeInterval = HandoffGate.dwell,
                          mapped:Bool = false, resolve: (NSRect) -> HandoffDestination? = { _ in nil },
+                         topCheck: (NSRect) -> HandoffTopVisit.State = { _ in .clear },
                          busy: @autoclosure () -> Bool) -> Bool {
         if let lastSample, now < lastSample || now-lastSample > 0.55 { self = HandoffGate() }
         guard let r = Self.eligibleFrame(p,edge:edge,screens:screens,selected:selected,excluded:excluded,mapped:mapped)
@@ -402,7 +527,10 @@ struct HandoffGate {
             return false
         }
         if frame != r || side != edge {
-            let prior = side == edge ? approach : nil
+            // A mapped, exposed ledge is eligible in its own right. Carry
+            // its approach only to a display farther out, never sideways.
+            let advancing = frame.map { mapped && edge.limit($0) < edge.limit(r) } ?? true
+            let prior = side == edge && advancing ? approach : nil
             self = HandoffGate()
             frame = r
             side = edge
@@ -412,20 +540,25 @@ struct HandoffGate {
         }
         lastSample = now
         let distance = edge.distance(p,in:r)
+        // Only the immediately preceding interior sample may bridge a
+        // one-poll jump. Hovering or dwelling at this edge cancels it.
+        approach = mapped && distance >= 16 && r.contains(p) ? (p,now) : nil
         if distance >= 16 { armed = true; since = nil; return false }
         guard distance <= 1 else { since = nil; return false }
         guard armed, Self.touching(p,edge:edge,frame:r), !busy() else { self = HandoffGate(); return false }
+        let protection = edge == .top ? topCheck(r) : .clear
+        guard protection != .blocked else { self = HandoffGate(); return false }
         // Drifting from B's part of a shared edge onto C's starts a fresh
         // dwell. The same applies to a model/channel edit from another host.
         let current = resolve(r)
-        guard let began = since, current == destination else {
+        guard let began = since, current == destination, protection != .restart else {
             destination = current
             since = now
             return false
         }
         // Ignore stale samples after a stalled run loop or desktop change.
         guard now-began < 0.75 else { self = HandoffGate(); return false }
-        guard now-began >= dwell else { return false }
+        guard now-began >= dwell, protection == .clear else { return false }
         self = HandoffGate()
         destination = current
         return true
@@ -559,6 +692,8 @@ struct HandoffPlan {
 final class HubHandoff {
     let options = HandoffOptions()
     var panelBusy: () -> Bool = { false }
+    var toolbarContains: (NSPoint) -> Bool = { _ in false }
+    private var topVisit: HandoffTopVisit?
     var onChange: (() -> Void)?
     var recording = false {
         didSet { if oldValue != recording { configure() } }
@@ -623,6 +758,7 @@ final class HubHandoff {
     // A failed ChangeHost must never be replayed on a privacy notification.
     func refreshInputAccess(_ checked: Permissions.InputAccess? = nil) {
         guard running, !recording, usesEdges || inputAccess != nil || awaitingProbe else { return }
+        if usesEdges { onChange?() } // refresh the optional top-edge permission hint on return
         let access = checked ?? Permissions.inputAccess
         watchPointer(usesEdges && access.policy == .granted)
         if let previous = inputAccess, previous != access.canListen {
@@ -690,6 +826,7 @@ final class HubHandoff {
             chordGates[i] = HandoffGate()
         }
         pending = nil
+        topVisit = nil
         previousButtons = nil
     }
     private func observeLayout(_ current:Bool) {
@@ -720,11 +857,17 @@ final class HubHandoff {
         RunLoop.main.add(pulse,forMode:.common)
     }
 
+    // These are elapsed durations sampled at different instants. When
+    // both counters share a baseline, the second read is slightly larger.
+    // Read release first so that sampling latency cannot invent a held key.
+    static func typing(since read:(CGEventType) -> TimeInterval) -> Bool {
+        let up = read(.keyUp)
+        let down = read(.keyDown)
+        return down < HandoffGate.dwell || down < up
+    }
     private var typing: Bool {
         // Timing only. We never install a keyboard tap or enumerate keys.
-        let down = CGEventSource.secondsSinceLastEventType(.combinedSessionState,eventType:.keyDown)
-        let up = CGEventSource.secondsSinceLastEventType(.combinedSessionState,eventType:.keyUp)
-        return down < HandoffGate.dwell || down < up
+        Self.typing { CGEventSource.secondsSinceLastEventType(.combinedSessionState,eventType:$0) }
     }
     private func chordKeyDown() -> Bool {
         // Read only the configured key, at the outer edge or while waiting
@@ -738,24 +881,36 @@ final class HubHandoff {
         return plan.chord.key == nil ? !typing : chordKeyDown()
     }
 
-    // Reserve the final logical pixel for an enabled gesture. Hover just
-    // below it, hovering over another display and dragging files still open
-    // the toolbar. A missing target must never cost the user that entry.
-    func ownsTopEdge(_ point:NSPoint) -> Bool {
-        guard running && !recording && !screenList.isEmpty else { return false }
-        let spatial = mi_desk_layout() != 0
-        let top = HandoffEdge.top.rawValue
-        let auto = gates[top].armed && (plan.edge == .top || (spatial && plan.edge != .off))
-        let held = chordGates[top].armed && (plan.chordEdge == .top || (spatial && plan.chordEdge != .off))
-        guard auto || held || pending?.side == .top,
-              let frame = HandoffGate.eligibleFrame(point,edge:.top,screens:screenList,
-                                                     selected:selection,excluded:nil,mapped:spatial),
-              HandoffGate.touching(point,edge:.top,frame:frame) else { return false }
-        let buttons = NSEvent.pressedMouseButtons
-        let mods = NSEvent.modifierFlags.intersection(HandoffBinding.supported)
-        if pending?.side == .top { return true }
-        guard (auto && buttons == 0 && mods.isEmpty) || (held && chordHeld(buttons,mods)) else { return false }
-        return route(side:.top,point:point).slot >= 0
+    private func topCheck(_ point:NSPoint, in frame:NSRect, at time:TimeInterval,
+                          allowDrift:Bool = false) -> HandoffTopVisit.State {
+        guard !toolbarContains(point),
+              let spot = HandoffMenuSpot.current(point,in:frame) else { return .blocked }
+        let visit = topVisit ?? HandoffTopVisit(spot)
+        topVisit = visit
+        return visit.check(spot,at:time,allowDrift:allowDrift)
+    }
+
+    private func stillAtTop(_ visit:HandoffTopVisit, target:HandoffDestination,
+                            pointer:MIHandoffPointer, since start:TimeInterval) -> HandoffMenuSpot? {
+        let point = NSEvent.mouseLocation
+        let frame = visit.spot.frame
+        let elapsed = now-start
+        let latest = mi_handoff_pointer()
+        guard topVisit === visit, running, !recording, options.enabled,
+              !panelBusy(), NSApp.modalWindow == nil, !toolbarContains(point),
+              NSEvent.pressedMouseButtons == 0,
+              NSEvent.modifierFlags.intersection(HandoffBinding.supported.union(.function)).isEmpty,
+              !Self.changedPointer(latest,pointer),
+              HandoffGate.touching(point,edge:.top,frame:frame),
+              HandoffGate.eligibleFrame(point,edge:.top,screens:screenList,
+                  selected:selection,excluded:nil,mapped:mapped) == frame,
+              let current = HandoffMenuSpot.current(point,in:frame), visit.spot.matches(current),
+              HandoffDestination(route(side:.top,point:point)) == target else { return nil }
+        // Even a brief click during a slow device wake-up cancels the send.
+        for type:CGEventType in [.leftMouseDown,.rightMouseDown,.otherMouseDown,.keyDown] {
+            if CGEventSource.secondsSinceLastEventType(.combinedSessionState,eventType:type) < elapsed { return nil }
+        }
+        return current
     }
 
     // Another mouse cannot finish a dwell or release a gesture started
@@ -766,7 +921,22 @@ final class HubHandoff {
 
     private func check() {
         let time = now
-        guard running, !recording, !busy, time >= nextSwitch, NSApp.modalWindow == nil else {
+        if busy {
+            if let visit = topVisit {
+                guard let current = visit.validate?(), visit.check(current,at:time) != .blocked else {
+                    topVisit = nil
+                    return
+                }
+            }
+            return
+        }
+        defer {
+            let top = HandoffEdge.top.rawValue
+            if !busy && pending?.side != .top && !gates[top].dwelling && !chordGates[top].dwelling {
+                topVisit = nil
+            }
+        }
+        guard running, !recording, time >= nextSwitch, NSApp.modalWindow == nil else {
             resetGestures()
             return
         }
@@ -793,17 +963,17 @@ final class HubHandoff {
                 !panelBusy() &&
                     HandoffGate.eligibleFrame(point,edge:pending.side,screens:screenList,
                                               selected:selection,excluded:nil,mapped:mapped) == frame &&
-                    HandoffGate.touching(point,edge:pending.side,frame:frame)
+                    HandoffGate.touching(point,edge:pending.side,frame:frame) &&
+                    (pending.side != .top || topCheck(point,in:frame,at:time) != .blocked)
             } ?? false
             let lastDown = CGEventSource.secondsSinceLastEventType(.combinedSessionState,eventType:.keyDown)
             let state = pending.state(at:time,point:point,buttons:buttons,modifiers:modifiers,
                                       mainKeyDown:onEdge && chordKeyDown(),atEdge:atEdge,
                                       newKeyPress:lastDown < time-pending.began)
             if state == .waiting { return }
-            resetGestures()
-            guard state == .ready else { return }
+            guard state == .ready else { resetGestures(); return }
             // A click or modifier-only chord followed by typing is not a switch.
-            if pending.binding.key == nil && typing { return }
+            if pending.binding.key == nil && typing { resetGestures(); return }
             run(test:false,side:pending.side,point:point,expected:pending.target)
             return
         }
@@ -824,9 +994,10 @@ final class HubHandoff {
                 let p = HandoffGate.desktopPoint(point,in:frame)
                 return HandoffDestination(mi_desk_route(Int32(side.rawValue),p.x,p.y))
             }
+            let protect = { (frame:NSRect) in self.topCheck(point,in:frame,at:time,allowDrift:true) }
             if plan.chordEdge != .off && (mapped || side == plan.chordEdge),
                chordGates[index].sample(point,at:time,edge:side,screens:screenList,selected:selection,
-                   excluded:nil,dwell:HandoffGate.heldDwell,mapped:mapped,resolve:resolve,
+                   excluded:nil,dwell:HandoffGate.heldDwell,mapped:mapped,resolve:resolve,topCheck:protect,
                    busy:(plan.chord.key == nil && rawFlags.contains(.function)) ||
                        !chordHeld(buttons,modifiers)) {
                 guard let frame = HandoffGate.eligibleFrame(point,edge:side,screens:screenList,
@@ -838,7 +1009,8 @@ final class HubHandoff {
             }
             if plan.edge != .off && (mapped || side == plan.edge),
                gates[index].sample(point,at:time,edge:side,screens:screenList,selected:selection,excluded:nil,
-                   dwell:plan.delay,mapped:mapped,resolve:resolve,busy:buttons != 0 || !modifiers.isEmpty || rawFlags.contains(.function) ||
+                   dwell:plan.delay,mapped:mapped,resolve:resolve,topCheck:protect,
+                   busy:buttons != 0 || !modifiers.isEmpty || rawFlags.contains(.function) ||
                        typing || (plan.chordEdge != .off && chordKeyDown())) {
                 run(test:false,side:side,point:point,expected:gates[index].destination)
                 return
@@ -892,12 +1064,14 @@ final class HubHandoff {
     }
     func probe() { run(test:true) }
     static func ignoreEdge(_ code:Int32, side:HandoffEdge) -> Bool {
-        side != .off && code == Int32(MI_HANDOFF_OTHER_MOUSE)
+        side != .off && (code == Int32(MI_HANDOFF_OTHER_MOUSE) || code == Int32(MI_HANDOFF_CANCELLED))
     }
     private func run(test:Bool,side:HandoffEdge = .off,point:NSPoint = .zero,expected:HandoffDestination? = nil) {
         guard running, !busy, !recording, test || options.enabled else { return }
         let route = test ? mi_desk_probe_route() : self.route(side:side,point:point)
+        let visit = side == .top ? topVisit : nil
         resetGestures()
+        guard side != .top || visit != nil else { return }
         if side == .off { cancelPendingProbe(); probed = nil }
         if let expected, expected != HandoffDestination(route) { return }
         guard route.slot >= 0,
@@ -923,6 +1097,16 @@ final class HubHandoff {
             let model = mi_handoff_model(pointer.product)
             if model != 0 && model != mouse.rawValue { return }
         }
+        if let visit {
+            let start = now
+            let destination = HandoffDestination(route)
+            topVisit = visit
+            visit.validate = { [weak self, weak visit] in
+                guard let self, let visit else { return nil }
+                return self.stillAtTop(visit,target:destination,pointer:pointer,since:start)
+            }
+            guard visit.validate?() != nil else { topVisit = nil; return }
+        }
         #endif
         busy = true
         // An unrecognized receiver may still belong to another mouse. Keep
@@ -934,14 +1118,25 @@ final class HubHandoff {
             let result = MIHandoffResult(code:Int32(MI_HANDOFF_NONE),mouse_host:0,keyboard_host:0)
             #else
             let operation = test ? MI_HANDOFF_PROBE : MI_HANDOFF_SEND
-            let result = withUnsafePointer(to:pointer) { source in
-                mi_handoff_route_from(local.mouse, local.keyboard, target.mouse, target.keyboard,
+            let result = withUnsafePointer(to:pointer) { source -> MIHandoffResult in
+                if let visit {
+                    return withExtendedLifetime(visit) {
+                        mi_handoff_route_guarded(local.mouse,local.keyboard,target.mouse,target.keyboard,
+                            mouse.rawValue,keyboard.rawValue,Int32(operation),source,{ context in
+                                guard let context else { return 0 }
+                                let visit = Unmanaged<HandoffTopVisit>.fromOpaque(context).takeUnretainedValue()
+                                return visit.confirm() ? 1 : 0
+                            },Unmanaged.passUnretained(visit).toOpaque())
+                    }
+                }
+                return mi_handoff_route_from(local.mouse, local.keyboard, target.mouse, target.keyboard,
                                       mouse.rawValue, keyboard.rawValue, Int32(operation),
                                       side == .off ? nil : UnsafeRawPointer(source))
             }
             #endif
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
+                self.topVisit = nil
                 self.busy = false
                 guard self.running else { return }
                 if Self.ignoreEdge(result.code,side:side) {
@@ -975,7 +1170,7 @@ final class HubHandoff {
                             self.probeRetry.record(HandoffDestination(route))
                             self.awaitingProbe = true
                         }
-                        Permissions.inputAccessDenied()
+                        Permissions.inputAccessDenied(summary,testing:test)
                     }
                 default: self.status = summary
                 }
@@ -991,7 +1186,7 @@ final class HubHandoff {
     // the recovery step next to the Detect button in Settings.
     static func accessDetail(summary:String,access:Permissions.InputAccess) -> String {
         switch access.policy {
-        case .denied: return summary + "。请在「权限检查」点「重新授权」。"
+        case .denied: return summary + "。请在「权限检查」点「重启复查」。\n已开输入监控且重启后仍受限，再点「重新授权」。"
         case .unknown: return summary + "。请在「权限检查」打开输入监控设置。"
         case .granted:
             if !access.canListen { return summary + "。输入监控已授权，请点「重启复查」。" }

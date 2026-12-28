@@ -383,7 +383,7 @@ static int missing_access(const MIHandoff *scan, const Channel *channels, CFInde
 }
 
 void mi_handoff_scan(MIHandoff *scan) {
-    const MIHandoffPointer *source = scan->send == MI_HANDOFF_SEND ? scan->source : NULL;
+    const MIHandoffPointer *source = scan->source;
     if (source && source->product) {
         int hint = mi_handoff_model(source->product);
         if (hint && hint != scan->mouse) {
@@ -450,7 +450,8 @@ void mi_handoff_scan(MIHandoff *scan) {
         else if (writes) scan->result = MI_HANDOFF_KEYBOARD_WRITE;
         else if (seen) scan->result = MI_HANDOFF_KEYBOARD_INTERFACE;
     }
-    if (scan->result != MI_HANDOFF_OK && scan->result != MI_HANDOFF_OTHER_MOUSE) {
+    if (scan->result != MI_HANDOFF_OK && scan->result != MI_HANDOFF_OTHER_MOUSE &&
+        scan->result != MI_HANDOFF_CANCELLED) {
         int direct = 0, receivers = 0, slots = 0, fallback = 0, timeouts = 0;
         unsigned error = 0;
         if (channels) for (CFIndex i = 0; i < count; ++i) {

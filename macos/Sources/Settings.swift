@@ -26,6 +26,32 @@ private final class SettingsBackdrop: NSView {
 
 // MARK: - 通用 UI 组件
 
+// A device-specific value can be editable remotely. The marker describes
+// which computer a change affects, not how the preference is transported.
+private enum DeviceSetting {
+    case perDevice, local
+
+    static let legend = "按设备单独设置"
+    static let explanation = "带电脑图标的项目按设备单独设置。加入同一配置后，其他通用设置可同步。"
+    var help: String {
+        switch self {
+        case .perDevice: return "每台电脑分别设置。也可以在「设备与同步」中选择要调整的电脑。"
+        case .local: return "每台电脑分别设置，需在对应的电脑上操作。"
+        }
+    }
+
+    static func marker(help:String) -> NSImageView {
+        let icon = NSImageView(frame:NSRect(x:0,y:0,width:14,height:14))
+        icon.image = NSImage(systemSymbolName:"desktopcomputer",accessibilityDescription:nil)
+        icon.contentTintColor = SettingsTheme.accent
+        icon.imageScaling = .scaleProportionallyUpOrDown
+        icon.toolTip = help
+        icon.setAccessibilityElement(false) // The adjacent label also explains the scope.
+        icon.identifier = NSUserInterfaceItemIdentifier("deviceScope")
+        return icon
+    }
+}
+
 final class FlippedView: NSView {
     override var isFlipped: Bool { true }
 }
@@ -307,6 +333,14 @@ final class HubLayoutEditor: NSObject, NSWindowDelegate {
             let title = NSTextField(labelWithString:module.label)
             title.frame = NSRect(x:43,y:13,width:78,height:21)
             view.addSubview(title)
+            if module == .voice {
+                let help = "语音播报模块的位置和显示状态只保存在本机。"
+                let icon = DeviceSetting.marker(help:help)
+                icon.setFrameOrigin(NSPoint(x:title.frame.minX + title.intrinsicContentSize.width + 5,y:17))
+                view.addSubview(icon)
+                title.toolTip = help
+                title.setAccessibilityHelp(help)
+            }
             if module == .shelf { view.addSubview(widthChoice) }
             func arrow(up: Bool) -> NSButton {
                 let description = (up ? "上移" : "下移") + module.label
@@ -1034,7 +1068,10 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         title.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(title)
         pageTitle = title
-        // Keep the target visible even when its picker scrolls off-screen.
+        // Keep the scope legend (or the selected computer) visible while scrolling.
+        let marker = DeviceSetting.marker(help:DeviceSetting.explanation)
+        marker.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(marker)
         let target = NSTextField(labelWithString:"")
         target.translatesAutoresizingMaskIntoConstraints = false
         target.font = .systemFont(ofSize:12, weight:.medium)
@@ -1046,11 +1083,15 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         root.addSubview(target)
         deviceTitle = target
         NSLayoutConstraint.activate([
+            marker.widthAnchor.constraint(equalToConstant:14),
+            marker.heightAnchor.constraint(equalToConstant:14),
+            marker.centerYAnchor.constraint(equalTo:target.centerYAnchor),
+            marker.trailingAnchor.constraint(equalTo:target.leadingAnchor,constant:-5),
             target.centerYAnchor.constraint(equalTo:title.centerYAnchor),
             target.trailingAnchor.constraint(equalTo:sidebar ? root.trailingAnchor : title.leadingAnchor,
                                              constant:sidebar ? -24 : -16),
-            target.leadingAnchor.constraint(greaterThanOrEqualTo:sidebar ? title.trailingAnchor : root.leadingAnchor,
-                                             constant:sidebar ? 20 : 96)
+            marker.leadingAnchor.constraint(greaterThanOrEqualTo:sidebar ? title.trailingAnchor : root.leadingAnchor,
+                                            constant:sidebar ? 20 : 160)
         ])
         if sidebar {
             #if HUB_PREVIEW
@@ -1132,8 +1173,9 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         tabControl?.select(index.rawValue)
         #endif
         pageTitle?.stringValue = index.title
-        deviceTitle?.stringValue = ""
-        deviceTitle?.toolTip = nil
+        deviceTitle?.stringValue = DeviceSetting.legend
+        deviceTitle?.toolTip = DeviceSetting.explanation
+        deviceTitle?.setAccessibilityHelp(DeviceSetting.explanation)
         guard let holder = contentHolder else { return }
         holder.subviews.forEach { $0.removeFromSuperview() }
 
@@ -1205,7 +1247,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         let inputs = editable ? inputList(selected) : []
         let finished: () -> Void = { [weak self] in self?.finishDisplayEdit() }
 
-        addSectionHeader(stack, "显示器与本机端口",scope:"共享屏名称同步，端口按设备设置")
+        addSectionHeader(stack, "显示器与本机端口")
         let monCard = CardView()
         if n == 0 {
             monCard.addRow(makeInfoRow("当前未检测到外接显示器（切回 Mac 后会自动识别）。"))
@@ -1245,7 +1287,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
                     self.onChanged()
                     self.reloadForExternalSync()
                 }
-                monCard.addRow(makeSettingRow(title: n > 1 ? "显示器 \(i + 1) 名称" : "显示器名称", control: nameField))
+                monCard.addRow(makeSettingRow(title: n > 1 ? "显示器 \(i + 1) 名称" : "显示器名称",
+                                              scope:key == Store.shared ? nil : .local,control:nameField))
 
                 let titles = ["自动识别"] + InputSource.pickerTitles(ports,allowAuto:true)
                 let manual = Store.selfPort(i)
@@ -1271,6 +1314,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
                 monCard.addRow(makeSettingRow(
                     title: n > 1 ? "显示器 \(i + 1) 本机端口" : "本机连接端口",
                     subtitle: detectedHint,
+                    scope: key == Store.shared ? .perDevice : .local,
                     control: pop
                 ))
             }
@@ -1278,7 +1322,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         addFullWidth(stack, monCard)
 
         if !inputs.isEmpty {
-            addSectionHeader(stack, "输入源名称",scope:selected == Store.shared ? generalScope : "本机")
+            addSectionHeader(stack, "输入源名称")
             let inputCard = CardView()
 
             let first = inputs.firstIndex(where:{ $0.code == editingPort[selected] }) ?? 0
@@ -1356,13 +1400,14 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             nameField.onCommit = commit
             shortField.onCommit = commit
 
+            let scope: DeviceSetting? = selected == Store.shared ? nil : .local
             inputCard.addRow(makeSettingRow(title: "选择端口", control: pick))
-            inputCard.addRow(makeSettingRow(title: "完整名称", control: nameField))
-            inputCard.addRow(makeSettingRow(title: "简称", subtitle: "用于端口提示", control: shortField))
+            inputCard.addRow(makeSettingRow(title: "完整名称", scope:scope, control: nameField))
+            inputCard.addRow(makeSettingRow(title: "简称", subtitle: "用于端口提示", scope:scope, control: shortField))
             addFullWidth(stack, inputCard)
         }
 
-        addSectionHeader(stack, "切换行为",scope:generalScope)
+        addSectionHeader(stack, "切换行为")
         let switching = CardView()
         let collapseToggle = ClosureToggle(on: Store.collapseDesktop)
         collapseControl = collapseToggle
@@ -1378,7 +1423,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         ))
         addFullWidth(stack,switching)
 
-        addSectionHeader(stack, "桌面与 HDR",scope:"本机")
+        addSectionHeader(stack, "桌面与 HDR")
         let mirrorCard = CardView()
 
         preferenceKey = n == 1 ? displayKey(0) : (n == 0 ? Store.shared : "")
@@ -1391,7 +1436,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
                 self?.onChanged()
             }
             preferredLayout = layout
-            mirrorCard.addRow(makeSettingRow(title: "切回 Mac 时", subtitle: "记住本机使用时的屏幕布局。", control: layout))
+            mirrorCard.addRow(makeSettingRow(title: "切回 Mac 时", subtitle: "记住本机使用时的屏幕布局。", scope:.perDevice, control: layout))
             let hdr = ClosureToggle(on: Store.memory.hdr(model))
             hdr.onToggle = { [weak self] on in
                 Store.memory.prefer(.hdr(on), for: model)
@@ -1402,7 +1447,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             detail.font = NSFont.systemFont(ofSize: 11)
             detail.textColor = .secondaryLabelColor
             hdrDetail = detail
-            mirrorCard.addRow(makeSettingRow(title: "切回时开启 HDR", subtitleView: detail, control: hdr))
+            mirrorCard.addRow(makeSettingRow(title: "切回时开启 HDR", subtitleView: detail, scope:.perDevice, control: hdr))
         }
         let statusLbl = NSTextField(labelWithString: "")
         statusLbl.font = NSFont.systemFont(ofSize: 12)
@@ -1418,7 +1463,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         mirrorActionBox.orientation = .horizontal
         mirrorActionBox.spacing = 10
         mirrorActionBox.alignment = .centerY
-        mirrorCard.addRow(makeSettingRow(title: "当前外接屏状态", control: mirrorActionBox))
+        mirrorCard.addRow(makeSettingRow(title: "当前外接屏状态", scope:.local, control: mirrorActionBox))
         addFullWidth(stack, mirrorCard)
         updateMirrorUI()
 
@@ -1478,6 +1523,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         card.addRow(makeSettingRow(
             title: "启用局域网联动",
             subtitle: "自动发现同一局域网内共用显示器的电脑。",
+            scope: .local,
             control: enableToggle
         ))
 
@@ -1505,7 +1551,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             self?.onChanged()
             self?.switchTab(.link)
         }
-        card.addRow(makeSettingRow(title: "共享显示器", control: select))
+        card.addRow(makeSettingRow(title: "共享显示器", scope:.local, control: select))
         addFullWidth(stack,card)
 
         addSectionHeader(stack,"设置同步")
@@ -1523,7 +1569,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             self?.deskChanged(mi_desk_set_role(Int32(i)))
         }
         sync.addRow(makeSettingRow(title:"设置来源",
-            subtitle:"通用设置由各端共同编辑。下方可按设备单独调整。",control:role))
+            subtitle:"加入同一配置后，通用设置可同步。带电脑图标的项目按设备单独设置。",scope:.local,control:role))
         let state = NSTextField(wrappingLabelWithString:"")
         state.font = .systemFont(ofSize:11)
         state.textColor = .secondaryLabelColor
@@ -1540,7 +1586,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         }
         updateSyncState()
 
-        addSectionHeader(stack,"连接诊断",scope:"本机")
+        addSectionHeader(stack,"连接诊断")
         let diagnostics = CardView()
         let reset = NSButton(title: "忘记此电脑",target: self,action: #selector(resetCode))
         reset.bezelStyle = .rounded
@@ -1557,7 +1603,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         ))
 
         diagnostics.addRow(makeSettingRow(title:"移除配对",
-            subtitle:"忘记当前电脑并关闭局域网联动。",control:reset))
+            subtitle:"忘记当前电脑并关闭局域网联动。",scope:.local,control:reset))
         addFullWidth(stack,diagnostics)
         updatePeerUI()
         return stack
@@ -1662,27 +1708,27 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         target.setContentCompressionResistancePriority(.defaultLow,for:.horizontal)
         addFullWidth(stack,header)
 
-        func status(_ card:CardView,_ title:String,_ value:String) {
+        func status(_ card:CardView,_ title:String,_ value:String,scope:DeviceSetting = .local) {
             let summary = NSTextField(labelWithString:value)
             summary.font = .systemFont(ofSize:12)
             summary.textColor = .secondaryLabelColor
-            card.addRow(makeSettingRow(title:title,control:summary))
+            card.addRow(makeSettingRow(title:title,scope:scope,control:summary))
         }
         func toggle(_ card:CardView,_ title:String,_ field:Int32,_ detail:String? = nil) {
             let option = page[field]
-            guard option.value >= 0 else { status(card,title,"暂不可用"); return }
+            guard option.value >= 0 else { status(card,title,"暂不可用",scope:.perDevice); return }
             let control = ClosureToggle(on:option.value == 1)
             control.identifier = NSUserInterfaceItemIdentifier("device-" + String(field))
             control.isEnabled = option.token != 0
             control.onToggle = { [weak self] on in
                 self?.applyDeviceEdit(DeviceEdit(slot:selected.slot,option:option,value:on ? 1 : 0))
             }
-            card.addRow(makeSettingRow(title:title,subtitle:detail,control:control))
+            card.addRow(makeSettingRow(title:title,subtitle:detail,scope:.perDevice,control:control))
         }
         func menu(_ card:CardView,_ title:String,_ field:Int32,_ choices:[(Int32,String)],_ detail:String? = nil) {
             let option = page[field]
             guard let current = choices.firstIndex(where:{ $0.0 == option.value }) else {
-                status(card,title,"暂不可用"); return
+                status(card,title,"暂不可用",scope:.perDevice); return
             }
             let picker = ClosurePopUp(items:choices.map { $0.1 },selected:current)
             picker.identifier = NSUserInterfaceItemIdentifier("device-" + String(field))
@@ -1691,13 +1737,13 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
                 guard choices.indices.contains(i) else { return }
                 self?.applyDeviceEdit(DeviceEdit(slot:selected.slot,option:option,value:choices[i].0))
             }
-            card.addRow(makeSettingRow(title:title,subtitle:detail,control:picker))
+            card.addRow(makeSettingRow(title:title,subtitle:detail,scope:.perDevice,control:picker))
         }
         func screens(_ card:CardView,_ title:String,_ field:Int32) {
             let option = page[field]
             let mask = option.value
             guard (1...16).contains(page.screens), mask >= 0, mask < (1 << page.screens) else {
-                status(card,title,"请在设备上检查屏幕"); return
+                status(card,title,"请在设备上检查屏幕",scope:.perDevice); return
             }
             let labels = (0..<page.screens).map { selected.letter + String($0+1) }
             let picked = labels.indices.filter { mask & (1 << $0) != 0 }
@@ -1728,7 +1774,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
                 add(labels[i] + size,mask ^ bit,mask & bit != 0)
             }
             pick.menu = list
-            card.addRow(makeSettingRow(title:title,control:pick))
+            card.addRow(makeSettingRow(title:title,scope:.perDevice,control:pick))
         }
         if page.os != 0 {
             addSectionHeader(stack,"工具台")
@@ -1774,6 +1820,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         status(local,"设备与同步","设置来源、配对与共享组")
         status(local,"显示器","选择共享屏、管理其他显示器")
         status(local,"键鼠切换","检测设备")
+        if page.os == 2 { status(local,"语音播报","任务识别、音量与播报内容") }
         status(local,"通用",page.os == 2 ? "系统权限、配置文件、更新与日志" : "更新、配置文件与日志")
         addFullWidth(stack,local)
         return stack
@@ -1823,13 +1870,13 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         addFullWidth(stack, clipboard)
         updateClipboardUI()
         guard let hub else { return stack }
-        addSectionHeader(stack, "文件暂存区",scope:"本机")
+        addSectionHeader(stack, "文件暂存区")
         let storage = CardView()
         let shelfState = NSTextField(labelWithString: hub.shelf.headline)
         shelfState.font = .systemFont(ofSize: 11)
         shelfState.textColor = .secondaryLabelColor
         shelfSummary = shelfState
-        storage.addRow(makeSettingRow(title: "同步范围", subtitleView: shelfState,
+        storage.addRow(makeSettingRow(title: "同步范围", subtitleView: shelfState, scope:.local,
             control: button("管理共享", #selector(manageShelf))))
         let retention = NSTextField(labelWithString: "7 天")
         let capacity = NSTextField(labelWithString: "")
@@ -2102,14 +2149,14 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         addSectionHeader(stack,"本机键鼠", action: permissionButton())
         let enabled = ClosureToggle(on:prefs.enabled)
         card.addRow(makeSettingRow(title:"启用键鼠切换",
-            subtitle:"先在每台电脑上配对，必要时可用通道键切回。",control:enabled))
+            subtitle:"先在每台电脑上配对，必要时可用通道键切回。",scope:.perDevice,control:enabled))
         enabled.onToggle = { [weak controller, weak hub] on in
             prefs.enabled = on
             controller?.configure()
             hub?.requestDeskSync()
         }
         addFullWidth(stack,card)
-        addSectionHeader(stack,"联动设备",scope:generalScope)
+        addSectionHeader(stack,"联动设备")
         let models = CardView()
         let mouseKind = Int32(MI_DESK_MOUSE), keyboardKind = Int32(MI_DESK_KEYBOARD)
         let mice = HandoffMouse.allCases, keyboards = HandoffKeyboard.allCases
@@ -2172,15 +2219,16 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         probe.controlSize = .small
         probe.bezelStyle = .rounded
         probe.toolTip = "只检测本机通道，不会切换设备"
-        channels.addRow(makeSettingRow(title:"设备状态",subtitleView:status,control:probe))
+        channels.addRow(makeSettingRow(title:"设备状态",subtitleView:status,scope:.local,control:probe))
         addFullWidth(stack,channels)
 
-        addSectionHeader(stack,"切换方式",scope:generalScope)
+        addSectionHeader(stack,"切换方式")
         let methods = CardView()
         let local = CardView()
-        let directions = mi_desk_layout() != 0 ? methods : local
+        // Map mode shares the two enable flags. Manual edge directions belong to each device.
+        let layout = mi_desk_layout() != 0
+        let directions = layout ? methods : local
         func direction(_ value:HandoffEdge, set:@escaping (HandoffEdge) -> Void) -> ClosurePopUp {
-            let layout = mi_desk_layout() != 0
             let picker = ClosurePopUp(items:layout ? ["关闭","按屏幕排列"] : HandoffEdge.allCases.map { $0.label },
                                       selected:layout && value != .off ? 1 : value.rawValue)
             picker.onSelect = { [weak controller, weak hub] index in
@@ -2191,11 +2239,13 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             }
             return picker
         }
+        let keyHelp = "同一配置中的电脑会同步按键。若收到的按键不受支持或与其他切换按键冲突，会保留本机对应按键。"
         func recorder(_ action:Selector) -> NSButton {
             let button = NSButton(title:"",target:self,action:action)
             button.bezelStyle = .rounded
             button.controlSize = .small
-            button.toolTip = "点击录制键盘按键、鼠标中键或侧键"
+            button.toolTip = "点击录制键盘按键、鼠标中键或侧键。\n" + keyHelp
+            button.setAccessibilityHelp(keyHelp)
             return button
         }
         let count = prefs.triggerScreens.count
@@ -2211,7 +2261,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         edgeStatus.font = .systemFont(ofSize:11)
         edgeStatus.textColor = .secondaryLabelColor
         edgeStatus.preferredMaxLayoutWidth = 280
-        local.addRow(makeSettingRow(title:"触边屏幕",subtitleView:edgeStatus,control:edgeScreens))
+        local.addRow(makeSettingRow(title:"触边屏幕",subtitleView:edgeStatus,scope:.perDevice,control:edgeScreens))
         let edge = direction(prefs.edge) { prefs.edge = $0 }
         let delays = HandoffOptions.delays
         let delay = ClosurePopUp(items:delays.map { "\($0) 毫秒" },selected:delays.firstIndex(of:prefs.delay) ?? 1)
@@ -2222,16 +2272,18 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             hub?.requestDeskSync()
         }
         directions.addRow(makeSettingRow(title:"自动触边",
-            subtitle:"两种触边仅在桌面最外侧生效，避开四角和屏幕接缝。",control:edge))
+            subtitle:"两种触边仅在桌面最外侧生效，避开四角和屏幕接缝。",scope:layout ? nil : .perDevice,control:edge))
         methods.addRow(makeSettingRow(title:"停留时间",control:delay),divider:false)
 
         let chordEdge = direction(prefs.chordEdge) { prefs.chordEdge = $0 }
         let chord = recorder(#selector(recordHandoffChord))
         directions.addRow(makeSettingRow(title:"按键触边",
-            subtitle:"按住指定按键，将指针移到边缘，松开切换。",control:chordEdge))
+            subtitle:"按住指定按键，将指针移到边缘，松开切换。",scope:layout ? nil : .perDevice,control:chordEdge))
         methods.addRow(makeSettingRow(title:"触边按键",control:chord),divider:false)
 
         let directEnabled = ClosureToggle(on:prefs.directEnabled)
+        directEnabled.toolTip = keyHelp
+        directEnabled.setAccessibilityHelp(keyHelp)
         directEnabled.onToggle = { [weak controller, weak hub] on in
             prefs.directEnabled = on
             controller?.configure()
@@ -2248,9 +2300,9 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             hub?.requestDeskSync()
         }
         local.addRow(makeSettingRow(title:"兼容互换键位",
-            subtitle:"本机同时响应 Control 和 Command 互换的组合。也可录制鼠标中键或单独的功能键。",control:alias))
+            subtitle:"本机同时响应 Control 和 Command 互换的组合。也可录制鼠标中键或单独的功能键。",scope:.perDevice,control:alias))
         addFullWidth(stack,methods)
-        addSectionHeader(stack,"触边与键位",scope:"本机")
+        addSectionHeader(stack,"触边与键位")
         addFullWidth(stack,local)
         let feedback = NSTextField(wrappingLabelWithString:"")
         feedback.font = .systemFont(ofSize:11)
@@ -2298,7 +2350,9 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             var info = mapped && !usesEdge ? "要按排列切换，请开启自动触边或按键触边。"
                 : mapped || !usesEdge ? "独立于工具台悬停屏幕，屏幕接缝不会切换。" : names.joined(separator:"\n")
             if usesEdge && (mapped || sides.contains(.top)) {
-                info += "\n顶边优先切换键鼠，稍向下悬停可打开工具台。"
+                info += Permissions.accessibilityTrusted
+                    ? "\n工具台优先。仅在菜单栏空白处向上触边切换。"
+                    : "\n顶边切换已暂停。请在「权限检查」中开启辅助功能，以避开菜单和图标。"
             }
             edgeStatus?.stringValue = info
         }
@@ -2319,11 +2373,14 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         let prefs = hub.preferences
         pinnedMenu = hub.mustKeepMenu
 
-        addSectionHeader(stack, "模块布局",scope:generalScope)
+        addSectionHeader(stack, "模块布局")
         let layout = CardView()
         layout.addRow(makeSettingRow(title: "显示与排序",
-            subtitle: "选择模块，调整顺序和暂存区宽度。", control: button("编辑布局", #selector(editLayout))))
+            subtitle: "调整模块顺序和暂存区宽度。语音播报模块的位置和显示状态仅保存在本机。", control: button("编辑布局", #selector(editLayout))))
         let hot = ClosurePopUp(items: HubShortcut.menu.map { $0.label }, selected: HubShortcut.menu.firstIndex(of:prefs.shortcut) ?? 0)
+        let hotHelp = "同一配置中的电脑会同步所选快捷键。若本机快捷键已被占用，仍可从菜单栏打开工具台。"
+        hot.toolTip = hotHelp
+        hot.setAccessibilityHelp(hotHelp)
         hot.onSelect = { [weak self, weak hub] index in
             guard HubShortcut.menu.indices.contains(index) else { return }
             prefs.shortcut = HubShortcut.menu[index]
@@ -2345,7 +2402,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         layout.addRow(makeSettingRow(title:"触发区域", subtitle:"调整顶部区域的宽度和深度，保留完整刘海。", control:extent))
         addFullWidth(stack, layout)
 
-        addSectionHeader(stack, "呼出方式",scope:"本机")
+        addSectionHeader(stack, "呼出方式")
         let triggers = CardView()
         let hover = ClosurePopUp(items: HubHover.allCases.map { $0.label }, selected: prefs.hover.rawValue)
         hover.onSelect = { [weak self, weak hub] index in
@@ -2356,14 +2413,14 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             self?.switchTab(.hub)
         }
         triggers.addRow(makeSettingRow(title: "悬停展开",
-            subtitle: "拖动文件靠近顶部可直接展开。", control: hover))
+            subtitle: "拖动文件靠近顶部可直接展开。", scope:.perDevice, control: hover))
 
         let count = prefs.triggerScreens.count
         let screens = button(count == 0 ? "全部显示器" : "已选 \(count) 块", #selector(chooseTriggerScreens(_:)))
         screens.setAccessibilityLabel("选择悬停展开的屏幕")
         screens.isEnabled = prefs.hover != .off
         screens.toolTip = count == 0 ? "包括之后连接的显示器" : prefs.triggerScreens.values.sorted().joined(separator:"、")
-        triggers.addRow(makeSettingRow(title:"触发屏幕", subtitle:"仅控制工具台悬停，键鼠触边屏幕可单独设置。", control:screens))
+        triggers.addRow(makeSettingRow(title:"触发屏幕", subtitle:"仅控制工具台悬停，键鼠触边屏幕可单独设置。", scope:.perDevice, control:screens))
 
         addFullWidth(stack, triggers)
 
@@ -2377,7 +2434,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             hub?.requestDeskSync()
         }
         menu.addRow(makeSettingRow(title: "显示菜单栏图标", subtitle: hub.mustKeepMenu ?
-            "没有其他可用入口，已保留图标。" : "左键打开工具台，右键显示菜单。", control: icon))
+            "没有其他可用入口，已保留图标。" : "左键打开工具台，右键显示菜单。", scope:.perDevice, control: icon))
         addFullWidth(stack, menu)
         return stack
     }
@@ -2387,7 +2444,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     private func addVoiceSettings(_ stack: NSStackView) {
         let service = AgentVoice.shared
         let options = service.preferences
-        addSectionHeader(stack, "智能体语音播报", scope: "仅本机")
+        addSectionHeader(stack, "智能体语音播报")
         let card = CardView()
         let enabled = ClosureToggle(on: options.enabled)
         let detect = ClosureToggle(on: options.automatic)
@@ -2427,14 +2484,14 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             if let hub = self?.hub { hub.setVoiceEnabled(on) }
             else { service.update { $0.enabled = on } }
         }
-        card.addRow(makeSettingRow(title:"语音播报", subtitleView:status, control:enabled))
+        card.addRow(makeSettingRow(title:"语音播报", subtitleView:status, scope:.local, control:enabled))
         card.addRow(makeSettingRow(title:"播报音量",subtitle:"也可在工具台的机器人图标上滚动调节。",
-                                   control:volumeControl))
+                                   scope:.local,control:volumeControl))
 
         detect.isEnabled = options.enabled
         detect.onToggle = { on in service.update { $0.automatic = on } }
         card.addRow(makeSettingRow(title:"自动识别本机任务",
-            subtitleView:sources, control:detect))
+            subtitleView:sources, scope:.local, control:detect))
 
         let mode = ClosurePopUp(items:["智能体和对话名","仅智能体"],selected:options.titles ? 0 : 1)
         mode.setAccessibilityLabel("播报内容")
@@ -2443,12 +2500,13 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         test.toolTip = "使用示例任务试听，不会启动自动识别"
         let choice = NSStackView(views:[mode,test])
         choice.spacing = 8
-        card.addRow(makeSettingRow(title:"播报内容",control:choice))
+        card.addRow(makeSettingRow(title:"播报内容",scope:.local,control:choice))
         attention.isEnabled = options.enabled
         attention.onToggle = { on in service.update { $0.attention = on } }
-        card.addRow(makeSettingRow(title:"等待确认时提醒",control:attention))
+        card.addRow(makeSettingRow(title:"等待确认时提醒",scope:.local,control:attention))
         card.addRow(makeSettingRow(title:"其他接入方式",
             subtitle:"通过事件命令接收智能体的完成、确认或失败通知。",
+            scope:.local,
             control:button("接入智能体", #selector(agentVoiceGuide))))
         addFullWidth(stack,card)
     }
@@ -2514,7 +2572,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     private func buildGeneralTab() -> NSView {
         let stack = makePageStack()
 
-        addSectionHeader(stack, "启动与权限",scope:"本机")
+        addSectionHeader(stack, "启动与权限")
         let genCard = CardView()
 
         #if HUB_PREVIEW
@@ -2534,8 +2592,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             }
             self?.onChanged()
         }
-        genCard.addRow(makeSettingRow(title: "开机自动启动", control: autoToggle))
-        genCard.addRow(makeSettingRow(title:"系统权限",subtitle:"查看各项功能的授权状态。",control:permissionButton()))
+        genCard.addRow(makeSettingRow(title: "开机自动启动", scope:.local, control: autoToggle))
+        genCard.addRow(makeSettingRow(title:"系统权限",subtitle:"查看各项功能的授权状态。",scope:.local,control:permissionButton()))
         addFullWidth(stack,genCard)
         addVoiceSettings(stack)
         let quit = button("退出 OrbitHub", #selector(NSApplication.terminate(_:)))
@@ -2549,6 +2607,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         updates.addRow(makeSettingRow(
             title: "配置文件",
             subtitle: "查看显示器配置和诊断日志。",
+            scope: .local,
             control: cfgBtn
         ))
 
@@ -2563,7 +2622,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         let verRight = NSStackView(views: [updBtn, aboutBtn])
         verRight.orientation = .horizontal
         verRight.spacing = 8
-        updates.addRow(makeSettingRow(title: "当前版本 v\(Link.version)", control: verRight))
+        updates.addRow(makeSettingRow(title: "当前版本 v\(Link.version)", scope:.local, control: verRight))
 
         addFullWidth(stack, updates)
 
@@ -2585,7 +2644,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         let diagBtns = NSStackView(views: [refreshBtn, openLogBtn])
         diagBtns.orientation = .horizontal
         diagBtns.spacing = 6
-        diagCard.addRow(makeSettingRow(title: "状态", subtitleView: summary, control: diagBtns))
+        diagCard.addRow(makeSettingRow(title: "状态", subtitleView: summary, scope:.local, control: diagBtns))
 
         let diag = NSTextView(frame: NSRect(x: 0, y: 0, width: 460, height: 150))
         diag.minSize = NSSize(width: 0, height: 0)
@@ -2635,15 +2694,6 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         s.alignment = .leading
         s.spacing = 8
         return s
-    }
-
-    private var generalScope: String {
-        #if HUB_PREVIEW
-        return "各设备同步"
-        #else
-        let role = mi_desk_role()
-        return role == Int32(MI_DESK_HOST) || role == Int32(MI_DESK_FOLLOW) ? "各设备同步" : "仅本机"
-        #endif
     }
 
     private func addSectionHeader(_ stack: NSStackView, _ title: String, action: NSButton? = nil, scope:String? = nil) {
@@ -2708,8 +2758,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         return wrap
     }
 
-    private func makeSettingRow(title: String, subtitle: String? = nil,
-                                subtitleView: NSView? = nil, control: NSView) -> NSView {
+    private func makeSettingRow(title: String, subtitle: String? = nil, subtitleView: NSView? = nil,
+                                scope: DeviceSetting? = nil, control: NSView) -> NSView {
         let titleLbl = NSTextField(labelWithString: title)
         titleLbl.font = NSFont.systemFont(ofSize: 13, weight: .regular)
         titleLbl.textColor = .labelColor
@@ -2719,7 +2769,28 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         leftStack.alignment = .leading
         leftStack.spacing = 2
         leftStack.translatesAutoresizingMaskIntoConstraints = false
-        leftStack.addArrangedSubview(titleLbl)
+        if let scope {
+            let icon = DeviceSetting.marker(help:scope.help)
+            icon.translatesAutoresizingMaskIntoConstraints = false
+            icon.widthAnchor.constraint(equalToConstant:14).isActive = true
+            icon.heightAnchor.constraint(equalToConstant:14).isActive = true
+            let heading = NSStackView(views:[titleLbl,icon])
+            heading.orientation = .horizontal
+            heading.alignment = .centerY
+            heading.spacing = 5
+            titleLbl.toolTip = scope.help
+            titleLbl.setAccessibilityLabel(title + "，" + DeviceSetting.legend)
+            titleLbl.setContentHuggingPriority(.required,for:.horizontal)
+            control.setAccessibilityHelp(scope.help)
+            if let group = control as? NSStackView {
+                for item in group.arrangedSubviews where item is NSControl {
+                    item.setAccessibilityHelp(scope.help)
+                }
+            }
+            leftStack.addArrangedSubview(heading)
+        } else {
+            leftStack.addArrangedSubview(titleLbl)
+        }
 
         if let sub = subtitle, !sub.isEmpty {
             let subLbl = NSTextField(wrappingLabelWithString: sub)

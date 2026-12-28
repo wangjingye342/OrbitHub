@@ -11,7 +11,8 @@ enum {
     MI_HANDOFF_OTHER_MOUSE=10,
     // A selected Bluetooth keyboard was enumerated but could not be verified.
     MI_HANDOFF_KEYBOARD_BUSY=11, MI_HANDOFF_KEYBOARD_INTERFACE=12,
-    MI_HANDOFF_KEYBOARD_REPLY=13, MI_HANDOFF_KEYBOARD_WRITE=14
+    MI_HANDOFF_KEYBOARD_REPLY=13, MI_HANDOFF_KEYBOARD_WRITE=14,
+    MI_HANDOFF_CANCELLED=15
 };
 enum { MI_VERTICAL=1, MI_K380=2, MI_MASTER3=3, MI_MX_KEYS=4 };
 // Hosts are the one-based channels observed before any change, 0 if unknown.
@@ -21,11 +22,18 @@ enum { MI_HANDOFF_PROBE=0, MI_HANDOFF_SEND=1 };
 // validates the route without changing either channel. Only SEND can switch.
 MIHandoffResult mi_handoff_route(int mouse_local,int keyboard_local,int mouse_target,
                                  int keyboard_target,int mouse,int keyboard,int send);
-// Edge gestures can supply a platform-specific snapshot of the pointing
-// device. Borrowed synchronously by mi_handoff_scan, never retained.
+// A non-NULL platform-specific pointer snapshot applies the same source
+// checks to both edge probes and sends. NULL leaves manual checks and
+// shortcuts independent of pointer motion. Borrowed only during the scan.
 MIHandoffResult mi_handoff_route_from(int mouse_local,int keyboard_local,int mouse_target,
                                       int keyboard_target,int mouse,int keyboard,int send,
                                       const void *source);
+// Optional confirmation runs synchronously once after both devices pass
+// preflight and before the first ChangeHost. Return zero to cancel both.
+// Probes never call confirm. The context is borrowed for this call only.
+MIHandoffResult mi_handoff_route_guarded(int mouse_local,int keyboard_local,int mouse_target,
+                                         int keyboard_target,int mouse,int keyboard,int send,
+                                         const void *source,int (*confirm)(void *),void *context);
 #if defined(__APPLE__) || defined(MI_HANDOFF_TEST_IOKIT)
 typedef struct { int product, location; } MIHandoffPointer;
 void mi_handoff_watch_motion(int enabled);
@@ -46,6 +54,8 @@ typedef struct {
     unsigned int request;
     MIHandoffRoute devices[2];
     const void *source;
+    int (*confirm)(void *);
+    void *confirm_context;
 } MIHandoff;
 int mi_handoff_matches(const unsigned char *out,const unsigned char *in,int length);
 // Logitech product ID to direct model, 0 for a receiver, -1 for unsupported.
