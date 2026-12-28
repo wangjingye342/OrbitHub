@@ -2,6 +2,7 @@
 // validated tag from the update channel, never an arbitrary download URL.
 import Foundation
 import CryptoKit
+import Security
 import Darwin
 
 enum Update {
@@ -85,6 +86,41 @@ enum Update {
         let bundle = Bundle.main
         return (bundle.object(forInfoDictionaryKey: "OrbitHubReleaseVersion") as? String)
             ?? (bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0.0.0"
+    }
+
+    // Use the same designated requirement macOS evaluates across updates.
+    // Only a digest is saved with a user-entered checklist note. It never
+    // authorizes access or replaces a signature or system permission check.
+    static func requirement(at url: URL) -> SecRequirement? {
+        var code: SecStaticCode?
+        var requirement: SecRequirement?
+        guard SecStaticCodeCreateWithPath(url as CFURL, [], &code) == errSecSuccess,
+              let code, SecCodeCopyDesignatedRequirement(code, [], &requirement) == errSecSuccess else { return nil }
+        return requirement
+    }
+
+    static func identityToken(at url: URL) -> String? {
+        var binary: CFData?
+        guard let requirement = requirement(at: url),
+              SecRequirementCopyData(requirement, [], &binary) == errSecSuccess,
+              let binary else { return nil }
+        return Data(SHA256.hash(data: binary as Data)).base64EncodedString()
+    }
+
+    static let currentIdentity = identityToken(at: Bundle.main.bundleURL)
+
+    // A new release can keep the team but change its signing identifier or
+    // requirements. Check the installed app's actual DR as well as the team
+    // rule on both the extracted archive and the final staged copy.
+    static func preservingIdentity(_ rule: String?, source: URL, signed: Bool) throws -> String? {
+        guard signed else { return rule } // A temporary signature is per build.
+        var text: CFString?
+        guard let rule, let original = requirement(at: source),
+              SecRequirementCopyString(original, [], &text) == errSecSuccess,
+              let text, CFStringGetLength(text) > 0 else {
+            throw Failed(message: "无法核对当前应用的签名身份，已保留当前版本。")
+        }
+        return "(\(rule)) and (\(text))"
     }
 
     // Inspect each Location ourselves, including the asset CDN handoff.
@@ -339,7 +375,8 @@ enum Update {
             throw simple("安装包中的应用或版本不匹配。")
         }
         guard let current = Bundle(url: source)?.infoDictionary else { throw simple("无法核对当前应用。") }
-        let requirement = try signingRequirement(current: current, incoming: metadata)
+        let teamRule = try signingRequirement(current: current, incoming: metadata)
+        let requirement = try preservingIdentity(teamRule, source: source, signed: current["OrbitHubSigningTeam"] != nil)
         let verify = Process()
         verify.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
         let signingOptions = requirement.map { ["-R", "=" + $0] } ?? []

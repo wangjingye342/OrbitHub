@@ -33,7 +33,7 @@ struct Controller {
     int manualEdge=Off,manualChord=Off;
     bool spatial=false;
     std::array<Gate,4> gate{},chord{};
-    std::array<MIEdgeFeedback,4> feedback{};
+    MIHandoffNotices notices{};
     uint64_t revision=0;
     ULONGLONG retryDeviceAt=0;
     int waitSide=Off,pendingDwell=-1;
@@ -66,12 +66,6 @@ void timer(bool activeDwell=false){
 
 void watchKeyboard() {
     mi_desk_k380_watch(ctl.receiver && ctl.options.enabled && !ctl.worker ? mi_handoff_k380_presence : nullptr);
-}
-void explain(int reason,HMONITOR monitor) {
-    if(reason<=MI_EDGE_QUIET)return;
-    WCHAR message[96]={};
-    MultiByteToWideChar(CP_UTF8,0,mi_edge_text(reason),-1,message,96);
-    ClipHud_HandoffAt(message,TRUE,monitor);
 }
 struct Operation {
     HWND receiver;
@@ -140,8 +134,9 @@ unsigned __stdcall dispatch(void *context){
 void run(bool probe,MIDeskRoute route,HANDLE source=nullptr,HMONITOR monitor=nullptr,int side=Off,
          Gate gesture={}) {
     if(!ctl.receiver || ctl.recording || ctl.worker || (!probe && !ctl.options.enabled))return;
-    ctl.gate={};ctl.chord={};ctl.feedback={};ctl.releaseBy=0;timer();
+    ctl.gate={};ctl.chord={};ctl.releaseBy=0;timer();
     if(route.slot<0) {
+        if(side!=Off)return;
         status(mi_desk_self()<0 ? L"请先在「设备与同步」载入配置" :
                mi_desk_role()==MI_DESK_HOST && !mi_desk_member(1) ? L"请先让另一台电脑加入同步" :
                L"请检查设置来源和屏幕排列");
@@ -156,29 +151,35 @@ void run(bool probe,MIDeskRoute route,HANDLE source=nullptr,HMONITOR monitor=nul
     mi_desk_k380_watch(nullptr);
     ctl.worker=reinterpret_cast<HANDLE>(_beginthreadex(nullptr,0,dispatch,&work,0,nullptr));
     if(!ctl.worker){
-        watchKeyboard();status(L"无法启动设备检测");
-        if(!probe)ClipHud_HandoffAt(ctl.status,TRUE,monitor);
+        watchKeyboard();
+        if(work.early)return; // The user has not completed the dwell.
+        status(L"无法启动设备检测");
+        if(!probe && mi_handoff_should_notify(&ctl.notices,GetTickCount64(),MI_HANDOFF_FAILED,side!=Off))
+            ClipHud_HandoffAt(ctl.status,TRUE,monitor);
         return;
     }
     if(work.early)timer(true);
     // An unrelated pointer at the edge should leave the last manual check intact.
-    if(!source)status(probe?L"正在检测键鼠…":L"正在检查通道…");
+    if(side==Off)status(probe?L"正在检测键鼠…":L"正在检查通道…");
 }
 
+int cancellationReason(bool final,EdgePosition *position=nullptr);
 void finish() {
     if(!ctl.worker)return;
     WaitForSingleObject(ctl.worker,INFINITE);
     const auto &result=work.result;
     const int code=result.code;
+    const bool edge=work.side!=Off;
+    // A preflight can fail without asking for final approval. Ignore stale
+    // results if the gesture ended while the device was waking up.
+    const bool ignored=edge && (mi_handoff_ignore_edge_result(code) ||
+                                (mi_handoff_preflight_failure(code) && cancellationReason(true)));
     CloseHandle(ctl.worker);ctl.worker=nullptr;
     if(work.early)timer();
     watchKeyboard();
-    if(work.source && (code==MI_HANDOFF_OTHER_MOUSE || code==MI_HANDOFF_CANCELLED)){
-        int reason=code==MI_HANDOFF_OTHER_MOUSE?MI_EDGE_POINTER:work.cancellation;
-        explain(reason?reason:MI_EDGE_CANCELLED,work.monitor);
-        return;
-    }
-    ctl.cooldown=GetTickCount64()+MI_EDGE_COOLDOWN_MS;
+    if(ignored)return;
+    const auto now=GetTickCount64();
+    ctl.cooldown=now+MI_EDGE_COOLDOWN_MS;
     const auto &o=work.route;
     const int location=code==MI_HANDOFF_MOUSE_ONLY ? mi_desk_k380_location(o.slot) : 0;
     char text[192]={};
@@ -187,7 +188,8 @@ void finish() {
     MultiByteToWideChar(CP_UTF8,0,text,-1,message,96);
     status(message);
     if(work.probe){ctl.tested=o;ctl.probed=true;}
-    if(!work.probe)ClipHud_HandoffAt(message,mi_handoff_warn(code,location),work.monitor);
+    if(!work.probe && mi_handoff_should_notify(&ctl.notices,now,code,edge))
+        ClipHud_HandoffAt(message,mi_handoff_warn(code,location),work.monitor);
 }
 bool available(ULONGLONG now) {
     return ctl.options.enabled && !ctl.recording && !ctl.worker && now>=ctl.cooldown &&
@@ -228,59 +230,49 @@ bool gestureHeld(const Options &o,bool chord) {
            && !(o.direct && down(o.directKey.key));
 }
 void advanceDwell(ULONGLONG now);
-void edges(HMONITOR at,RECT r,POINT p,ULONGLONG now,int busyReason=0) {
+void edges(HMONITOR at,RECT r,POINT p,ULONGLONG now) {
     if(preparing()){advanceDwell(now);return;}
     const auto &o=ctl.options;
-    if(!EqualRect(&r,&ctl.screen)){ctl.gate={};ctl.chord={};ctl.feedback={};ctl.screen=r;}
+    if(!EqualRect(&r,&ctl.screen)){ctl.gate={};ctl.chord={};ctl.screen=r;}
     const bool mapped=mi_desk_layout()!=0;
     for(int side=Left;side<=Bottom;side++){
         bool automatic=o.edge && (mapped || side==o.edge);
         bool chord=o.chordEdge && (mapped || side==o.chordEdge);
         if(!automatic && !chord)continue;
         auto &normal=ctl.gate[side-1],&held=ctl.chord[side-1];
-        auto &report=ctl.feedback[side-1];
         auto d=EdgePosition::at(side,r,p);
         MIDeskRoute route={};route.slot=-1;
         int reason=MI_EDGE_CLEAR;
         bool useChord=false;
-        if(!d.distance && (normal.armed || held.armed || report.armed)){
+        if(!d.distance && (normal.armed || held.armed)){
             useChord=chord && gestureHeld(o,true);
             const bool click=mainButton() || (!useChord && otherButton());
             const int area=click?MI_EDGE_QUIET:blockReason(at,r,side,p);
             const bool pointer=ctl.motionSource && now-ctl.movedAt<=ULONGLONG(o.delay()+250);
-            reason=mi_edge_reason(area,d.corner<MI_EDGE_CORNER_SIZE,busyReason,automatic,useChord,
+            reason=mi_edge_reason(area,d.corner<MI_EDGE_CORNER_SIZE,0,automatic,useChord,
                                   !gestureHeld(o,false),false,pointer);
             if(!reason){
                 route=mi_desk_route(side,p.x,p.y);
                 if(route.slot<0)reason=MI_EDGE_NO_TARGET;
-                else if(!normal.armed && !held.armed)reason=MI_EDGE_REARM;
             }
         }
-        if(!busyReason){
-            if(chord && held.sample(at,d.distance,d.corner,reason || !useChord,now,MI_EDGE_HELD_MS,route)){
-                ctl.feedback={};
-                latch(now,o.chordKey,route,at,side);
-                return;
-            }
-            if(automatic && normal.sample(at,d.distance,d.corner,reason || useChord,now,o.delay(),route)){
-                run(false,route,ctl.motionSource,at,side);
-                return;
-            }
-            if(automatic && normal.preparing(o.delay())){
-                run(false,route,ctl.motionSource,at,side,normal);
-                return;
-            }
+        if(chord && held.sample(at,d.distance,d.corner,reason || !useChord,now,MI_EDGE_HELD_MS,route)){
+            latch(now,o.chordKey,route,at,side);
+            return;
         }
-        // Win32's RECT is half open; distance 1 is still inside the screen.
-        if(report.touching && d.distance>0 && mainButton())reason=MI_EDGE_QUIET;
-        int notice=mi_edge_feedback(&report,now,d.distance==1?2:d.distance,reason,
-                                    automatic?o.delay():MI_EDGE_HELD_MS);
-        if(notice){explain(notice,at);return;}
+        if(automatic && normal.sample(at,d.distance,d.corner,reason || useChord,now,o.delay(),route)){
+            run(false,route,ctl.motionSource,at,side);
+            return;
+        }
+        if(automatic && normal.preparing(o.delay())){
+            run(false,route,ctl.motionSource,at,side,normal);
+            return;
+        }
     }
 }
 // Remember abandoned gestures even when a Bluetooth wake-up lasts long
 // enough for the pointer to return. Check the route again just before I/O.
-int cancellationReason(bool final,EdgePosition *position=nullptr) {
+int cancellationReason(bool final,EdgePosition *position) {
     if(work.cancellation)return work.cancellation;
     if(!ctl.worker || !work.side || !ctl.options.enabled || ctl.recording || !IsWindowEnabled(ctl.target))return MI_EDGE_CANCELLED;
     if(mainButton() || otherButton())return MI_EDGE_QUIET;
@@ -303,12 +295,7 @@ void advanceDwell(ULONGLONG now) {
     int reason=cancellationReason(true,&d);
     if(!reason && (now<gate.previous || now-gate.previous>MI_EDGE_GAP_MS))reason=MI_EDGE_CANCELLED;
     if(!reason && now-ctl.movedAt>ULONGLONG(delay+250))reason=MI_EDGE_POINTER;
-    if(reason){
-        if(reason==MI_EDGE_CANCELLED && now>=gate.began && now-gate.began<ULONGLONG(delay))
-            reason=now-gate.began<65?MI_EDGE_QUIET:MI_EDGE_SHORT;
-        rejectGesture(reason);
-        return;
-    }
+    if(reason){rejectGesture(reason);return;}
     // The current monitor, edge, corner, source and live route just passed
     // cancellationReason. Only this continuation can release early I/O.
     if(gate.sample(work.monitor,d.distance,d.corner,false,now,delay,work.route))
@@ -337,22 +324,10 @@ void sample() {
         if(ctl.worker && work.side)work.cancellation=cancellationReason(false);
         ctl.gate={};ctl.chord={};
         if(ctl.releaseBy){ctl.releaseBy=0;timer();}
-        if(ctl.options.enabled && !ctl.recording && (ctl.worker || now<ctl.cooldown)){
-            POINT p;MONITORINFO info={};info.cbSize=sizeof(info);
-            auto at=GetCursorPos(&p)?MonitorFromPoint(p,MONITOR_DEFAULTTONULL):nullptr;
-            if(at && GetMonitorInfoW(at,&info))edges(at,info.rcMonitor,p,now,ctl.worker?MI_EDGE_BUSY:MI_EDGE_COOLDOWN);
-        }
         return;
     }
     if(ctl.releaseBy){
         if(now>=ctl.releaseBy || !stillPending()){
-            if(ctl.waitScreen){
-                POINT p;
-                if(!mainButton() && GetCursorPos(&p) && Hub_HandoffBlock(ctl.waitScreen,&ctl.screen,p)!=MI_EDGE_QUIET){
-                    bool changed=PtInRect(&ctl.screen,p) && !sameRoute(ctl.pendingRoute,mi_desk_route(ctl.waitSide,p.x,p.y));
-                    explain(changed?MI_EDGE_CHANGED:MI_EDGE_RELEASE,ctl.waitScreen);
-                }
-            }
             ctl.releaseBy=0;timer();return;
         }
         if(!modifiers() && !otherButton() && !down(ctl.pending.key))
@@ -374,16 +349,9 @@ void mouseMoved(HANDLE device,ULONGLONG now) {
         rejectGesture(MI_EDGE_POINTER);
         // A different pointer must not inherit another device's dwell or
         // pending chord. A direct shortcut is independent of pointer motion.
-        HMONITOR active=ctl.releaseBy?ctl.waitScreen:nullptr;
-        for(auto &g:ctl.gate)if(g.began){active=g.monitor;g={};}
-        for(auto &g:ctl.chord)if(g.began){active=g.monitor;g={};}
+        for(auto &g:ctl.gate)if(g.began)g={};
+        for(auto &g:ctl.chord)if(g.began)g={};
         if(ctl.releaseBy && ctl.waitScreen){ctl.releaseBy=0;timer();}
-        if(active){
-            ctl.feedback={};
-            POINT p;
-            if(!mainButton() && GetCursorPos(&p) && Hub_HandoffBlock(active,&ctl.screen,p)!=MI_EDGE_QUIET)
-                explain(MI_EDGE_POINTER,active);
-        }
         ctl.motionSource=device;
     }
     ctl.movedAt=now;
@@ -477,7 +445,7 @@ bool configure(HWND owner,const Options &next,bool background=false) {
         MessageBoxW(owner,L"无法保存键鼠设置。",L"键鼠切换",MB_OK|MB_ICONINFORMATION);
         return false;
     }
-    ctl.options=next;ctl.gate={};ctl.chord={};ctl.feedback={};ctl.releaseBy=0;watchKeyboard();
+    ctl.options=next;ctl.gate={};ctl.chord={};ctl.releaseBy=0;watchKeyboard();
     timer();status(idle);
     return true;
 }
@@ -516,7 +484,7 @@ void HandoffShutdown() {
 }
 void HandoffResetGesture() {
     rejectGesture(MI_EDGE_CHANGED);
-    ctl.gate={};ctl.chord={};ctl.feedback={};ctl.releaseBy=0;ctl.waitScreen=nullptr;
+    ctl.gate={};ctl.chord={};ctl.releaseBy=0;ctl.waitScreen=nullptr;
     timer();
 }
 int HandoffEnabled(){return ctl.options.enabled;}

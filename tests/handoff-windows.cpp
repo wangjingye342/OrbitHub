@@ -76,27 +76,28 @@ extern "C" int Hub_HandoffBlock(HMONITOR,const RECT*,POINT){
     return inHub?MI_EDGE_QUIET:allowed?MI_EDGE_CLEAR:MI_EDGE_NOT_SELECTED;
 }
 static int (*watching)();
-static int location,mouseOnlyTips,explanations;
+static int location,mouseOnlyTips,notices;
 static HMONITOR lastMonitor;
 static WCHAR lastHud[96];
 static bool lastWarning;
 extern "C" void mi_desk_k380_watch(int (*read)()){watching=read;}
 extern "C" int mi_handoff_k380_presence(){return MI_K380_UNKNOWN;}
 extern "C" int mi_desk_k380_location(int target){assert(target==1);return location;}
-static int rolePick=-1,roleWarnings,mouseWarnings;
+static int rolePick=-1,roleWarnings,mouseWarnings,routeWarnings;
 extern "C" void ClipHud_Handoff(const WCHAR *text,BOOL warning){
     assert(*text);
     if(warning && wcsstr(text,L"仅发现"))++mouseWarnings;
+    else if(warning && wcsstr(text,L"屏幕排列"))++routeWarnings;
     else if(warning){assert(rolePick==0 && wcsstr(text,L"设备与同步"));++roleWarnings;}
     else ++tips;
 }
 extern "C" void ClipHud_HandoffAt(const WCHAR *text,BOOL warning,HMONITOR monitor){
+    ++notices;
     lastMonitor=monitor;
     lastWarning=warning;
     lstrcpynW(lastHud,text,96);
     if(wcsstr(text,L"仅鼠标"))++mouseOnlyTips;
-    else if(warning && wcsstr(text,L"未切换 · "))++explanations;
-    else ClipHud_Handoff(text,warning);
+    else if(!warning || wcsstr(text,L"仅发现"))ClipHud_Handoff(text,warning);
 }
 static MIHandoffResult simulated{0,2,1};
 static MIDeskRoute route{1,2,2,1,1,2,1};
@@ -136,6 +137,8 @@ extern "C" MIHandoffResult mi_handoff_route_guarded(int m,int k,int mt,int kt,in
     mouseTo=mt;keyboardTo=kt;keyboardModel=keyboard;
     source=from?*static_cast<const HANDLE *>(from):nullptr;
     if(source==mouseB)return MIHandoffResult{MI_HANDOFF_OTHER_MOUSE,0,0};
+    if(simulated.code==MI_HANDOFF_WRONG_HOST || simulated.code==MI_HANDOFF_NO_MOUSE ||
+       simulated.code==MI_HANDOFF_NONE)return simulated; // no writes or final confirmation
     if(confirm){
         ++preflights;
         if(!confirm(context))return MIHandoffResult{MI_HANDOFF_CANCELLED,0,0};
@@ -224,7 +227,7 @@ int main(){
     auto owns=[&](int i,int y){return !!canStartEdge(screen,&desktop[i],{700,y});};
     hit(1,500,10);assert(!owns(1,1079));hit(1,1079,100);hit(1,1079,200); // internal seam
     assert(!ctl.worker && !ctl.releaseBy);
-    assert(explanations==1 && lastMonitor==screen && wcsstr(lastHud,L"桌面外沿"));
+    assert(notices==1); // only the earlier explicit shortcut
     hit(2,1800,300);
     assert(owns(2,2159) && !owns(2,2158));
     mockDown[VK_LBUTTON]=true;assert(!owns(2,2159));mockDown[VK_LBUTTON]=false;
@@ -240,7 +243,7 @@ int main(){
     assert(authorizations==1);
     allowed=false;hit(2,1600,500);hit(2,2159,600);hit(2,2159,750);
     assert(!ctl.worker);allowed=true;
-    assert(explanations==2 && wcsstr(lastHud,L"未启用触边"));
+    assert(notices==2 && lastMonitor==screen && !lastWarning);
     ctl.cooldown=0;
     auto now=GetTickCount64();
     hit(0,-500,now);assert(!owns(0,-800));
@@ -254,6 +257,7 @@ int main(){
     hit(0,-500,now+275);hit(0,-800,now+300);hit(0,-800,now+350);
     assert(ctl.releaseBy);
     pointer.y=-740;sample();assert(!ctl.releaseBy && !ctl.worker); // backed away
+    assert(notices==2);
     hit(0,-500,now+375);hit(0,-800,now+410);hit(0,-800,now+465);
     assert(ctl.releaseBy && !ctl.worker);
     sample();assert(calls==4);
@@ -313,10 +317,11 @@ int main(){
     simulated={0,2,3};mapped=1;routeSide=Bottom;
     HandoffProbe();drain();assert(!sendMode && keyboardModel==MI_MX_KEYS && keyboardFrom==3);
     HandoffConfigure(win,1,Top);ctl.cooldown=0;
+    int before=notices;
     hit(0,-500,10);hit(0,-800,100);hit(0,-800,222); // no neighbor in map
-    assert(!ctl.worker && calls==9);
+    assert(!ctl.worker && calls==9 && notices==before);
     hit(1,500,300);hit(1,1079,320);hit(1,1079,440); // local seam
-    assert(!ctl.worker && calls==9);
+    assert(!ctl.worker && calls==9 && notices==before);
     hit(2,1800,500);assert(owns(2,2159));hit(2,2159,520);hit(2,2159,625);drain();
     assert(calls==10 && sendMode==MI_HANDOFF_SEND && mouseTo==3 && keyboardTo==1 && keyboardModel==MI_MX_KEYS);
     assert(!wcscmp(HandoffStatus(),L"已发送 · 鼠标 3 · 键盘 1"));
@@ -357,7 +362,7 @@ int main(){
     rolePick=2;HandoffDeskPrompt(win);assert(roleWarnings==1 && !ctl.recording);
     route.slot=-1;HandoffProbe();assert(!ctl.worker && calls==10);
     // Edge gestures follow the latest moving pointer. An auxiliary mouse
-    // explains the rejection without erasing a probe or taking the cooldown.
+    // leaves the HUD, previous probe and cooldown untouched.
     route.slot=1;HandoffTriggers(win,0,Bottom,1);
     assert(rawMouse && bound);
     HandoffProbe();drain();assert(!source && !sendMode && ctl.probed);
@@ -372,10 +377,10 @@ int main(){
     };
     ctl.cooldown=0;
     move(mouseB);move(mouseA,0);assert(ctl.motionSource==mouseB);
-    now=GetTickCount64();int shown=tips;
+    now=GetTickCount64();int shown=tips;before=notices;
     edge(0,-450,now);edge(0,-800,now+10);edge(0,-800,now+115);drain();
     assert(calls==12 && source==mouseB && !mouseWarnings && tips==shown && !ctl.cooldown && ctl.probed);
-    assert(wcsstr(lastHud,L"所选鼠标") && lastMonitor==screen);
+    assert(notices==before);
     pressed=true;
     edge(2,1800,now+120);edge(2,2159,now+140);edge(2,2159,now+193);
     assert(ctl.releaseBy);pressed=false;sample();drain();
@@ -392,7 +397,7 @@ int main(){
     edge(0,-450,now+500);edge(0,-800,now+520);edge(0,-800,now+625);
     move(mouseB);now=GetTickCount64();
     edge(0,-450,now);edge(0,-800,now+12);move(mouseA);edge(0,-800,now+120);
-    assert(!ctl.worker && calls==13 && !mouseWarnings && tips==shown);
+    assert(!ctl.worker && calls==13 && !mouseWarnings && tips==shown && notices==before && ctl.probed);
     // An explicit shortcut and a manual check still explain the mismatch.
     simulated={MI_HANDOFF_OTHER_MOUSE,0,0};
     HandoffProbe();drain();assert(!source && !sendMode && wcsstr(HandoffStatus(),L"仅发现") && !mouseWarnings);
@@ -400,37 +405,68 @@ int main(){
     move(mouseB);SendMessageW(ctl.receiver,WM_HOTKEY,shortcut,0);
     assert(ctl.releaseBy);sample();drain();
     assert(calls==15 && !source && sendMode && mouseWarnings==1);
-    // Hovering the Hub is not a switch attempt. A true blocked contact
-    // explains itself once, and a fresh approach can send just the mouse.
+    // Hovering the Hub, unassigned edges, and crossing displays must leave
+    // the previous HUD intact even when the pointer parks at the edge.
     route={MI_MASTER3,MI_K380,2,1,1,2,1};simulated={MI_HANDOFF_MOUSE_ONLY,2,0};
-    int before=explanations;
+    before=notices;
     auto approach=[&](){
         ctl.cooldown=0;HandoffResetGesture();move(mouseA);now=GetTickCount64();
         edge(0,-450,now);edge(0,-800,now+10);edge(0,-800,now+115);
     };
     inHub=true;approach();inHub=false;
-    assert(!ctl.worker && explanations==before && calls==15);
+    assert(!ctl.worker && notices==before && calls==15);
     route.slot=-1;approach();edge(0,-800,now+300);
-    assert(!ctl.worker && explanations==before+1 && wcsstr(lastHud,L"没有相邻电脑"));
+    assert(!ctl.worker && notices==before && !routeWarnings && calls==15);
+    SendMessageW(ctl.receiver,WM_HOTKEY,shortcut,0);sample();
+    assert(!ctl.worker && routeWarnings==1 && calls==15); // explicit request
+    route.slot=1;simulated={MI_HANDOFF_OK,2,1};HandoffProbe();drain();
+    assert(ctl.probed && notices==before);
+    auto checked=std::wstring(HandoffStatus());
+    mapped=1;routeSide=Bottom;
+    for(int i=0;i<12;++i){
+        approach(); // map has no neighbor on this side
+        edge(1,400,now+130);edge(1,0,now+145);edge(1,0,now+260); // seam
+        edge(0,-1,now+280);
+        assert(!ctl.worker && !ctl.releaseBy && !ctl.cooldown && ctl.probed && notices==before);
+    }
+    assert(calls==16 && checked==HandoffStatus());
+    mapped=0;
+    for(int code:{MI_HANDOFF_NONE,MI_HANDOFF_NO_MOUSE}){
+        simulated={code,0,0};approach();drain();
+        assert(notices==before && ctl.probed && checked==HandoffStatus() && !ctl.cooldown);
+    }
+    simulated={MI_HANDOFF_WRONG_HOST,3,2};
+    approach();pointer.y=-400;drain(); // hardware failure with no final confirmation
+    assert(notices==before && ctl.probed && checked==HandoffStatus() && !ctl.cooldown);
+    approach();drain();
+    assert(notices==before+1 && lastWarning && wcsstr(lastHud,L"核对通道"));
+    approach();drain(); // repeated hardware fault stays quiet
+    assert(notices==before+1);
+    ctl.cooldown=0;SendMessageW(ctl.receiver,WM_HOTKEY,shortcut,0);sample();drain();
+    assert(notices==before+2 && lastWarning && wcsstr(lastHud,L"核对通道"));
+    simulated={MI_HANDOFF_PARTIAL,2,1};
+    approach();drain();approach();drain();
+    assert(notices==before+4 && lastWarning && wcsstr(lastHud,L"手动切回"));
+    simulated={MI_HANDOFF_MOUSE_ONLY,2,0};
     route.slot=1;location=MI_K380_AT_TARGET;approach();drain();
     assert(sendMode==MI_HANDOFF_SEND_WITH_FALLBACK && watching && mouseOnlyTips==1 && lastMonitor==screen);
     assert(!lastWarning && !wcscmp(lastHud,L"已发送 · 仅鼠标 1 · 目标端已检测到 K380"));
-    // Returning just eight pixels after a send must explain why the next
-    // push was rejected, without arming a second device operation.
+    // Returning just eight pixels after a send never rearms or posts a HUD.
+    before=notices;
     ctl.cooldown=0;move(mouseA);now=GetTickCount64();
     edge(0,-792,now);edge(0,-800,now+10);edge(0,-800,now+115);
-    assert(!ctl.worker && mouseOnlyTips==1 && wcsstr(lastHud,L"移回屏内"));
+    assert(!ctl.worker && mouseOnlyTips==1 && notices==before);
     location=MI_K380_ALL_DISCONNECTED;approach();drain();
     assert(lastWarning && mouseOnlyTips==2 && wcsstr(lastHud,L"K380 未连接"));
     location=MI_K380_LOCATION_UNKNOWN;approach();drain();
     assert(lastWarning && mouseOnlyTips==3 && wcsstr(lastHud,L"K380 位置未知"));
+    before=notices;
     approach();pointer.y=-400;drain();
-    assert(mouseOnlyTips==3 && wcsstr(lastHud,L"已取消"));
+    assert(mouseOnlyTips==3 && notices==before);
     approach();route.mt=3;drain();route.mt=1;
-    assert(mouseOnlyTips==3 && wcsstr(lastHud,L"目标或通道已变更"));
-    int prior=explanations;
+    assert(mouseOnlyTips==3 && notices==before);
     approach();inHub=true;drain();inHub=false;
-    assert(mouseOnlyTips==3 && explanations==prior);
+    assert(mouseOnlyTips==3 && notices==before);
     // Every automatic delay starts reads once; the full dwell and then a
     // final UI confirmation are mandatory even with instantaneous replies.
     auto prepare=[&](){
@@ -452,20 +488,16 @@ int main(){
     }
     HandoffDeskDwell(1);
     int committed=authorizations.load();
+    before=notices;
     prepare();edge(0,-400,now+100);drain();
-    assert(wcsstr(lastHud,L"停留时间不足"));
     prepare();route.mt=3;edge(0,-800,now+90);route.mt=1;drain();
-    assert(wcsstr(lastHud,L"目标或通道已变更"));
     prepare();move(mouseB);move(mouseA);drain();
-    assert(wcsstr(lastHud,L"所选鼠标"));
-    prior=explanations;
     prepare();inHub=true;edge(0,-800,now+100);inHub=false;drain();
     prepare();mockDown[VK_LBUTTON]=true;edge(0,-800,now+100);mockDown[VK_LBUTTON]=false;drain();
-    assert(explanations==prior);
     prepare();HandoffResetGesture();drain();
     prepare();edge(0,-800,now+1000);drain();
     prepare();edge(0,-800,now+190);pointer.y=-400;drain(); // left during final check
-    assert(authorizations==committed && !ctl.cooldown);
+    assert(authorizations==committed && !ctl.cooldown && notices==before);
     prepare(); // closing with the read in flight cannot authorize a send
     HandoffShutdown();assert(!rawMouse && !bound && !watching);
     assert(authorizations==committed);

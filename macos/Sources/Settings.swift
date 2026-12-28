@@ -2986,6 +2986,9 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
                 let alert = SettingsTheme.alert()
                 alert.messageText = "发现新版本 v\(info.version)"
                 alert.informativeText = "当前版本 v\(Update.currentVersion)。下载并校验通过后，OrbitHub 将自动更新并重启。"
+                if Bundle.main.object(forInfoDictionaryKey: "OrbitHubSigningTeam") == nil {
+                    alert.informativeText += "\n\n当前版本使用临时签名。更新后，macOS 可能要求重新允许输入监控或辅助功能。"
+                }
                 alert.addButton(withTitle: "下载并安装")
                 alert.addButton(withTitle: "以后再说")
                 guard alert.runModal() == .alertFirstButtonReturn else { return }

@@ -2,6 +2,7 @@
 // No installation or extraction. --online checks the normal route, --live forces the fallback.
 import Foundation
 import CryptoKit
+import Security
 
 @main
 struct UpdateTests {
@@ -67,6 +68,32 @@ struct UpdateTests {
             precondition(rule.contains("cn.monitorinput.switcher") && rule.contains("anchor apple generic")
                          && rule.contains("100.6.1.13") && rule.contains("ABCDEF1234"))
         }
+        // Exercise the actual Security.framework functions on signed OS
+        // tools. Never install anything or request an app privacy grant.
+        let known = URL(fileURLWithPath:"/usr/bin/true")
+        let other = URL(fileURLWithPath:"/usr/bin/false")
+        let missing = known.appendingPathComponent("not-a-bundle")
+        let token = Update.identityToken(at:known)
+        precondition(token != nil && token == Update.identityToken(at:known))
+        precondition(token != Update.identityToken(at:other) && Update.identityToken(at:missing) == nil)
+        let baseRule = "anchor apple"
+        let transition = try Update.preservingIdentity(baseRule,source:missing,signed:false)
+        precondition(transition == baseRule)
+        for (url, rule) in [(missing,Optional(baseRule)),(known,nil)] {
+            do {
+                _ = try Update.preservingIdentity(rule,source:url,signed:true)
+                fatalError("Lost the installed identity during an upgrade")
+            } catch is Update.Failed {}
+        }
+        let combined = try Update.preservingIdentity(baseRule,source:known,signed:true)!
+        var requirement: SecRequirement?
+        precondition(SecRequirementCreateWithString(combined as CFString,[],&requirement) == errSecSuccess)
+        func accepts(_ url:URL) -> Bool {
+            var code: SecStaticCode?
+            return SecStaticCodeCreateWithPath(url as CFURL,[],&code) == errSecSuccess &&
+                SecStaticCodeCheckValidity(code!,[],requirement) == errSecSuccess
+        }
+        precondition(accepts(known) && !accepts(other))
         for invalid in ["", "ABCDEF123X", "ABCDEF1234\n", "ABCDEF12'4", "ABCDEF123", "abcdef1234"] {
             do {
                 let incoming = invalid.isEmpty ? [:] : ["OrbitHubSigningTeam": invalid]

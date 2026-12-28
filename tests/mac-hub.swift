@@ -284,7 +284,7 @@ do {
         precondition(options.merge(original,toolbar:.space).isEmpty)
         precondition(plan().warnings.isEmpty && plan().delay == 0.5 && plan().direct == side)
         precondition(plan(false).chordEdge == .off && !plan(false).warnings.isEmpty)
-        precondition(plan(false).unavailableEdge == .bottom && plan(false).unavailableReason == MI_EDGE_INPUT)
+        precondition(plan(false).warnings.contains { $0.contains("输入监控") })
         precondition(plan(false).edge == .left && plan(false).direct == side)
         options.chord = side
         precondition(plan(false).chordEdge == .bottom && plan().direct == nil && !plan().warnings.isEmpty)
@@ -429,6 +429,27 @@ do {
             precondition(!hit(1.25,c) && !hit(1.31,changed) && !hit(1.41,changed))
             precondition(hit(1.51,changed) && tracked.destination == HandoffDestination(changed))
             precondition(!hit(2,b,740) && !hit(4,b) && !hit(4.25,b))
+
+            // Long and repeated pushes at an edge with no remote neighbour
+            // must not start a dwell, ask AX about a menu or wake hardware.
+            var empty = b
+            empty.slot = -1
+            for delay in [HandoffGate.heldDwell,0.1,0.18,0.3,0.5] {
+                var idle = HandoffGate()
+                for tick in 0..<300 {
+                    let point = NSPoint(x:-400,y:tick % 40 == 0 ? 740 : 970)
+                    precondition(!idle.sample(point,at:Double(tick)*0.02,edge:.top,
+                        screens:screens,selected:[:],excluded:nil,dwell:delay,mapped:true,
+                        resolve:{ _ in HandoffDestination(empty) },
+                        topCheck:{ _ in preconditionFailure("unmapped edge queried menu") },busy:false))
+                    precondition(!idle.dwelling && !idle.canPrepare)
+                }
+            }
+            // Leaving the mapped segment while a preflight is running
+            // invalidates it. A later valid push remains available.
+            precondition(!hit(4.3,b,740) && !hit(4.32,b) && !hit(4.38,b) && tracked.canPrepare)
+            precondition(!hit(4.4,empty) && !tracked.dwelling && !tracked.canPrepare)
+            precondition(!hit(4.42,b,740) && !hit(4.45,b) && hit(4.66,b))
 
             // Only a stable, mapped and menu-cleared automatic dwell may
             // overlap discovery. The original deadline still owns the send.
@@ -674,26 +695,30 @@ do {
             precondition(notice(only,true,1,0,Int32(whereSeen)) == "已发送 · 仅鼠标 2 · " + detail)
             precondition((mi_handoff_warn(only,Int32(whereSeen)) == 0) == (whereSeen == MI_K380_AT_TARGET))
         }
-        for reason in MI_EDGE_NO_TARGET...MI_EDGE_CANCELLED {
-            let why = Int32(reason)
-            var f = MIEdgeFeedback()
-            precondition(String(cString:mi_edge_text(why)).hasPrefix("未切换 · "))
-            precondition(mi_edge_feedback(&f,1,0,why,180) == 0) // parked on wake
-            precondition(mi_edge_feedback(&f,30,16,0,180) == 0)
-            precondition(mi_edge_feedback(&f,50,0,why,180) == 0)
-            precondition(mi_edge_feedback(&f,235,0,Int32(MI_EDGE_REARM),180) == why)
-            precondition(mi_edge_feedback(&f,450,0,why,180) == 0) // no repeat
-            precondition(mi_edge_feedback(&f,460,22,0,180) == 0)
-            precondition(mi_edge_feedback(&f,500,0,Int32(MI_EDGE_QUIET),180) == 0)
-            precondition(mi_edge_feedback(&f,700,0,why,180) == 0) // toolbar wins
-            precondition(mi_edge_feedback(&f,720,16,0,180) == 0)
-            precondition(mi_edge_feedback(&f,750,0,0,180) == 0)
-            precondition(mi_edge_feedback(&f,840,4,0,180) == MI_EDGE_SHORT)
-            precondition(mi_edge_feedback(&f,860,30,0,180) == 0)
-            precondition(mi_edge_feedback(&f,880,0,why,180) == 0)
-            precondition(mi_edge_feedback(&f,960,20,0,180) == why) // left before HUD delay
-            precondition(mi_edge_feedback(&f,970,0,why,180) == 0)
-            precondition(mi_edge_feedback(&f,1050,20,Int32(MI_EDGE_QUIET),180) == 0)
+        // The only source of edge notices is a real handoff result.
+        do {
+            var history = MIHandoffNotices()
+            func show(_ code:Int, _ tick:UInt64, edge:Bool = true) -> Bool {
+                mi_handoff_should_notify(&history,tick,Int32(code),edge ? 1 : 0) != 0
+            }
+            for code in [MI_HANDOFF_NONE,MI_HANDOFF_NO_MOUSE,MI_HANDOFF_OTHER_MOUSE,MI_HANDOFF_CANCELLED] {
+                precondition(HubHandoff.preservesProbe(Int32(code),side:.top))
+                precondition(!show(code,1) && !show(code,40_001))
+                precondition(show(code,40_002,edge:false) == (code != MI_HANDOFF_CANCELLED))
+            }
+            precondition(show(MI_HANDOFF_PERMISSION,50_000))
+            precondition(show(MI_HANDOFF_WRONG_HOST,50_100))
+            precondition(!show(MI_HANDOFF_PERMISSION,51_000))
+            precondition(show(MI_HANDOFF_PERMISSION,51_100,edge:false))
+            precondition(!show(MI_HANDOFF_PERMISSION,79_999))
+            precondition(show(MI_HANDOFF_PERMISSION,80_000))
+            for code in [MI_HANDOFF_OK,MI_HANDOFF_PARTIAL,MI_HANDOFF_MOUSE_ONLY] {
+                precondition(show(code,80_001) && show(code,80_002))
+                precondition(show(MI_HANDOFF_PERMISSION,80_003))
+                precondition(mi_handoff_preflight_failure(Int32(code)) == 0)
+            }
+            precondition(mi_handoff_preflight_failure(Int32(MI_HANDOFF_WRONG_HOST)) != 0)
+            precondition(mi_handoff_preflight_failure(Int32(MI_HANDOFF_FAILED)) == 0)
         }
         precondition(notice(7,true,1,2) == "请手动切回鼠标 1、键盘 2")
         precondition(notice(1,false,0,2).contains("MX Master 3"))
@@ -702,7 +727,10 @@ do {
         precondition(notice(8,false,0,2) == "MX Master 3 访问受限")
         precondition(notice(8,true,1,2) == "键鼠控制受限")
         let denied = HubHandoff.accessDetail(summary:notice(8,false,1,0),access:.init(policy:.denied,canListen:true))
-        precondition(denied.contains("K380") && denied.contains("重启复查") && denied.contains("重新授权"))
+        precondition(denied.contains("K380") && denied.contains("输入监控设置") && denied.contains("重新授权"))
+        precondition(!denied.contains("重启"))
+        let notListening = HubHandoff.accessDetail(summary:notice(8,false,1,0),access:.init(policy:.granted,canListen:false))
+        precondition(notListening.contains("输入监控已授权") && !notListening.contains("重启"))
         let granted = HubHandoff.accessDetail(summary:notice(8,false,1,0),access:.init(policy:.granted,canListen:true))
         precondition(granted.contains("输入监控已授权") && !granted.contains("重新授权"))
         precondition(notice(11,false,1,0).contains("K380 被占用"))

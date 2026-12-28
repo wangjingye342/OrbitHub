@@ -271,23 +271,29 @@ do {
     precondition(history.takeWelcome(installed: true))
     let restored = Permissions.History(defaults: UserDefaults(suiteName: suite)!)
     precondition(!restored.takeWelcome(installed: true))
-    defaults.set(true,forKey:"PermissionGuide.Privacy_ListenEvent.denied") // old version's failure
     for pane in Permissions.Pane.allCases {
         precondition(history.takeFailure(pane) && !restored.takeFailure(pane))
     }
-    defaults.set("0.1.0",forKey:"PermissionGuide.Privacy_ListenEvent.denied")
-    precondition(restored.takeFailure(.input) && !history.takeFailure(.input))
+    for prior in [true, "0.1.0"] as [Any] {
+        defaults.set(prior,forKey:"PermissionGuide.Privacy_ListenEvent.denied")
+        precondition(!restored.takeFailure(.input))
+        history.observeInput(.init(policy:.denied,canListen:true))
+        precondition(!restored.takeFailure(.input))
+        history.observeInput(.init(policy:.granted,canListen:false))
+        precondition(restored.takeFailure(.input) && !history.takeFailure(.input))
+    }
     let copyPath = "/Applications/OrbitHub.app"
-    precondition(!history.diskConfirmed(version:"1", path:copyPath))
-    history.setDiskConfirmed(true, version:"1", path:copyPath)
-    precondition(restored.diskConfirmed(version:"1", path:copyPath))
-    precondition(!restored.diskConfirmed(version:"2", path:copyPath))
-    precondition(!history.diskConfirmed(version:"1", path:copyPath))
-    history.setDiskConfirmed(true, version:"1", path:copyPath)
-    precondition(!restored.diskConfirmed(version:"1", path:"/Applications/Other.app"))
-    history.setDiskConfirmed(true, version:"1", path:copyPath)
-    history.setDiskConfirmed(false, version:"1", path:copyPath)
-    precondition(!restored.diskConfirmed(version:"1", path:copyPath))
+    precondition(history.diskNote(identity:"team",path:copyPath) == .none)
+    defaults.set(["3.3.5",copyPath],forKey:"OrbitHub.PermissionCheck.manualDiskConfirmation")
+    precondition(history.diskNote(identity:"team",path:copyPath) == .previous)
+    history.setDiskConfirmed(true,identity:"team",path:copyPath)
+    precondition(restored.diskNote(identity:"team",path:copyPath) == .confirmed)
+    precondition(restored.diskNote(identity:"changed",path:copyPath) == .previous)
+    precondition(restored.diskNote(identity:nil,path:copyPath) == .previous)
+    precondition(restored.diskNote(identity:"team",path:"/Applications/Other.app") == .none)
+    precondition(history.diskNote(identity:"team",path:copyPath) == .confirmed)
+    history.setDiskConfirmed(false,identity:"team",path:copyPath)
+    precondition(restored.diskNote(identity:"team",path:copyPath) == .none)
     defaults.removePersistentDomain(forName: suite)
     precondition(history.takeWelcome(installed: true) && !history.takeWelcome(installed: true))
     let routes: [Permissions.Pane: String] = [
@@ -353,13 +359,16 @@ do {
         precondition(probe.detail.contains(usable ? "按键监听可用" : "按键监听未就绪"))
         let hid = policy == .granted ? "通过" : (policy == .denied ? "受限" : "未确认")
         precondition(probe.detail.contains("键鼠权限预检" + hid))
-        if policy == .denied { precondition(probe.guidance(relaunched:false).contains("旧授权")) }
+        let hint = probe.guidance(relaunched:false)
+        precondition(hint.contains("打开设置") == probe.shouldRequest)
+        precondition(hint.contains("自动复查") == probe.shouldRequest)
+        precondition(hint.contains("重新授权") == probe.canRepair)
         precondition((probe.detail as NSString).size(withAttributes:[.font:detailFont]).width <= 280)
         precondition(probe.shouldRequest == (policy != .granted))
         precondition(probe.canRepair == (policy == .denied))
         precondition(probe.guidance(relaunched:true).contains("重新授权") == probe.canRepair)
         precondition(probe.guidance(relaunched:true).contains("在访达中显示") == (policy != .granted))
-        precondition(probe.guidance(relaunched:false).contains("重启复查") == (expected != .allowed))
+        precondition(!hint.contains("重启复查") && !probe.guidance(relaunched:true).contains("重启复查"))
         precondition(!probe.guidance(relaunched:false).contains("上次访问键鼠受限"))
         for relaunched in [false, true] {
             for failed in [false, true] {
@@ -998,11 +1007,34 @@ privacy.layoutSubtreeIfNeeded()
 precondition(!repairButton.isHidden && visibleLabels(privacy).contains { $0.contains("重新授权") })
 precondition(visibleLabels(privacy).contains { $0.contains("复查可检测的权限") && $0.hasPrefix("已于") })
 Permissions.previewAccess = .init(policy: .granted, canListen: true)
-precondition(Permissions.refreshIfVisible() && observedAccess.last == true && restartButton.isHidden && repairButton.isHidden)
+// Changes are reflected even while System Settings keeps focus. Granting
+// input must not stop the observation of the independent Accessibility row.
+do {
+    func waitForPermissionUpdate(_ satisfied: () -> Bool) {
+        let deadline = ProcessInfo.processInfo.systemUptime + 3
+        while !satisfied() && ProcessInfo.processInfo.systemUptime < deadline {
+            RunLoop.main.run(until:Date(timeIntervalSinceNow:0.05))
+        }
+        precondition(satisfied())
+    }
+    waitForPermissionUpdate { observedAccess.last == true }
+    precondition(restartButton.isHidden && repairButton.isHidden)
+    let count = observedAccess.count
+    let axRow = guideButtons.first { $0.identifier?.rawValue == Permissions.Pane.accessibility.rawValue }!.superview!
+    Permissions.previewAccessibility = true
+    waitForPermissionUpdate { visibleLabels(axRow).contains("已允许") }
+    precondition(observedAccess.count > count)
+    Permissions.previewAccessibility = false
+    recheckButton.performClick(nil)
+}
 precondition(visibleLabels(privacy).contains("已允许") && visibleLabels(privacy).contains("按文件夹"))
 let diskCheck = guideButtons.first { $0.identifier?.rawValue == "diskConfirmation" }!
 precondition(diskCheck.state == .off && diskCheck.title == "我已开启")
 precondition(diskCheck.toolTip?.contains("不更改系统权限") == true)
+Permissions.diskNote = .previous
+precondition(Permissions.refreshIfVisible() && diskCheck.state == .off)
+precondition(visibleLabels(privacy).contains { $0.contains("曾手动确认") })
+precondition(!visibleLabels(privacy).contains("已覆盖"))
 let checksBeforeDiskNote = observedAccess.count
 diskCheck.performClick(nil)
 precondition(observedAccess.count == checksBeforeDiskNote)
@@ -1020,7 +1052,7 @@ diskCheck.performClick(nil)
 precondition(diskCheck.state == .off && visibleLabels(privacy).contains("按文件夹"))
 Permissions.previewAccess = .init(policy: .granted, canListen: false)
 recheckButton.performClick(nil)
-precondition(observedAccess.last == false && !restartButton.isHidden && visibleLabels(privacy).contains("待复查"))
+precondition(observedAccess.last == false && restartButton.isHidden && visibleLabels(privacy).contains("待复查"))
 Permissions.probeFinished("鼠标 1 · 键盘 2 已就绪")
 precondition(visibleLabels(privacy).contains("键鼠复测 · 鼠标 1 · 键盘 2 已就绪"))
 recheckButton.performClick(nil)
@@ -1034,7 +1066,7 @@ for (dark, policy, canListen, accessibility, filename) in [
 ] {
     Permissions.previewAccess = .init(policy: policy, canListen: canListen)
     Permissions.previewAccessibility = accessibility
-    precondition(Permissions.refreshIfVisible() && restartButton.isHidden == (policy == .granted && canListen))
+    precondition(Permissions.refreshIfVisible() && restartButton.isHidden == (policy == .granted))
     app.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
     checkSettingsWindow(guide)
     checkSettingsColor(NSColor(cgColor:privacy.layer!.backgroundColor!),0x222429)
@@ -1073,7 +1105,8 @@ do {
     defer { defaults.removePersistentDomain(forName: suite) }
     let history = Permissions.History(defaults: defaults)
     Permissions.presentWelcome(installed: false, using: history)
-    precondition(!guide.isVisible)
+    Permissions.inputAccessDenied("测试设备访问受限",testing:false,using:history)
+    precondition(!guide.isVisible && history.takeFailure(.input))
     app.appearance = NSAppearance(named:.aqua)
     Permissions.presentWelcome(installed: true, using: history)
     checkSettingsWindow(guide)
@@ -1111,6 +1144,32 @@ do {
     Permissions.showGuide()
     precondition(visibleLabels(privacy).contains { $0.contains("上次访问文件被拒") })
     guide.close()
+}
+do {
+    // A pending Detect is not consent to reopen the same guide at every
+    // launch. Only the explicit recheck may reopen it if access is denied.
+    let recheck = [Permissions.recheckArgument]
+    Permissions.previewAccess = .init(policy:.denied, canListen:false)
+    for _ in 0..<2 {
+        Permissions.firstLaunch(resumingProbe:true, installed:true, arguments:[])
+        precondition(!guide.isVisible)
+    }
+    Permissions.firstLaunch(resumingProbe:true, installed:true, arguments:recheck)
+    precondition(guide.isVisible && restartButton.isHidden && !repairButton.isHidden)
+    guide.close()
+    Permissions.showGuide()
+    precondition(restartButton.isHidden && !repairButton.isHidden)
+    guide.close()
+    Permissions.previewAccess = .init(policy:.granted, canListen:false)
+    var resumed = [Permissions.InputAccess]()
+    Permissions.inputChecked = { resumed.append($0) }
+    defer { Permissions.inputChecked = nil }
+    for arguments in [recheck, []] {
+        resumed.removeAll()
+        Permissions.firstLaunch(resumingProbe:true, installed:true, arguments:arguments)
+        precondition(!guide.isVisible && resumed == [Permissions.previewAccess])
+    }
+    print("Quiet probe restoration, explicit recheck and already-granted restart passed.")
 }
 app.appearance = originalAppearance
 print("Fixed dark settings and permission panel in both host appearances, refresh, reopen and dismissal passed.")
@@ -1232,7 +1291,7 @@ do {
     let sent = "已发送 · 鼠标 1 · 键盘 2"
     let waiting = "已发送 · 仅鼠标 1 · 目标端已检测到 K380"
     let warning = "已发送 · 仅鼠标 1 · K380 未连接"
-    let examples = [(sent,false), (waiting,false), (warning,true), ("未切换 · 请在权限检查中开启辅助功能",true)]
+    let examples = [(sent,false), (waiting,false), (warning,true), ("请手动切回鼠标 1、键盘 2",true)]
     for wide in [false,true] {
         let long = ClipboardPill.handoffSize(waiting,enlarged:wide)
         let short = ClipboardPill.handoffSize(sent,enlarged:wide)

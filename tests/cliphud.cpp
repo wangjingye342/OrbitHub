@@ -252,7 +252,7 @@ int main(){
                 handoffEvent(L"已发送 · 鼠标 1 · 键盘 2",FALSE,0),
                 handoffEvent(L"已发送 · 仅鼠标 1 · 目标端已检测到 K380",FALSE,0),
                 handoffEvent(L"已发送 · 仅鼠标 1 · K380 未连接",TRUE,0),
-                handoffEvent(L"未切换 · 请在权限检查中开启辅助功能",TRUE,0)
+                handoffEvent(L"请手动切回鼠标 1、键盘 2",TRUE,0)
             };
             assert(standard.width(results[0])>=185 && standard.width(results[0])<=203);
             int x=190;

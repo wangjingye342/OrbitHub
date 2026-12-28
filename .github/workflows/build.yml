@@ -95,6 +95,7 @@ jobs:
       - name: Test Mac update channels
         run: |
           bash tests/mac-signing.sh
+          python3 -B tests/mac-update-identity.py
           swiftc macos/Sources/Update.swift tests/mac-update.swift -o update-test
           ./update-test
       - name: Test display preferences
@@ -132,6 +133,13 @@ jobs:
           ORBITHUB_SIGNING_P12_BASE64: ${{ secrets.ORBITHUB_SIGNING_P12_BASE64 }}
           ORBITHUB_SIGNING_P12_PASSWORD: ${{ secrets.ORBITHUB_SIGNING_P12_PASSWORD }}
         run: bash macos/sign-release.sh
+
+      - name: Check signing continuity with the public Mac updater
+        if: success() && steps.signing.outcome == 'success'
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B macos/check_update_identity.py
 
       - name: Package (dmg)
         run: |

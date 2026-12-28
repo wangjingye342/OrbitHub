@@ -137,23 +137,20 @@ enum Permissions {
         var canRepair: Bool { policy == .denied }
 
         func guidance(relaunched: Bool, deviceDenied: Bool = false) -> String {
-            if canRepair {
-                if relaunched {
-                    return "重启后仍受限，系统可能保留了旧版的授权。\n用「在访达中显示」核对当前副本，再点「重新授权」。"
-                }
-                let first = deviceDenied ? "上次访问键鼠受限。" : "点「打开设置」允许输入监控。"
-                return first + "开关已打开时，请先点「重启复查」。\n更新后旧授权可能失效。重启仍受限时，请点「重新授权」。"
-            }
             if policy == .granted {
                 if canListen {
                     return "要核对键鼠和通道，请在「键鼠切换」中点「检测设备」。"
                 }
-                let action = relaunched ? "请离开密码框后复查。" : "请离开密码框再试，或点「重启复查」。"
-                return "系统已授权，普通键监听未就绪。" + action + "\n自动触边无需普通键监听。请在「键鼠切换」中点「检测设备」核对通道。"
+                return "输入监控已授权。请离开密码框，等待普通键监听恢复。\n自动触边无需普通键监听。可在「键鼠切换」中点「检测设备」。"
             }
             let first = deviceDenied ? "上次访问键鼠受限。" : ""
-            let action = relaunched ? "若列表中有同名应用，用「在访达中显示」核对当前副本。" : "如果已开启，请点「重启复查」。"
-            return first + "点「打开设置」核对当前 OrbitHub 的输入监控权限。\n" + action
+            let settings = first + "点「打开设置」允许输入监控，返回后会自动复查。"
+            if canRepair {
+                let action = relaunched ? "仍受限时，用「在访达中显示」核对副本，再点「重新授权」。"
+                                        : "若开关已打开仍受限，可点「重新授权」。仅在系统提示时重开应用。"
+                return settings + "\n" + action
+            }
+            return settings + "\n若列表中没有应用，点「在访达中显示」，将当前副本拖入列表。"
         }
     }
 
@@ -193,19 +190,31 @@ enum Permissions {
         private let firstRunKey = "OrbitHub.PermissionCheck.presented"
         private let diskKey = "OrbitHub.PermissionCheck.manualDiskConfirmation"
 
-        // Store only a local checklist note. Opening a different build or
-        // copy invalidates the old note, even if the user later switches back.
-        func diskConfirmed(version: String = Update.currentVersion, path: String = Bundle.main.bundlePath) -> Bool {
-            guard let saved = defaults.stringArray(forKey: diskKey) else { return false }
-            if saved == [version, path] { return true }
-            defaults.removeObject(forKey: diskKey)
-            return false
+        enum DiskNote { case none, previous, confirmed }
+
+        // Keep the manual note across compatible updates. An old version/path
+        // pair doesn't prove signing continuity. Don't discard it on launch or
+        // let opening another copy turn it into a system authorization.
+        func diskNote(identity: String? = Update.currentIdentity,
+                      path: String = Bundle.main.bundlePath) -> DiskNote {
+            guard let saved = defaults.stringArray(forKey: diskKey),
+                  saved.count >= 2, saved[1] == path else { return .none }
+            guard let identity, !identity.isEmpty, saved == ["dr1",path,identity] else { return .previous }
+            return .confirmed
         }
 
-        func setDiskConfirmed(_ value: Bool, version: String = Update.currentVersion,
+        func setDiskConfirmed(_ value: Bool, identity: String? = Update.currentIdentity,
                               path: String = Bundle.main.bundlePath) {
-            if value { defaults.set([version, path], forKey: diskKey) }
+            if value { defaults.set(["dr1",path,identity ?? ""], forKey: diskKey) }
             else { defaults.removeObject(forKey: diskKey) }
+        }
+
+        private var inputKey: String { "PermissionGuide." + Pane.input.rawValue + ".denied" }
+
+        func observeInput(_ access: InputAccess) {
+            if access.policy == .granted && defaults.object(forKey:inputKey) != nil {
+                defaults.removeObject(forKey:inputKey)
+            }
         }
 
         // Pre-checklist installations also see the unified page exactly once.
@@ -218,10 +227,10 @@ enum Permissions {
         func takeFailure(_ pane: Pane) -> Bool {
             let key = "PermissionGuide." + pane.rawValue + ".denied"
             if pane == .input {
-                // A grant for the previous binary can stop working after an upgrade.
-                let version = Update.currentVersion
-                guard defaults.string(forKey:key) != version else { return false }
-                defaults.set(version,forKey:key)
+                // Both legacy booleans and previous release strings mean
+                // the guide was already shown for this unresolved denial.
+                guard defaults.object(forKey:key) == nil else { return false }
+                defaults.set(true,forKey:key)
                 return true
             }
             guard !defaults.bool(forKey: key) else { return false }
@@ -277,11 +286,11 @@ enum Permissions {
 
     private static let history = History(defaults: .standard)
     #if HUB_PREVIEW
-    private static var diskConfirmed = false
+    static var diskNote = History.DiskNote.none
     #else
-    private static var diskConfirmed: Bool {
-        get { history.diskConfirmed() }
-        set { history.setDiskConfirmed(newValue) }
+    private static var diskNote: History.DiskNote {
+        get { history.diskNote() }
+        set { history.setDiskConfirmed(newValue == .confirmed) }
     }
     #endif
     private static let panel = GuidePanel(contentRect: .zero, styleMask: [.titled, .closable],
@@ -323,18 +332,27 @@ enum Permissions {
     }
     private static var launchFile: RunningFile?
 
-    static func firstLaunch(resumingProbe: Bool = false) {
+    static func firstLaunch(resumingProbe: Bool = false, installed: Bool = installed,
+                            arguments args: [String] = CommandLine.arguments) {
         launchFile = RunningFile(Bundle.main.executableURL)
-        _ = diskConfirmed // Expire stale notes even when the checklist stays closed.
-        let args = CommandLine.arguments
         relaunched = args.contains(recheckArgument)
+        // Returning from System Settings may already have activated the
+        // grant. Only a previously requested, read-only probe may resume.
         if installed && (relaunched || resumingProbe) {
-            resetFailed = relaunched && args.contains(resetFailedArgument)
+            let access = checkInput()
+            if access.policy == .granted {
+                inputChecked?(access)
+                return
+            }
+            // A pending Detect can outlive several ordinary launches.
+            // Only an explicit restart from the panel should reopen it.
+            guard relaunched else { return }
+            resetFailed = args.contains(resetFailedArgument)
             showGuide()
             #if !HUB_PREVIEW
             // These flags can only request the macOS consent UI. Resetting a grant
             // always requires a separate, local confirmation in the running app.
-            if relaunched && !resetFailed && args.contains(requestArgument) {
+            if !resetFailed && args.contains(requestArgument) {
                 DispatchQueue.main.async {
                     guard panel.isVisible else { return }
                     panel.requestInputIfNeeded(afterReset:true)
@@ -399,8 +417,21 @@ enum Permissions {
     static func networkAccessDenied() { report(.network) }
     static func clipboardAccessDenied() { report(.clipboard) }
     static func fileAccessDenied() { report(.files) }
+    // A grant can take effect while the guide is closed. Clear the old
+    // reminder on the next ordinary handoff check, too.
+    static func checkInput() -> InputAccess {
+        let access = inputAccess
+        #if !HUB_PREVIEW
+        history.observeInput(access)
+        #endif
+        return access
+    }
+
     static func inputAccessDenied(_ summary:String, testing:Bool, using log:History = history) {
-        report(.input, using:log)
+        // An automatic gesture already has a brief HUD. Don't open a second
+        // window or consume the first manual Detect reminder in the background.
+        if testing { report(.input, using:log) }
+        else if panel.isVisible { panel.show(activate:false,blocked:.input) }
         if panel.isVisible {
             panel.setCaption((testing ? "设备检测 · " : "未切换 · ") + summary)
         }
@@ -433,7 +464,7 @@ enum Permissions {
         func show(activate: Bool, blocked pane: Pane? = nil) {
             if labels.isEmpty { build() }
             if let pane, !blocked.insert(pane).inserted && isVisible {
-                if pane == .input && lastCheck != Permissions.inputAccess { refresh() }
+                if pane == .input && lastChecks?.input != Permissions.inputAccess { refresh() }
                 return
             }
             if !isVisible { center() }
@@ -444,6 +475,7 @@ enum Permissions {
             } else if !isVisible {
                 orderFrontRegardless()
             }
+            watchPermissions()
         }
 
         override func becomeKey() {
@@ -452,12 +484,13 @@ enum Permissions {
         }
 
         override func close() {
-            Permissions.relaunched = false
+            // A later manual repair remains possible. Closing the window
+            // doesn't undo a restart already performed by this session.
             Permissions.resetFailed = false
             // Opening settings or dismissing the panel cannot prove that a
             // refused file became readable. Keep that fact for this run.
             blocked.formIntersection([.files])
-            stopWatchingInput()
+            stopWatchingPermissions()
             waitingForConsent = false
             caption.stringValue = "返回 OrbitHub 时会自动复查可检测的权限。"
             super.close()
@@ -472,7 +505,7 @@ enum Permissions {
         func rememberFileDenial() { blocked.insert(.files) }
 
         @objc private func confirmDisk(_ sender: NSButton) {
-            Permissions.diskConfirmed = sender.state == .on
+            Permissions.diskNote = sender.state == .on ? .confirmed : .none
             refreshFiles()
             if let files = labels[.files] {
                 NSAccessibility.post(element: files, notification: .valueChanged)
@@ -480,12 +513,17 @@ enum Permissions {
         }
 
         private func refreshFiles() {
-            let confirmed = Permissions.diskConfirmed
+            let note = Permissions.diskNote
+            let confirmed = note == .confirmed
             diskCheck.state = confirmed ? .on : .off
             diskCheck.title = confirmed ? Status.confirmed.rawValue : "我已开启"
             diskCheck.setAccessibilityLabel(confirmed ? "完全磁盘访问权限已手动确认，取消勾选可撤销记录"
                                                       : "我已在系统设置中核对并开启完全磁盘访问权限")
-            details[.disk]?.stringValue = confirmed ? "已手动确认。取消勾选只清除本机记录。" : Pane.disk.detail
+            switch note {
+            case .none: details[.disk]?.stringValue = Pane.disk.detail
+            case .previous: details[.disk]?.stringValue = "曾手动确认。请核对当前副本的系统开关。"
+            case .confirmed: details[.disk]?.stringValue = "已手动确认。取消勾选只清除本机记录。"
+            }
             let denied = blocked.contains(.files)
             let state = Permissions.fileStatus(restricted: denied, diskConfirmed: confirmed)
             set(.files, state)
@@ -503,26 +541,33 @@ enum Permissions {
             label.setAccessibilityLabel(pane.title + "，" + state.rawValue)
         }
 
-        // System Settings may stay in front after consent. Check only the two
-        // public preflights while the user is there, never poll input devices.
-        private var inputWatch: Timer?
-        private var lastCheck: InputAccess?
-        private func stopWatchingInput() {
-            inputWatch?.invalidate()
-            inputWatch = nil
+        // The user can grant several permissions without leaving Settings.
+        // Observe only public authorization states, never events, devices,
+        // pasteboard contents or private files.
+        private struct Checks: Equatable {
+            let input = Permissions.checkInput()
+            let accessibility = Permissions.accessibilityTrusted
+            let clipboard = Permissions.clipboardStatus
         }
-        private func watchInput() {
-            stopWatchingInput()
+        private var lastChecks: Checks?
+        private var permissionWatch: Timer?
+        private func stopWatchingPermissions() {
+            permissionWatch?.invalidate()
+            permissionWatch = nil
+        }
+        private func watchPermissions() {
+            stopWatchingPermissions()
             let end = ProcessInfo.processInfo.systemUptime + 120
             let timer = Timer(timeInterval:1, repeats:true) { [weak self] timer in
                 guard let self, self.isVisible, ProcessInfo.processInfo.systemUptime < end else {
                     timer.invalidate()
                     return
                 }
-                if self.lastCheck != Permissions.inputAccess { self.refresh() }
+                let checks = Checks()
+                if checks != self.lastChecks { self.refresh(checks, recheck:false) }
             }
             timer.tolerance = 0.15
-            inputWatch = timer
+            permissionWatch = timer
             RunLoop.main.add(timer,forMode:.common)
         }
         private var waitingForConsent = false
@@ -536,8 +581,11 @@ enum Permissions {
         private let repair = NSButton(title: "重新授权…", target: nil, action: nil)
 
         func refresh(recheck: Bool = false) {
-            let input = Permissions.inputAccess
-            lastCheck = input
+            refresh(Checks(), recheck:recheck)
+        }
+        private func refresh(_ checks: Checks, recheck: Bool) {
+            let input = checks.input
+            lastChecks = checks
             // A declined prompt can leave the panel waiting indefinitely.
             // Returning from System Settings and explicit rechecks may
             // reveal the repair action. A background poll must not assume
@@ -549,14 +597,13 @@ enum Permissions {
                 if blocked.remove(.input) != nil {
                     setCaption("输入监控已授权，请复查键鼠通道。")
                 }
-                if input.canListen { Permissions.relaunched = false; stopWatchingInput() }
             }
             Permissions.inputChecked?(input)
             details[.input]?.stringValue = input.detail
             refreshFiles()
-            let policy = Permissions.clipboardStatus
-            for pane in Pane.allCases where pane != .files && pane != .disk {
-                set(pane, Permissions.status(pane, online: Link.online, input: input, clipboard: policy,
+            set(.accessibility, checks.accessibility ? .allowed : .optionalOff)
+            for pane in Pane.allCases where pane != .files && pane != .disk && pane != .accessibility {
+                set(pane, Permissions.status(pane, online: Link.online, input: input, clipboard: checks.clipboard,
                     restricted: blocked.contains(pane), supported: pane.hasSettings))
             }
             #if HUB_PREVIEW
@@ -564,14 +611,14 @@ enum Permissions {
             #else
             let installed = Permissions.installed
             #endif
-            restart.isHidden = !installed || input.state == .allowed
+            restart.isHidden = !installed || !input.shouldRequest || Permissions.relaunched || waitingForConsent
             repair.isHidden = !installed || !input.canRepair || Permissions.resetFailed || waitingForConsent
             if !installed {
                 hint.stringValue = "请将 OrbitHub 拖入「应用程序」，退出当前副本后再从那里打开。"
             } else if Permissions.resetFailed {
                 hint.stringValue = "无法重置输入监控。点「在访达中显示」，在系统设置中仅移除 OrbitHub，\n再添加当前副本，按系统提示重新打开。"
             } else if waitingForConsent {
-                hint.stringValue = "请在「输入监控」允许 OrbitHub，按系统提示退出并重新打开。\n若列表中没有应用，点「在访达中显示」，将当前副本拖入列表。"
+                hint.stringValue = "请在「输入监控」允许 OrbitHub，仅在系统提示时重开应用。\n若列表中没有应用，点「在访达中显示」，将当前副本拖入列表。"
             } else {
                 hint.stringValue = input.guidance(relaunched: Permissions.relaunched,
                                                   deviceDenied: blocked.contains(.input))
@@ -595,8 +642,11 @@ enum Permissions {
 
         private func confirmRestart(repairInput: Bool) {
             #if !HUB_PREVIEW
-            guard Permissions.installed, attachedSheet == nil, repairInput || !restart.isHidden else { return }
-            if repairInput && (repair.isHidden || !Permissions.inputAccess.canRepair) { refresh(); return }
+            guard Permissions.installed, attachedSheet == nil else { return }
+            // The user might have granted access in System Settings just
+            // before clicking, or while the confirmation sheet was up.
+            refresh()
+            guard !(repairInput ? repair.isHidden : restart.isHidden) else { return }
             let alert = SettingsTheme.alert()
             if repairInput {
                 alert.messageText = "重新申请 OrbitHub 的输入监控权限？"
@@ -614,7 +664,8 @@ enum Permissions {
             alert.beginSheetModal(for: self) { [weak self] response in
                 guard response == (repairInput ? .alertSecondButtonReturn : .alertFirstButtonReturn),
                       let self else { return }
-                if repairInput && !Permissions.inputAccess.canRepair { self.refresh(); return }
+                self.refresh()
+                guard !(repairInput ? self.repair.isHidden : self.restart.isHidden) else { return }
                 guard Bundle.main.bundleIdentifier == "cn.monitorinput.switcher",
                       let original = Permissions.launchFile,
                       original == Permissions.RunningFile(Bundle.main.executableURL) else {
@@ -660,11 +711,8 @@ enum Permissions {
 
         func showSystemSettings(_ pane: Pane) {
             if pane.open(using: { NSWorkspace.shared.open($0) }) {
-                if pane == .input {
-                    watchInput()
-                } else if pane != .files {
-                    blocked.remove(pane)
-                }
+                if pane != .input && pane != .files { blocked.remove(pane) }
+                watchPermissions()
             } else {
                 hint.stringValue = "请手动打开「\(path) → \(pane.title)」，找到 OrbitHub。"
             }
